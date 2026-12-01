@@ -17,13 +17,24 @@ import (
 
 func presetServer(t *testing.T) *Server {
 	t.Helper()
-	return &Server{store: testStore(t)}
+	return stepUpRestoreServer(t)
 }
 
+// postPresets saves presets the way a signed-in operator who has confirmed their
+// password does: adding commands to the library asks for it (ADV-01). A body that
+// is not a JSON object is sent as it is, so malformed requests stay testable.
 func postPresets(t *testing.T, s *Server, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	var fields map[string]any
+	if json.Unmarshal([]byte(body), &fields) == nil && fields != nil {
+		fields["password"] = rsPassword
+		confirmed, _ := json.Marshal(fields)
+		body = string(confirmed)
+	}
 	w := httptest.NewRecorder()
-	s.handleSaveExportPresets(w, httptest.NewRequest("POST", "/api/export-presets", strings.NewReader(body)))
+	request := httptest.NewRequest("POST", "/api/export-presets", strings.NewReader(body))
+	request.AddCookie(&http.Cookie{Name: sessionCookie, Value: "tok"})
+	s.handleSaveExportPresets(w, request)
 	return w
 }
 

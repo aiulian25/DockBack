@@ -44,8 +44,7 @@ var unconfinedByDesign = map[string]string{
 	"verifyrestore.go": "drill and deep-verification sandboxes, which set their own isolation",
 	"cloneredact.go":   "the test-clone sandbox, which sets its own isolation",
 	"composecheck.go":  "runs the Compose CLI image, not the helper image",
-	"machine.go":       "the hardware probe, which needs the host's device view",
-	"nvidia.go":        "the GPU probe, which needs the GPU runtime",
+	"nvidia.go":        "the GPU probe: no network, but its capabilities are the GPU runtime's (tested below)",
 }
 
 // netnsProbe is the one helper that must share a container's network: it exists to
@@ -73,5 +72,24 @@ func TestEveryHelperHostConfigIsConfined(t *testing.T) {
 				t.Errorf("%s:%d builds a host configuration that is not confined: %s", source, number+1, strings.TrimSpace(line))
 			}
 		}
+	}
+}
+
+// ADV-06: the probes that see the most of the host must not have a network either.
+func TestProbesHaveNoNetwork(t *testing.T) {
+	attempts := gpuProbeHostConfigs()
+	if len(attempts) != 2 {
+		t.Fatalf("gpu probe attempts = %d, want the device request and the runtime", len(attempts))
+	}
+	for i, attempt := range attempts {
+		if attempt.NetworkMode != helperNetwork {
+			t.Errorf("gpu probe attempt %d has network %q", i, attempt.NetworkMode)
+		}
+		if len(attempt.SecurityOpt) != 1 || attempt.SecurityOpt[0] != helperNoNewPrivileges {
+			t.Errorf("gpu probe attempt %d security options = %v", i, attempt.SecurityOpt)
+		}
+	}
+	if len(attempts[0].Resources.DeviceRequests) != 1 || attempts[1].Runtime != "nvidia" {
+		t.Error("the two ways of asking for a GPU must be kept")
 	}
 }

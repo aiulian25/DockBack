@@ -98,6 +98,10 @@ type Server struct {
 	// backup can't be mirrored twice concurrently (a wasteful re-upload race).
 	mirrorInFlight sync.Map // backupID -> struct{}
 
+	// containerLookup, when set, answers identifyContainer in place of the node's
+	// Docker daemon. Unset in a running server.
+	containerLookup func(ctx context.Context, nodeID, containerID string) (containerIdentity, error)
+
 	// purgeDeferred remembers why a forgotten node could not be purged, so the
 	// reason is logged when it changes and not on every sweep.
 	purgeDeferred sync.Map // node id -> reason

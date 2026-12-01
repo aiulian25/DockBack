@@ -795,37 +795,23 @@ func (s *Server) handleContainerDetail(w http.ResponseWriter, r *http.Request) {
 // On false it has already written the response, so callers just return.
 func (s *Server) resolveContainerForEdit(w http.ResponseWriter, r *http.Request) (nodeID, name, image string, ok bool) {
 	nodeID = r.PathValue("id")
-	cid := r.PathValue("cid")
-	cli, err := s.reg.Get(nodeID)
-	if err != nil {
-		errJSON(w, http.StatusBadGateway, err.Error())
-		return "", "", "", false
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	insp, err := cli.ContainerInspect(ctx, cid)
+	identity, err := s.identifyContainer(ctx, nodeID, r.PathValue("cid"))
 	if err != nil {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return "", "", "", false
 	}
-	if insp.Config != nil {
-		image = insp.Config.Image
-	}
-	return nodeID, strings.TrimPrefix(insp.Name, "/"), image, true
+	return nodeID, identity.Name, identity.Image, true
 }
 
 // handleSetContainerHooks saves a container's custom pre/post backup hooks.
 func (s *Server) handleSetContainerHooks(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	cid := r.PathValue("cid")
-	cli, err := s.reg.Get(id)
-	if err != nil {
-		errJSON(w, http.StatusBadGateway, err.Error())
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	d, err := dockercli.InspectContainer(ctx, cli, cid)
+	d, err := s.identifyContainer(ctx, id, cid)
 	if err != nil {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return
@@ -1264,14 +1250,9 @@ func (s *Server) handleSetBackupOptions(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleSetExportProfile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	cid := r.PathValue("cid")
-	cli, err := s.reg.Get(id)
-	if err != nil {
-		errJSON(w, http.StatusBadGateway, err.Error())
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	d, err := dockercli.InspectContainer(ctx, cli, cid)
+	d, err := s.identifyContainer(ctx, id, cid)
 	if err != nil {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return
@@ -1345,14 +1326,9 @@ func (s *Server) handleExportProfileImport(w http.ResponseWriter, r *http.Reques
 	}
 	id := r.PathValue("id")
 	cid := r.PathValue("cid")
-	cli, err := s.reg.Get(id)
-	if err != nil {
-		errJSON(w, http.StatusBadGateway, err.Error())
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	d, err := dockercli.InspectContainer(ctx, cli, cid)
+	d, err := s.identifyContainer(ctx, id, cid)
 	if err != nil {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return
@@ -1850,7 +1826,7 @@ func deleteRefusal(err error) (status int, ok bool) {
 	switch {
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound, true
-	case errors.Is(err, backup.ErrTargetHeld), errors.As(err, &inUse):
+	case errors.Is(err, backup.ErrTargetHeld), errors.Is(err, backup.ErrBackupBusy), errors.Is(err, backup.ErrBackupRunning), errors.As(err, &inUse):
 		return http.StatusConflict, true
 	}
 	return 0, false
@@ -4027,7 +4003,7 @@ func (s *Server) handleSetSettings(w http.ResponseWriter, r *http.Request) {
 	delete(req, stepUpCodeKey)
 	// The helper image is started against every container's data, so choosing
 	// another one is gated the same way (SEC-002).
-	needsFreshProof := authPolicyChange(req) || helperImageChange(req)
+	needsFreshProof := authPolicyChange(req) || helperImageChange(req) || s.turnsTripwireOff(req)
 	if needsFreshProof && !s.requireFreshAuth(w, r, stepUp) {
 		return
 	}

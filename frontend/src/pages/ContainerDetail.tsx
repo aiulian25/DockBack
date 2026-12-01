@@ -20,6 +20,7 @@ import BackupConsole from "../components/BackupConsole";
 import { RunLogPanel } from "../components/RunLog";
 import { Sparkline } from "../components/Sparkline";
 import { useToast } from "../components/Toast";
+import { useStepUp } from "../components/StepUpDialog";
 import { useStickyScroll } from "../hooks/useStickyScroll";
 import RestoreTimeline from "../components/RestoreTimeline";
 import StepUpPrompt from "../components/StepUpPrompt";
@@ -63,6 +64,7 @@ export default function ContainerDetail() {
   const { id = "", cid = "" } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
+  const { confirmed, dialog: stepUpDialog } = useStepUp();
   const [c, setC] = useState<ContainerInfo | null>(null);
   const [nodeName, setNodeName] = useState("");
   const [backups, setBackups] = useState<Backup[]>([]);
@@ -334,6 +336,7 @@ export default function ContainerDetail() {
 
   return (
     <div>
+      {stepUpDialog}
       {/* Breadcrumb */}
       <nav className="mb-6 flex items-center gap-2 text-xs uppercase tracking-wider text-on-surface-variant">
         <Link to="/servers" className="hover:text-primary">Servers</Link>
@@ -361,7 +364,7 @@ export default function ContainerDetail() {
               onClick={async () => {
                 if (!confirm("Clear the mass-change hold?\n\nRetention pruning resumes for this container and its suspect flags are reset. Only do this after reviewing the flagged backups.")) return;
                 setTripwireClearing(true);
-                try { await api.clearTripwire(id, cid); setTripwireHold(""); setMsg("Tripwire hold cleared — retention resumes for this container."); load(); }
+                try { await confirmed((credentials) => api.clearTripwire(id, cid, credentials)); setTripwireHold(""); setMsg("Tripwire hold cleared — retention resumes for this container."); load(); }
                 catch (e) { setErr((e as Error).message); }
                 finally { setTripwireClearing(false); }
               }}

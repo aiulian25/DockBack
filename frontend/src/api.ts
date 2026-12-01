@@ -1226,8 +1226,12 @@ export const api = {
   // upserts it; sending a whole library REPLACES it and needs replace:true, so an
   // import of someone else's commands can never happen by accident.
   exportPresets: () => req<{ presets: ExportPreset[] }>("GET", "/api/export-presets"),
-  saveExportPreset: (preset: ExportPreset) => req<{ preset: ExportPreset }>("POST", "/api/export-presets", { preset }),
-  importExportPresets: (presets: ExportPreset[]) => req<{ presets: ExportPreset[] }>("POST", "/api/export-presets", { presets, replace: true }),
+  // A preset supplies commands for every container whose image it matches, so
+  // adding or changing one is refused until the password is confirmed.
+  saveExportPreset: (preset: ExportPreset, credentials?: StepUpCredentials) =>
+    req<{ preset: ExportPreset }>("POST", "/api/export-presets", { preset, ...credentials }),
+  importExportPresets: (presets: ExportPreset[], credentials?: StepUpCredentials) =>
+    req<{ presets: ExportPreset[] }>("POST", "/api/export-presets", { presets, replace: true, ...credentials }),
   deleteExportPreset: (id: string) => req<{ status: string }>("DELETE", `/api/export-presets/${encodeURIComponent(id)}`),
 
   // slim=1 (perf Fix 8): list rows carry a compact `summary` instead of the raw
@@ -1286,7 +1290,8 @@ export const api = {
   deleteStandby: (id: string, cid: string) => req<{ status: string }>("DELETE", `/api/nodes/${id}/containers/${cid}/standby`),
   runStandby: (id: string, cid: string) => req<{ status: string }>("POST", `/api/nodes/${id}/containers/${cid}/standby/run`, {}),
   // F69: clear a container's mass-change retention hold after review.
-  clearTripwire: (id: string, cid: string) => req<{ status: string; rows_cleared: number }>("POST", `/api/nodes/${id}/containers/${cid}/tripwire/clear`, {}),
+  clearTripwire: (id: string, cid: string, credentials?: StepUpCredentials) =>
+    req<{ status: string; rows_cleared: number }>("POST", `/api/nodes/${id}/containers/${cid}/tripwire/clear`, { ...credentials }),
   // F73: field-by-field config-drift breakdown vs the newest successful backup.
   containerDrift: (id: string, cid: string) => req<{ changed: boolean; fields?: string[] }>("GET", `/api/nodes/${id}/containers/${cid}/drift`),
   // Per-container large-bind cutoff override (F12); gib <= 0 clears the override.

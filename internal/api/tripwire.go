@@ -29,6 +29,17 @@ func (s *Server) tripwireHoldReason(nodeID, target string) string {
 // flag on its rows — the operator has reviewed the event (F69). Audited.
 func (s *Server) handleClearTripwire(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
+	var credentials stepUpBody
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &credentials); err != nil {
+			errJSON(w, http.StatusBadRequest, "invalid request")
+			return
+		}
+	}
+	// A hold is the one thing a signed-in session cannot delete past (ADV-02).
+	if !s.requireFreshAuth(w, r, credentials) {
+		return
+	}
 	name, err := s.resolveContainerName(nodeID, r.PathValue("cid"))
 	if err != nil || name == "" {
 		errJSON(w, http.StatusBadGateway, "could not resolve container name")

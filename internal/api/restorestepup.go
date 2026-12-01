@@ -215,15 +215,8 @@ func boolWord(b bool) string {
 // every per-container setting uses, because a name survives the recreates a
 // container id does not.
 func (s *Server) containerNameFor(r *http.Request, nodeID, containerID string) (string, error) {
-	cli, err := s.reg.Get(nodeID)
-	if err != nil {
-		return "", err
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	insp, err := cli.ContainerInspect(ctx, containerID)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimPrefix(insp.Name, "/"), nil
+	identity, err := s.identifyContainer(ctx, nodeID, containerID)
+	return identity.Name, err
 }

@@ -20,6 +20,17 @@ import (
 // freezes every deletion of its backups until the operator clears the hold.
 var ErrTargetHeld = errors.New("this container is on hold after a suspicious change, so its backups cannot be deleted until the hold is cleared on its page")
 
+// ErrBackupBusy says a copy of the backup is being uploaded, or another delete of it
+// is under way. Deleting now would race with work that saves the row when it ends.
+var ErrBackupBusy = errors.New("this backup is being uploaded or deleted right now — try again when that has finished")
+
+// ErrBackupRunning says the backup has not finished. Its job would go on writing an
+// archive that no record describes; cancelling the run is the way to stop it.
+var ErrBackupRunning = errors.New("this backup is still running — cancel it first, then delete it")
+
+// backupStatusRunning is a backup whose job has not finished.
+const backupStatusRunning = "running"
+
 // BackupDeletion is what a delete did.
 type BackupDeletion struct {
 	// Removed says the backup left the catalog: no copy of it is stored any more.
@@ -69,6 +80,16 @@ func awaitingDeletion(loc Location, deletion CopyDeletion, now time.Time) Locati
 func (e *Engine) DeleteBackup(ctx context.Context, b *store.Backup) (BackupDeletion, error) {
 	if e.retentionHeld(b.NodeID, b.TargetName) {
 		return BackupDeletion{}, ErrTargetHeld
+	}
+	if b.Status == backupStatusRunning {
+		return BackupDeletion{}, ErrBackupRunning
+	}
+	if _, claimed := e.deleteClaims.LoadOrStore(b.ID, struct{}{}); claimed {
+		return BackupDeletion{}, ErrBackupBusy
+	}
+	defer e.deleteClaims.Delete(b.ID)
+	if _, uploading := e.mirrorClaims.Load(b.ID); uploading {
+		return BackupDeletion{}, ErrBackupBusy
 	}
 	deletions, remaining := e.deleteCopies(ctx, b)
 	if len(remaining) == 0 {

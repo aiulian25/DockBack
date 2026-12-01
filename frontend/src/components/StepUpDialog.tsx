@@ -2,7 +2,11 @@
 // confirmed. The first attempt goes out as it is. If the server answers "confirm
 // it's you", a dialog asks for the password (and code), and the same action is
 // tried again with them. Callers write the action once and render `dialog`.
-import { useCallback, useState } from "react";
+//
+// Several actions can be waiting at once (two switches flipped in a row). They
+// share the one prompt: a confirmation retries every one of them, and closing the
+// prompt fails every one of them, so no caller is left waiting for ever.
+import { useCallback, useRef, useState } from "react";
 import { StepUpCredentials, StepUpError } from "../api";
 import { Modal } from "./ui";
 import StepUpPrompt from "./StepUpPrompt";
@@ -12,65 +16,88 @@ export const STEP_UP_CANCELLED_MESSAGE = "not confirmed, so nothing was changed"
 
 type Action<T> = (credentials?: StepUpCredentials) => Promise<T>;
 
-interface Pending {
-  totp: boolean;
-  error: string;
-  confirm: (credentials: StepUpCredentials) => Promise<void>;
+/** One action waiting for the password, with the way to settle its caller. */
+interface Waiter {
+  /** Retries the action. Resolves true once it is settled, false if the server still wants the password. */
+  retry: (credentials: StepUpCredentials) => Promise<boolean>;
   cancel: () => void;
 }
 
+interface Prompt {
+  totp: boolean;
+  error: string;
+}
+
 export function useStepUp() {
-  const [pending, setPending] = useState<Pending | null>(null);
+  const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [busy, setBusy] = useState(false);
+  const waiters = useRef<Waiter[]>([]);
 
   const confirmed = useCallback(async <T,>(action: Action<T>): Promise<T> => {
     try {
       return await action();
     } catch (error) {
       if (!(error instanceof StepUpError)) throw error;
-      return askThenRetry(action, error.totp_required, setPending, setBusy);
+      const totp = error.totp_required;
+      return new Promise<T>((resolve, reject) => {
+        waiters.current.push(waiterFor(action, resolve, reject, setPrompt));
+        setPrompt((open) => open ?? { totp, error: "" });
+      });
     }
   }, []);
 
-  const dialog = pending && (
-    <Modal open onClose={pending.cancel} title="Confirm it's you" dismissible={!busy}>
-      <StepUpPrompt totp={pending.totp} busy={busy} error={pending.error}
-        onConfirm={(password, code) => { void pending.confirm({ password, code }); }} />
+  const confirm = useCallback(async (credentials: StepUpCredentials) => {
+    setBusy(true);
+    const stillWaiting: Waiter[] = [];
+    for (const waiter of waiters.current) {
+      const settled = await waiter.retry(credentials);
+      if (!settled) stillWaiting.push(waiter);
+    }
+    waiters.current = stillWaiting;
+    if (stillWaiting.length === 0) setPrompt(null);
+    setBusy(false);
+  }, []);
+
+  const cancel = useCallback(() => {
+    const abandoned = waiters.current;
+    waiters.current = [];
+    setPrompt(null);
+    abandoned.forEach((waiter) => waiter.cancel());
+  }, []);
+
+  const dialog = prompt && (
+    <Modal open onClose={cancel} title="Confirm it's you" dismissible={!busy}>
+      <StepUpPrompt totp={prompt.totp} busy={busy} error={prompt.error}
+        onConfirm={(password, code) => { void confirm({ password, code }); }} />
     </Modal>
   );
 
   return { confirmed, dialog };
 }
 
-// askThenRetry shows the prompt and settles once the action has gone through, has
-// failed for another reason, or the prompt was closed. A wrong password keeps the
-// prompt open with the server's message.
-function askThenRetry<T>(
+// waiterFor ties one refused action to its caller's promise. A retry that the
+// server refuses again (a wrong password) leaves the action waiting and puts the
+// server's reason on the prompt; any other outcome settles the caller.
+function waiterFor<T>(
   action: Action<T>,
-  totpRequired: boolean,
-  setPending: (pending: Pending | null) => void,
-  setBusy: (busy: boolean) => void,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const ask = (totp: boolean, message: string) => setPending({
-      totp,
-      error: message,
-      cancel: () => { setPending(null); reject(new Error(STEP_UP_CANCELLED_MESSAGE)); },
-      confirm: async (credentials) => {
-        setBusy(true);
-        try {
-          const result = await action(credentials);
-          setPending(null);
-          resolve(result);
-        } catch (error) {
-          if (error instanceof StepUpError) { ask(error.totp_required, error.message); return; }
-          setPending(null);
-          reject(error);
-        } finally {
-          setBusy(false);
+  resolve: (value: T) => void,
+  reject: (reason: unknown) => void,
+  setPrompt: (prompt: Prompt) => void,
+): Waiter {
+  return {
+    cancel: () => reject(new Error(STEP_UP_CANCELLED_MESSAGE)),
+    retry: async (credentials) => {
+      try {
+        resolve(await action(credentials));
+        return true;
+      } catch (error) {
+        if (error instanceof StepUpError) {
+          setPrompt({ totp: error.totp_required, error: error.message });
+          return false;
         }
-      },
-    });
-    ask(totpRequired, "");
-  });
+        reject(error);
+        return true;
+      }
+    },
+  };
 }

@@ -42,6 +42,9 @@ type Engine struct {
 	// mirrorClaims holds the backups being mirrored right now, whoever asked, so the
 	// drain, a manual send and a backfill cannot upload the same one twice.
 	mirrorClaims sync.Map // backupID -> struct{}
+	// deleteClaims holds the backups being deleted right now, so two deletes of one
+	// backup do not run side by side and an upload does not start under a delete.
+	deleteClaims sync.Map // backupID -> struct{}
 
 	Store   *store.Store
 	Reg     *dockercli.Registry
@@ -1852,6 +1855,9 @@ func (e *Engine) MirrorExisting(ctx context.Context, backupID string, destIDs []
 		return ErrMirrorBusy
 	}
 	defer e.mirrorClaims.Delete(backupID)
+	if _, deleting := e.deleteClaims.Load(backupID); deleting {
+		return ErrMirrorBusy
+	}
 	b, err := e.Store.GetBackup(backupID)
 	if err != nil {
 		return err

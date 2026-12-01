@@ -80,7 +80,7 @@ Without it, a repushed or hijacked `alpine:3.20` tag would simply be pulled and 
 Two more things limit what a wrong image could do:
 
 - **Changing the image, or re-pinning it, asks for your password again.** A browser left signed in cannot swap it.
-- **Helper containers run with no network** and with only the capabilities that copying files needs (no raw sockets, no changing user, no new privileges). They hand their result back over the Docker connection, so they have nowhere else to send it.
+- **Helper containers run with no network** and with only the capabilities that copying files needs (no raw sockets, no changing user, no new privileges). They hand their result back over the Docker connection, so they have nowhere else to send it. That includes the hardware probe behind the Machine page, which reads the host read-only. The GPU probe has no network either; its capabilities are left to the GPU runtime.
 
 ### What you see
 

@@ -157,3 +157,24 @@ func TestAStatementStopsAtItsTimeLimit(t *testing.T) {
 		t.Fatalf("the query ran %s past a %s limit", took, limit)
 	}
 }
+
+// ADV-07: the integrity check itself must run under its time limit. A limit that
+// has already passed can only be honoured by a check that looks at it.
+func TestTheIntegrityCheckHonoursItsTimeLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d")
+	seed, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.Exec(`CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES('a')`); err != nil {
+		t.Fatal(err)
+	}
+	seed.Close()
+
+	if verdict := sqliteIntegrityWithin(path, time.Minute); verdict != sqliteIntegrityOK {
+		t.Fatalf("with time to spare the check must pass, got %q", verdict)
+	}
+	if verdict := sqliteIntegrityWithin(path, time.Nanosecond); verdict == sqliteIntegrityOK {
+		t.Fatal("a check whose time is already up must not report the database as clean")
+	}
+}

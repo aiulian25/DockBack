@@ -142,12 +142,18 @@ func untrustedSQLiteDSN(path string, pragmas ...string) string {
 // sqliteIntegrity is the first line of PRAGMA integrity_check on path: "ok" for
 // a clean database, the first problem otherwise.
 func sqliteIntegrity(path string) string {
+	return sqliteIntegrityWithin(path, sqliteCheckTimeLimit)
+}
+
+// sqliteIntegrityWithin is sqliteIntegrity with the time the check may take: a
+// check that is not done by then answers with the reason it was stopped.
+func sqliteIntegrityWithin(path string, limit time.Duration) string {
 	db, err := openSnapshot(path)
 	if err != nil {
 		return err.Error()
 	}
 	defer db.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), sqliteCheckTimeLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	var verdict string
 	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&verdict); err != nil {

@@ -242,20 +242,15 @@ func (s *Server) handleSetCritical(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	cli, err := s.reg.Get(id)
-	if err != nil {
-		errJSON(w, http.StatusBadGateway, err.Error())
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	insp, err := cli.ContainerInspect(ctx, cid)
+	identity, err := s.identifyContainer(ctx, id, cid)
 	if err != nil {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	name := strings.TrimPrefix(insp.Name, "/")
-	if backup.DBEngine(insp.Config.Image) == "" {
+	name := identity.Name
+	if backup.DBEngine(identity.Image) == "" {
 		errJSON(w, http.StatusBadRequest, "low-RPO protection applies to database containers only")
 		return
 	}

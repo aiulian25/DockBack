@@ -330,10 +330,15 @@ func (s *Server) trustForwarded(r *http.Request) bool {
 	return s.trustedProxy(ip)
 }
 
-// onLocalNetwork reports whether ip is this machine or a private or link-local
-// address, as opposed to one routed on the public internet.
+// sharedAddressSpace is 100.64.0.0/10 (RFC 6598). It is not routed on the public
+// internet, and it is what overlay networks such as Tailscale and Netbird give their
+// nodes, so a reverse proxy reached over one connects from here (ADV-05).
+var sharedAddressSpace = net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// onLocalNetwork reports whether ip is this machine or a private, link-local or
+// shared-address-space address, as opposed to one routed on the public internet.
 func onLocalNetwork(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || sharedAddressSpace.Contains(ip)
 }
 
 // trustedProxy reports whether ip is one of our own configured reverse proxies.

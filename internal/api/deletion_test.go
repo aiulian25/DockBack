@@ -245,3 +245,26 @@ func TestNodeWithAHeldContainerIsNeitherRemovedNorPurged(t *testing.T) {
 		t.Fatal("a held backup must survive a purge attempt untouched")
 	}
 }
+
+// ADV-04, ADV-11: the delete endpoint says why a backup cannot be deleted yet.
+func TestDeleteOfARunningOrBusyBackupIsRefusedWithAReason(t *testing.T) {
+	s := chainTestServer(t)
+	running := &store.Backup{ID: "still-running", NodeID: deletionNode, TargetName: deletionTarget, Status: "running", CreatedAt: 1}
+	if err := s.store.CreateBackup(running); err != nil {
+		t.Fatal(err)
+	}
+	if code, reply := requestDelete(t, s, running.ID, ""); code != http.StatusConflict || reply.Error == "" {
+		t.Fatalf("deleting a running backup: %d %+v, want 409 with a reason", code, reply)
+	}
+	if backupStatus(t, s.store, running.ID) != "running" {
+		t.Fatal("the running backup must be left alone")
+	}
+
+	// The engine refuses a delete during an upload or another delete (tested there);
+	// here, that every such refusal reaches the client as a conflict, not an error.
+	for _, refusal := range []error{backup.ErrBackupBusy, backup.ErrBackupRunning, backup.ErrTargetHeld} {
+		if status, refused := deleteRefusal(refusal); !refused || status != http.StatusConflict {
+			t.Errorf("%v must answer 409, got %d (refusal=%v)", refusal, status, refused)
+		}
+	}
+}

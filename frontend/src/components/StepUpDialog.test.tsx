@@ -108,4 +108,50 @@ describe("useStepUp", () => {
     await expect(outcome).rejects.toThrow("server unreachable");
     expect(dialog()).toBeNull();
   });
+
+  // ADV-09: two actions refused close together share one prompt. Confirming must
+  // settle both, and closing must fail both: neither caller may wait for ever.
+  describe("with two actions waiting", () => {
+    const outcomes: Record<string, string> = {};
+    function TwoActions() {
+      const { confirmed, dialog } = useStepUp();
+      const start = (name: string) => {
+        outcomes[name] = "pending";
+        confirmed(protectedAction()).then(() => { outcomes[name] = "resolved"; }, () => { outcomes[name] = "rejected"; });
+      };
+      return (<><button id="first" onClick={() => start("first")}>A</button><button id="second" onClick={() => start("second")}>B</button>{dialog}</>);
+    }
+    const startBoth = async () => {
+      await act(async () => { root.render(<TwoActions />); });
+      await act(async () => {
+        (host.querySelector("#first") as HTMLButtonElement).click();
+        (host.querySelector("#second") as HTMLButtonElement).click();
+      });
+    };
+
+    it("settles both once the password is confirmed", async () => {
+      await startBoth();
+      await typePassword(PASSWORD);
+      await confirm();
+      expect(outcomes).toEqual({ first: "resolved", second: "resolved" });
+      expect(dialog()).toBeNull();
+    });
+
+    it("fails both when the prompt is closed", async () => {
+      await startBoth();
+      await act(async () => { dialog()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      expect(outcomes).toEqual({ first: "rejected", second: "rejected" });
+    });
+
+    it("keeps both waiting, with the reason, after a wrong password", async () => {
+      await startBoth();
+      await typePassword("wrong");
+      await confirm();
+      expect(outcomes).toEqual({ first: "pending", second: "pending" });
+      expect(dialog()?.textContent).toContain("password is incorrect");
+      await typePassword(PASSWORD);
+      await confirm();
+      expect(outcomes).toEqual({ first: "resolved", second: "resolved" });
+    });
+  });
 });

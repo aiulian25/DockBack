@@ -8,7 +8,7 @@
 # project, a localhost-only port, and throwaway volumes/containers, all removed
 # on exit. It only ever backs up the one throwaway container it creates.
 #
-# Twenty cases, selected with E2E_CASE:
+# Twenty-one cases, selected with E2E_CASE:
 #
 #   sentinel (default) — the drill above: volume data lost and brought back.
 #   deleted-binds      — the recovery of 2026-10-04: a RUNNING container whose
@@ -85,6 +85,10 @@
 #                        being deleted and names the copy that is left, it can no
 #                        longer be restored, and deleting it again once the
 #                        destination allows it removes the copy and the record.
+#   password-gates     — a signed-in session, with the password never sent again,
+#                        tries everything that would run a command in a container
+#                        or take ransomware protection off. Each is refused, nothing
+#                        runs, and the same hook saves once the password comes with it.
 #   pg-hash            — #18's content baseline: a PostgreSQL database with a
 #                        timestamptz column is backed up, restored into another
 #                        container, and the restored cluster is then put in a
@@ -96,6 +100,7 @@
 #   E2E_CASE=pg-hash ./scripts/e2e.sh
 #   E2E_CASE=offsite-envelope ./scripts/e2e.sh
 #   E2E_CASE=delete-incomplete ./scripts/e2e.sh
+#   E2E_CASE=password-gates ./scripts/e2e.sh
 #   E2E_CASE=offsite-window ./scripts/e2e.sh
 #   E2E_CASE=restore-outcome ./scripts/e2e.sh
 #   E2E_CASE=clone-redaction ./scripts/e2e.sh
@@ -186,6 +191,9 @@ cleanup() {
     docker run --rm -v "$(dirname "$HOSTDIR")":/p alpine rm -rf "/p/$(basename "$HOSTDIR")" >/dev/null 2>&1 || true
   fi
   "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  # Again, now that the app is gone: a helper it had started against the target
+  # can still hold the volume at the first attempt, which then fails in silence.
+  docker volume rm "$VOL" >/dev/null 2>&1 || true
   # #36: last, after every container this run made is gone — an image is not
   # removable while something built on it still exists.
   assert_no_leaked_images || fail "the run left images on the host"
@@ -1595,6 +1603,59 @@ case_delete_incomplete() {
   printf '\033[1;32mE2E PASSED (delete-incomplete): a copy that could not be deleted kept its backup listed, and the delete finished when it could.\033[0m\n'
 }
 
+# ── case: password-gates ─────────────────────────────────────────────────────
+
+case_password_gates() {
+  local CID NODE CONTAINER REFUSED=401
+  docker volume create "$VOL" >/dev/null
+  docker run -d --name "$TARGET" -v "$VOL":/data alpine sleep 900 >/dev/null
+  CID="$(find_container "$TARGET")"
+  NODE="$BASE/api/nodes/local"
+  CONTAINER="$NODE/containers/$CID"
+  # refused <what> <method> <url> <json> — the request must answer 401 on the session alone.
+  refused() {
+    local got
+    got="$(curl -sS -o /dev/null -w '%{http_code}' "${auth[@]}" -X "$2" "$3" -d "$4")"
+    [ "$got" = "$REFUSED" ] || fail "$1 answered $got with no password, want $REFUSED"
+    echo "  refused: $1"
+  }
+
+  step "Commands for a container, with no password"
+  refused "saving a hook" PUT "$CONTAINER/hooks" '{"pre":["id > /data/hook-proof"],"user":"0"}'
+  refused "saving an export profile" PUT "$CONTAINER/export-profile" \
+    '{"dir":"/data/export","export_cmd":"id > /data/profile-proof","import_cmd":"true","user":"0"}'
+  refused "saving a preset that matches the image" POST "$BASE/api/export-presets" \
+    '{"preset":{"name":"e2e","match":"alpine","dir":"/data/export","export_cmd":"mkdir -p /data/export && id > /data/preset-proof","import_cmd":"true","user":"0"}}'
+
+  step "The helper image and ransomware protection, with no password"
+  refused "changing the helper image" POST "$BASE/api/settings" '{"backup.sidecar_image":"example.test/helper:1"}'
+  refused "re-pinning the helper image" POST "$NODE/sidecar/repin" '{}'
+  refused "clearing a hold" POST "$CONTAINER/tripwire/clear" '{}'
+  refused "switching the tripwire off" POST "$BASE/api/settings" '{"tripwire.enabled":"false"}'
+  curl -fsS "${auth[@]}" -X PUT "$CONTAINER/restore-step-up" -d '{"require":true}' >/dev/null || fail "turning restore protection on must be free"
+  refused "turning restore protection off" PUT "$CONTAINER/restore-step-up" '{"require":false}'
+
+  step "A backup with app export runs none of it"
+  curl -fsS "${auth[@]}" -X POST "$BASE/api/backups" \
+    -d "{\"node_id\":\"local\",\"container_id\":\"$CID\",\"compression\":\"balanced\",\"destinations\":[],\"app_export\":true}" >/dev/null || true
+  local row i
+  for i in $(seq 1 40); do
+    row="$(curl -fsS -b "$JAR" "$BASE/api/backups?node_id=local&page_size=20" \
+      | jget '([b["status"] for b in d["items"] if b["target_name"]=="'"$TARGET"'"] or [""])[0]')"
+    case "$row" in success|failed) break ;; esac
+    sleep 2
+  done
+  [ -z "$(docker exec "$TARGET" sh -c 'ls /data/hook-proof /data/profile-proof /data/preset-proof 2>/dev/null')" ] \
+    || fail "a refused command ran inside the container"
+  echo "  no refused command left a trace in the container (backup ended: ${row:-not started})"
+
+  step "The same hook saves once the password comes with it"
+  curl -fsS "${auth[@]}" -X PUT "$CONTAINER/hooks" -d "{\"pre\":[\"true\"],$CONFIRM_PASSWORD}" >/dev/null \
+    || fail "a hook with the password must save"
+
+  printf '\033[1;32mE2E PASSED (password-gates): a signed-in session alone was refused every command and every protection switch.\033[0m\n'
+}
+
 # ── case: offsite-window ─────────────────────────────────────────────────────
 
 case_offsite_window() {
@@ -1982,9 +2043,10 @@ case "$E2E_CASE" in
   incremental-fidelity) case_incremental_fidelity ;;
   offsite-envelope) case_offsite_envelope ;;
   delete-incomplete) case_delete_incomplete ;;
+  password-gates) case_password_gates ;;
   offsite-window) case_offsite_window ;;
   restore-outcome) case_restore_outcome ;;
   clone-redaction) case_clone_redaction ;;
   stack-parity) case_stack_parity ;;
-  *) fail "unknown E2E_CASE '$E2E_CASE' (known: delete-incomplete, offsite-envelope, offsite-window, restore-outcome, clone-redaction, stack-parity, sentinel, pg-hash, deleted-binds, moved-bind, stack-folder, files-only, stack-selection, clone-ownership, clone-sandbox, revert-rollback, shutdown-holds, hook-cleanup, hold-required, incremental-fidelity)" ;;
+  *) fail "unknown E2E_CASE '$E2E_CASE' (known: password-gates, delete-incomplete, offsite-envelope, offsite-window, restore-outcome, clone-redaction, stack-parity, sentinel, pg-hash, deleted-binds, moved-bind, stack-folder, files-only, stack-selection, clone-ownership, clone-sandbox, revert-rollback, shutdown-holds, hook-cleanup, hold-required, incremental-fidelity)" ;;
 esac

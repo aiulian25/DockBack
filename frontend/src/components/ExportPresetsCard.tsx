@@ -14,6 +14,7 @@ import { Plus, Trash2, Download, Upload, Loader2, Pencil, Check, X, Lock, Layers
 import { api, ExportPreset } from "../api";
 import { Button, Card, Label } from "./ui";
 import { useToast } from "./Toast";
+import { useStepUp } from "./StepUpDialog";
 
 const blank = (): ExportPreset => ({ id: "", name: "", match: "", dir: "", export_cmd: "", import_cmd: "", verify_cmd: "", user: "" });
 
@@ -23,6 +24,7 @@ export default function ExportPresetsCard() {
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const toast = useToast();
+  const { confirmed, dialog: stepUpDialog } = useStepUp();
 
   const load = useCallback(() => {
     api.exportPresets().then((r) => setPresets(r.presets || [])).catch(() => setPresets([]));
@@ -36,7 +38,7 @@ export default function ExportPresetsCard() {
     if (!draft) return;
     setBusy(true);
     try {
-      await api.saveExportPreset(draft);
+      await confirmed((credentials) => api.saveExportPreset(draft, credentials));
       setDraft(null); load();
       toast.success(`Saved preset "${draft.name.trim()}"`);
     } catch (e) { toast.error(`Couldn't save preset: ${(e as Error).message}`); }
@@ -83,7 +85,7 @@ export default function ExportPresetsCard() {
     )) return;
     setBusy(true);
     try {
-      await api.importExportPresets(parsed);
+      await confirmed((credentials) => api.importExportPresets(parsed, credentials));
       load();
       toast.success(`Imported ${parsed.length} preset(s) — review the commands below`);
     } catch (e) { toast.error(`Couldn't import presets: ${(e as Error).message}`); }
@@ -104,6 +106,7 @@ export default function ExportPresetsCard() {
 
   return (
     <Card className="mt-5 p-5">
+      {stepUpDialog}
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-lg font-semibold"><Layers size={18} className="text-primary" /> App-native export presets</div>
         <div className="flex flex-wrap gap-2">

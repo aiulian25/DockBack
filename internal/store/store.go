@@ -1763,16 +1763,38 @@ func (s *Store) CreateBackup(b *Backup) error {
 	return err
 }
 
+// ErrBackupNotSaved says a save reached no row: the backup was deleted, or is being
+// deleted, since the caller loaded it. Whatever the caller just did for that
+// backup (uploaded a copy, finished a run) is recorded nowhere, so it must know.
+var ErrBackupNotSaved = errors.New("the backup was deleted in the meantime, so nothing was saved")
+
 // UpdateBackup persists mutable fields after work completes.
+//
+// The caller's row may be older than the catalog's: an upload or a run holds it
+// for minutes. A save therefore never brings a backup back out of
+// BackupStatusDeleting (ADV-03), and reports ErrBackupNotSaved when it changed no
+// row, where it used to succeed in silence.
 func (s *Store) UpdateBackup(b *Backup) error {
 	if b.LocationsJSON == "" {
 		b.LocationsJSON = "[]"
 	}
-	_, err := s.db.Exec(`UPDATE backups SET status=?, verified=?, size_bytes=?, cipher_sha256=?,
-		storage_key=?, manifest_json=?, verification_json=?, locations=?, error=?, completed_at=?, last_verified_at=?, duration_ms=? WHERE id=?`,
+	result, err := s.db.Exec(`UPDATE backups SET status=?, verified=?, size_bytes=?, cipher_sha256=?,
+		storage_key=?, manifest_json=?, verification_json=?, locations=?, error=?, completed_at=?, last_verified_at=?, duration_ms=?
+		WHERE id=? AND (status<>? OR ?=?)`,
 		b.Status, b.Verified, b.SizeBytes, b.CipherSHA256, b.StorageKey, b.ManifestJSON,
-		b.VerificationJSON, b.LocationsJSON, b.Error, b.CompletedAt, b.LastVerifiedAt, b.DurationMs, b.ID)
-	return err
+		b.VerificationJSON, b.LocationsJSON, b.Error, b.CompletedAt, b.LastVerifiedAt, b.DurationMs,
+		b.ID, BackupStatusDeleting, b.Status, BackupStatusDeleting)
+	if err != nil {
+		return err
+	}
+	saved, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if saved == 0 {
+		return ErrBackupNotSaved
+	}
+	return nil
 }
 
 // UpdateBackupManifest replaces only a backup's manifest-of-record JSON — used by
@@ -1949,10 +1971,13 @@ func (s *Store) GetBackup(id string) (*Backup, error) {
 }
 
 // ListBackups returns backups, optionally filtered by node, newest first.
-// CountBackups returns the number of catalog entries (for the app-backup summary).
+// CountBackups returns how many backups the catalog holds, for the callers that
+// ask "is there anything here to protect or recover" (the app-backup summary, the
+// key reminder, the recovery wizard). A backup that is only waiting for its last
+// copy to be deleted is not one of them (ADV-10).
 func (s *Store) CountBackups() (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM backups`).Scan(&n)
+	err := s.db.QueryRow(`SELECT count(*) FROM backups WHERE status<>?`, BackupStatusDeleting).Scan(&n)
 	return n, err
 }
 

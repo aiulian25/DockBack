@@ -22,12 +22,15 @@ func TestTrustForwardedAllowlist(t *testing.T) {
 	// No allowlist: a peer on this machine or a private network may be the proxy
 	// nobody listed; a peer on a public address is a client making a claim (SEC-005).
 	s := &Server{cfg: &config.Config{TrustProxy: true}}
-	for _, local := range []string{"127.0.0.1:5000", "172.20.0.1:5000", "10.0.0.7:5000", "[::1]:5000"} {
+	// 100.64.0.0/10 is where overlay networks (Tailscale, Netbird) put a proxy (ADV-05).
+	for _, local := range []string{"127.0.0.1:5000", "172.20.0.1:5000", "10.0.0.7:5000", "[::1]:5000",
+		"100.100.1.1:5000", "100.64.0.9:5000", "100.127.255.254:5000", "[::ffff:10.0.0.1]:5000"} {
 		if !s.trustForwarded(reqFrom(local)) {
 			t.Errorf("with no allowlist a local peer %s must be trusted", local)
 		}
 	}
-	for _, public := range []string{"203.0.113.9:5000", "198.51.100.7:5000", "[2001:db8::1]:5000"} {
+	for _, public := range []string{"203.0.113.9:5000", "198.51.100.7:5000", "[2001:db8::1]:5000",
+		"100.63.255.255:5000", "100.128.0.1:5000", "[::ffff:203.0.113.9]:5000"} {
 		if s.trustForwarded(reqFrom(public)) {
 			t.Errorf("with no allowlist a public peer %s must not be trusted", public)
 		}

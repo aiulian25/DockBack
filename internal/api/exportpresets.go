@@ -112,6 +112,9 @@ func (s *Server) handleListExportPresets(w http.ResponseWriter, r *http.Request)
 }
 
 type saveExportPresetsReq struct {
+	// A preset is commands that run in every container whose image it matches, so
+	// adding or changing one asks for the password again (ADV-01).
+	stepUpBody
 	// One preset upserts a single entry; Presets replaces the whole library
 	// (the import path). Exactly one form is accepted per request, so an import
 	// can never be mistaken for an edit or silently merged.
@@ -161,6 +164,9 @@ func (s *Server) handleSaveExportPresets(w http.ResponseWriter, r *http.Request)
 			}
 			list = append(list, p)
 		}
+		if !s.freshProofForPresets(w, r, req.stepUpBody, list) {
+			return
+		}
 		if err := s.saveExportPresets(list); err != nil {
 			errJSON(w, http.StatusInternalServerError, err.Error())
 			return
@@ -193,6 +199,9 @@ func (s *Server) handleSaveExportPresets(w http.ResponseWriter, r *http.Request)
 				list[i].ID = backup.NewID()
 			}
 			seen[list[i].ID] = true
+		}
+		if !s.freshProofForPresets(w, r, req.stepUpBody, list) {
+			return
 		}
 		if err := s.saveExportPresets(list); err != nil {
 			errJSON(w, http.StatusInternalServerError, err.Error())

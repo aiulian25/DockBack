@@ -124,6 +124,25 @@ func ProbeNvidiaSMI(ctx context.Context, c *client.Client) ([]NvidiaStat, error)
 // retrying and can say something actionable.
 var errNoGPURuntime = errors.New("no GPU-capable container runtime on this host (NVIDIA Container Toolkit not installed?)")
 
+// gpuProbeHostConfigs is the two ways to request a GPU, newest first. Either way
+// the probe asks the driver a question and prints the answer, so it gets no network
+// and no new privileges (ADV-06). Its capabilities are left to the GPU runtime,
+// which sets the container up and was not available to test a narrower set against.
+func gpuProbeHostConfigs() []*container.HostConfig {
+	gpuRequest := container.Resources{DeviceRequests: []container.DeviceRequest{
+		{Driver: "nvidia", Count: -1, Capabilities: [][]string{{"gpu"}}},
+	}}
+	attempts := []*container.HostConfig{
+		{AutoRemove: false, Resources: gpuRequest},
+		{AutoRemove: false, Runtime: "nvidia"},
+	}
+	for _, attempt := range attempts {
+		attempt.NetworkMode = helperNetwork
+		attempt.SecurityOpt = []string{helperNoNewPrivileges}
+	}
+	return attempts
+}
+
 // runNvidiaQuery executes ONE field set in a throwaway container.
 func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []string) ([]NvidiaStat, error) {
 	cfg := &container.Config{
@@ -138,12 +157,7 @@ func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []
 	// Two ways to request a GPU, newest first. DeviceRequests is the modern
 	// `--gpus all`; Runtime "nvidia" is the older toolkit registration. Trying
 	// both is what makes this work on old and new Docker installs alike.
-	attempts := []*container.HostConfig{
-		{AutoRemove: false, Resources: container.Resources{DeviceRequests: []container.DeviceRequest{
-			{Driver: "nvidia", Count: -1, Capabilities: [][]string{{"gpu"}}},
-		}}},
-		{AutoRemove: false, Runtime: "nvidia"},
-	}
+	attempts := gpuProbeHostConfigs()
 
 	var created container.CreateResponse
 	var err error

@@ -485,12 +485,11 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 				AttachStdout: true, AttachStderr: true,
 				Labels: sidecarLabels(),
 			},
-			&container.HostConfig{
-				AutoRemove: false,
-				// READ-ONLY host visibility. No privileged, no cap_add, no /dev/mem —
-				// which is why DIMM-level detail (dmidecode) is deliberately out of scope.
-				Mounts: mounts,
-			},
+			// READ-ONLY host visibility. No privileged, no /dev/mem — which is why
+			// DIMM-level detail (dmidecode) is deliberately out of scope. It sees more
+			// of the host than any other helper, so it is confined like the rest: it
+			// reads files and prints, and needs no network to do that (ADV-06).
+			confineHelper(&container.HostConfig{AutoRemove: false, Mounts: mounts}),
 			nil, nil, "")
 		if err == nil {
 			break
