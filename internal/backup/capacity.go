@@ -45,10 +45,11 @@ const (
 type RestoreCapacity struct {
 	// Path is the host location this was measured for.
 	Path string `json:"path"`
-	// Filesystem and MountPoint identify WHICH disk answered — the distinction
-	// the whole feature exists to make.
+	// Filesystem identifies WHICH disk answered — the distinction the whole
+	// feature exists to make. It is the device as df names it: the check is
+	// given the one folder it measures, and that does not show where the host
+	// mounts the disk.
 	Filesystem string `json:"filesystem,omitempty"`
-	MountPoint string `json:"mount_point,omitempty"`
 
 	PayloadBytes int64 `json:"payload_bytes"`
 	FreeBytes    int64 `json:"free_bytes"`
@@ -88,7 +89,6 @@ func EvaluateRestoreCapacity(payload int64, usage dockercli.FSUsage, targetPath 
 	c := RestoreCapacity{
 		Path:         targetPath,
 		Filesystem:   usage.Filesystem,
-		MountPoint:   usage.MountPoint,
 		PayloadBytes: payload,
 		FreeBytes:    usage.FreeBytes,
 		TotalBytes:   usage.TotalBytes,
@@ -111,15 +111,12 @@ func (c RestoreCapacity) RefusalMessage(targetName string) string {
 		"restoring %s here would fill the disk: it needs about %s, and %s (on %s) has %s free, "+
 			"which would leave %s where at least %s must stay clear — %s short. "+
 			"Restore it to a path on a filesystem with more room (the restore dialog's host-path remap moves the whole stack in one step), or free space here first",
-		targetName, humanBytes(c.PayloadBytes), c.Path, c.mountLabel(), humanBytes(c.FreeBytes),
+		targetName, humanBytes(c.PayloadBytes), c.Path, c.filesystemLabel(), humanBytes(c.FreeBytes),
 		humanBytes(c.AfterBytes), humanBytes(c.MarginBytes), humanBytes(shortfall))
 }
 
-// mountLabel names the filesystem the way an operator recognises it.
-func (c RestoreCapacity) mountLabel() string {
-	if c.MountPoint != "" {
-		return c.MountPoint
-	}
+// filesystemLabel names the filesystem the way df names it.
+func (c RestoreCapacity) filesystemLabel() string {
 	if c.Filesystem != "" {
 		return c.Filesystem
 	}
@@ -210,6 +207,16 @@ func CommonPathBase(paths []string) string {
 	return base
 }
 
+// restoreDestinationUsage measures the filesystem a restore writes to: the
+// daemon's own store for a clone, whose data goes into fresh volumes there, and
+// the target path's otherwise.
+func restoreDestinationUsage(ctx context.Context, cli *client.Client, target string, clone bool) (dockercli.FSUsage, error) {
+	if clone {
+		return dockercli.DaemonStoreFreeBytes(ctx, cli)
+	}
+	return dockercli.FSFreeBytes(ctx, cli, target)
+}
+
 // guardRestoreCapacity refuses a restore that would leave the destination
 // filesystem below its safety margin, BEFORE anything is created.
 //
@@ -236,7 +243,7 @@ func (e *Engine) guardRestoreCapacity(ctx context.Context, cli *client.Client, b
 	if payload <= 0 {
 		return nil
 	}
-	usage, err := dockercli.FSFreeBytes(ctx, cli, target)
+	usage, err := restoreDestinationUsage(ctx, cli, target, clone)
 	if err != nil {
 		e.logf(b.ID, "INFO", "Could not read free space for %s (%v) — restoring without a capacity check", target, err)
 		return nil
@@ -251,7 +258,7 @@ func (e *Engine) guardRestoreCapacity(ctx context.Context, cli *client.Client, b
 		measured = "estimated from the stored archive"
 	}
 	e.logf(b.ID, "INFO", "Capacity check: about %s to restore (%s) into %s on %s, which has %s free — about %s would remain",
-		humanBytes(capacity.PayloadBytes), measured, target, capacity.mountLabel(),
+		humanBytes(capacity.PayloadBytes), measured, target, capacity.filesystemLabel(),
 		humanBytes(capacity.FreeBytes), humanBytes(capacity.AfterBytes))
 	return nil
 }

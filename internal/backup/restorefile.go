@@ -58,6 +58,18 @@ func (e *Engine) RestoreOneFile(ctx context.Context, b *store.Backup, source, na
 	if err != nil {
 		return err
 	}
+	// Before anything is read or set aside: a file that lies where the target
+	// mounts the Docker socket, or a folder it lies in, is not put back
+	// (withheldmounts.go).
+	if refusal := refusalOfAWithheldMount(ctx, cli, targetID, dest); refusal != nil {
+		return refusal
+	}
+	// The same chain walk as ExtractOne, held the same way (DBC-005).
+	release, lerr := e.leaseChain(readerFileRead, b)
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
 
 	write := func(hdr *tar.Header, r io.Reader) error {
 		// Only a regular file can be written back. A backup's tar can legitimately

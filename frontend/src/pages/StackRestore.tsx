@@ -825,7 +825,7 @@ const BIND_ACTIONS: Record<BindSourcePlan["action"], { label: string; tone: stri
 // judge that. Refusal turns it red and the confirm button is already blocked.
 function CapacityPanel({ c }: { c: RestoreCapacity }) {
   const tone = capacityTone(c);
-  const where = c.mount_point || c.filesystem || "the destination filesystem";
+  const where = c.filesystem || "the destination filesystem";
   return (
     <Card className={`p-5 ${c.refuse ? "border-error/30 bg-error/10" : tone === "warning" ? "border-warning/40" : ""}`}>
       <div className={`flex flex-wrap items-center gap-2 font-semibold text-${tone}`}>

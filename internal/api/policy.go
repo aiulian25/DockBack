@@ -145,17 +145,22 @@ func (sc Schedule) cronSpec() (string, error) {
 	return "", fmt.Errorf("unknown schedule kind %q", sc.Kind)
 }
 
-// nextRun returns the next fire time after `from`, or zero if not schedulable.
+// nextRun returns the next fire time after `from`, or zero if not schedulable. A
+// schedule that names times of day keeps to them across a clock change (SO-1).
 func (sc Schedule) nextRun(from time.Time) time.Time {
 	spec, err := sc.cronSpec()
 	if err != nil {
 		return time.Time{}
 	}
-	s, err := cron.ParseStandard(spec)
+	parsed, err := cron.ParseStandard(spec)
 	if err != nil {
 		return time.Time{}
 	}
-	return s.Next(from)
+	timesOfDay, namesTimesOfDay := parsed.(*cron.SpecSchedule)
+	if !namesTimesOfDay {
+		return parsed.Next(from)
+	}
+	return nextRunOnTheWallClock(timesOfDay, from)
 }
 
 // interval is the gap between the schedule's next two runs after `from`, or zero
@@ -796,46 +801,241 @@ func scheduleDue(sc Schedule, lastRun, now time.Time, missThreshold time.Duratio
 	return true, next, now.Sub(next) > missThreshold
 }
 
-// schedulerTick evaluates every named schedule independently (F6): each keeps its
-// own last_run baseline in its row and catches up at most one missed window.
+// scheduleWindowLayout is how a schedule's window is named in logs and alerts, in
+// the server's own time zone.
+const scheduleWindowLayout = "2006-01-02 15:04"
+
+// schedulerTick accounts for the due window of every named schedule and hands out
+// what fired windows still owe (F6, DBC-011). Each schedule keeps its own last_run
+// baseline in its row and catches up at most one missed window.
+//
+// The tick is owned work (DBC-009). It records what windows owe and queues their
+// backups, so a stop waits for it; and once DockBack is stopping it does nothing,
+// which leaves a window that is due whole for the next start.
 func (s *Server) schedulerTick() {
+	end, admitted := s.admitWork()
+	if !admitted {
+		return
+	}
+	defer end()
+	now := time.Now()
+	s.fireDueSchedules(now)
+	s.handOutOwedWindows(now)
+}
+
+func (s *Server) fireDueSchedules(now time.Time) {
 	rows, err := s.store.ListSchedules()
 	if err != nil {
 		return
 	}
-	now := time.Now()
 	for _, row := range rows {
-		sc := scheduleFromRow(row)
-		if !sc.Enabled || len(sc.Targets) == 0 {
-			continue
-		}
-		if row.LastRun == 0 {
-			// First evaluation: establish a baseline so we fire at the NEXT
-			// scheduled time, not immediately.
-			row.LastRun = now.Unix()
-			row.NextRun = unixOrZero(sc.nextRun(now))
-			_ = s.store.UpsertSchedule(row)
-			continue
-		}
-		fire, scheduledAt, missed := scheduleDue(sc, time.Unix(row.LastRun, 0), now, scheduleMissThreshold)
-		if !fire {
-			continue
-		}
-		// Catch up at most ONE missed window: advance last_run to now so a long
-		// outage doesn't replay every window (no stampede).
-		row.LastRun = now.Unix()
-		row.NextRun = unixOrZero(sc.nextRun(now))
-		_ = s.store.UpsertSchedule(row)
-		if missed {
-			when := scheduledAt.Format("2006-01-02 15:04")
-			s.logSink("schedule", "WARN", fmt.Sprintf("Missed scheduled window %q at %s (app was down) — running catch-up backup now", sc.Name, when))
-			// Operational alert: a scheduled window was missed (the app was down
-			// at backup time) — surface it, not just the log.
-			s.notify(notify.KindMissedSchedule, "Missed scheduled backup",
-				fmt.Sprintf("The scheduled backup %q window at %s was missed because DockBack wasn't running. A catch-up backup is running now, but check why the app was down.", sc.Name, when))
-		}
-		s.runScheduleTargets(sc)
+		s.fireIfDue(row, now)
 	}
+}
+
+// fireIfDue accounts for a schedule's window once it is due. The baseline moves
+// and what the window owes is recorded in one transaction (DBC-011). The baseline
+// used to move first and on its own, so a process that died or was stopped before
+// the last target was handed out left a window that was accounted for and never
+// backed up.
+//
+// A schedule's time of day is read in the server's own time zone. The window is
+// recorded as the instant that came to.
+func (s *Server) fireIfDue(row *store.Schedule, now time.Time) {
+	schedule := scheduleFromRow(row)
+	if !schedule.Enabled || len(schedule.Targets) == 0 {
+		return
+	}
+	if row.LastRun == 0 {
+		// First evaluation: establish a baseline so we fire at the NEXT
+		// scheduled time, not immediately.
+		row.LastRun = now.Unix()
+		row.NextRun = unixOrZero(schedule.nextRun(now))
+		_ = s.store.UpsertSchedule(row)
+		return
+	}
+	fire, scheduledAt, missed := scheduleDue(schedule, time.Unix(row.LastRun, 0), now, scheduleMissThreshold)
+	if !fire {
+		return
+	}
+	when := scheduledAt.Format(scheduleWindowLayout)
+	// Catch up at most ONE missed window: last_run moves to now so a long
+	// outage doesn't replay every window (no stampede).
+	fired, err := s.store.FireSchedule(store.ScheduleFiring{
+		ScheduleID: row.ID, Baseline: row.LastRun, FiredAt: now.Unix(), NextRun: unixOrZero(schedule.nextRun(now)),
+		ScheduledAt: scheduledAt.Unix(), PlanJSON: row.OptionsJSON, Targets: len(schedule.Targets),
+	})
+	if err != nil {
+		s.logSink("schedule", "WARN", fmt.Sprintf("The %s window of %q could not be recorded (%v) — it stays due and is tried again shortly", when, schedule.Name, err))
+		return
+	}
+	if !fired || !missed {
+		return
+	}
+	s.logSink("schedule", "WARN", fmt.Sprintf("Missed scheduled window %q at %s (app was down) — running catch-up backup now", schedule.Name, when))
+	// Operational alert: a scheduled window was missed (the app was down
+	// at backup time) — surface it, not just the log.
+	s.notify(notify.KindMissedSchedule, "Missed scheduled backup",
+		fmt.Sprintf("The scheduled backup %q window at %s was missed because DockBack wasn't running. A catch-up backup is running now, but check why the app was down.", schedule.Name, when))
+}
+
+// handOutOwedWindows settles what fired windows still owe: the window this tick
+// has just accounted for, and whatever an earlier tick or an earlier start left
+// behind. A window that a later window of the same schedule has overtaken is not
+// handed out: one run catches a schedule up, however many of its windows went by.
+func (s *Server) handOutOwedWindows(now time.Time) {
+	owing, err := s.store.OwedScheduleOccurrences()
+	if err != nil {
+		s.logSink("schedule", "WARN", fmt.Sprintf("What fired schedule windows still owe could not be read (%v) — tried again shortly", err))
+		return
+	}
+	latest := latestWindowPerSchedule(owing)
+	for _, occurrence := range owing {
+		if latest[occurrence.ScheduleID] != occurrence.ID {
+			s.withdrawOvertakenWindow(occurrence)
+			continue
+		}
+		s.handOutWindow(occurrence, now)
+	}
+}
+
+// latestWindowPerSchedule names, for each schedule, the newest of its windows
+// that still owes something. owing is oldest first.
+func latestWindowPerSchedule(owing []*store.ScheduleOccurrence) map[string]int64 {
+	latest := map[string]int64{}
+	for _, occurrence := range owing {
+		latest[occurrence.ScheduleID] = occurrence.ID
+	}
+	return latest
+}
+
+// plannedSchedule is the schedule as it stood when the occurrence's window fired.
+func plannedSchedule(occurrence *store.ScheduleOccurrence) Schedule {
+	return scheduleFromRow(&store.Schedule{ID: occurrence.ScheduleID, OptionsJSON: occurrence.PlanJSON, Enabled: true})
+}
+
+func windowOf(occurrence *store.ScheduleOccurrence) string {
+	return time.Unix(occurrence.ScheduledAt, 0).Format(scheduleWindowLayout)
+}
+
+// notUnderWay leaves out the targets whose app-consistent snapshot this start is
+// running. They stay owed until the run is over, and must not be started twice.
+func (s *Server) notUnderWay(owed []store.ScheduleIntent) []store.ScheduleIntent {
+	waiting := make([]store.ScheduleIntent, 0, len(owed))
+	for _, intent := range owed {
+		if _, underWay := s.owedSnapshots.Load(intent); underWay {
+			continue
+		}
+		waiting = append(waiting, intent)
+	}
+	return waiting
+}
+
+// withdrawOvertakenWindow takes an older window's targets off what is owed: the
+// schedule's newer window backs the same targets up.
+func (s *Server) withdrawOvertakenWindow(occurrence *store.ScheduleOccurrence) {
+	waiting := s.notUnderWay(occurrence.Owed)
+	if len(waiting) == 0 {
+		return
+	}
+	for _, intent := range waiting {
+		s.takeOffWhatIsOwed(intent)
+	}
+	s.logSink("schedule", "WARN", fmt.Sprintf("The %s window of %q still owed %d target(s) when its next window fired — the newer run covers them",
+		windowOf(occurrence), plannedSchedule(occurrence).Name, len(waiting)))
+}
+
+// handOutWindow takes on every target a fired window still owes.
+func (s *Server) handOutWindow(occurrence *store.ScheduleOccurrence, now time.Time) {
+	waiting := s.notUnderWay(occurrence.Owed)
+	if len(waiting) == 0 {
+		return
+	}
+	run := s.newScheduleRun(plannedSchedule(occurrence))
+	leftByAnEarlierTick := occurrence.FiredAt < now.Unix()
+	if leftByAnEarlierTick {
+		s.logSink("schedule", "INFO", fmt.Sprintf("Finishing the %s window of %q — %d target(s) had not been handed out", windowOf(occurrence), run.schedule.Name, len(waiting)))
+	}
+	for _, intent := range waiting {
+		if s.isStopping() {
+			return
+		}
+		s.handOutTarget(run, intent)
+	}
+	s.reportScheduleRun(run)
+}
+
+// handOutTarget takes on what one owed target comes to. A target is owed until
+// its backups are in the queue or its snapshot is over, so whatever a stop cuts
+// short here is handed out by the next start.
+func (s *Server) handOutTarget(run *scheduleRun, intent store.ScheduleIntent) {
+	if intent.Position >= len(run.schedule.Targets) {
+		s.logSink("schedule", "WARN", fmt.Sprintf("A target owed by %q is not in the plan recorded for its window — nothing can be backed up for it", run.schedule.Name))
+		s.takeOffWhatIsOwed(intent)
+		return
+	}
+	work := s.scheduledTargetWork(run, run.schedule.Targets[intent.Position])
+	if s.isStopping() {
+		return
+	}
+	if work.snapshot != nil {
+		s.startOwedSnapshot(run, intent, *work.snapshot)
+		return
+	}
+	run.started += s.queueOwed(run, intent, work.backups)
+}
+
+// queueOwed queues what a fired window owes for one target, and returns how many
+// backups that came to. A container whose backup from this schedule has not
+// started is left out (SO-5): where backups outlast their schedule's interval,
+// one waits for each container instead of one more at every window. Looking and
+// queuing are one step, so a run asked for by hand at the same moment cannot put
+// a second backup in between.
+func (s *Server) queueOwed(run *scheduleRun, intent store.ScheduleIntent, backups []scheduledBackup) (queued int) {
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
+	wanted := s.withoutStillWaiting(run, backups)
+	if !s.enqueueOwedBackups(queueNameOf(run.schedule), intent, wanted) {
+		return 0
+	}
+	return len(wanted)
+}
+
+// takeOffWhatIsOwed settles a target that has nothing to queue: it came to
+// nothing, its snapshot is over, or a newer window covers it.
+func (s *Server) takeOffWhatIsOwed(intent store.ScheduleIntent) (taken bool) {
+	if _, err := s.store.SettleScheduleIntent(intent, nil); err != nil {
+		s.logSink("schedule", "WARN", fmt.Sprintf("A scheduled target could not be taken off what its window owes (%v) — DockBack may back it up again", err))
+		return false
+	}
+	return true
+}
+
+// startOwedSnapshot starts the app-consistent snapshot a window owes. The run is
+// in no queue, so the target stays owed while it is under way: a snapshot the
+// process dies or stops under is started again by the next start.
+func (s *Server) startOwedSnapshot(run *scheduleRun, intent store.ScheduleIntent, snapshot stackSnapshot) {
+	s.owedSnapshots.Store(intent, struct{}{})
+	if s.startScheduledSnapshot(snapshot, func(cutShort bool) { s.owedSnapshotOver(intent, cutShort) }) {
+		run.started++ // the stack counts as one scheduled unit
+		return
+	}
+	s.owedSnapshots.Delete(intent)
+	if s.isStopping() {
+		return
+	}
+	s.logSink("schedule", "WARN", fmt.Sprintf(snapshotBusyLine, snapshot.stack, snapshot.nodeName))
+	s.takeOffWhatIsOwed(intent)
+}
+
+// owedSnapshotOver settles an owed snapshot whose run is over, however it ended;
+// one that DockBack stopping cut short stays owed. If the catalog refuses to take
+// it off, it stays marked as under way, so that this start does not run it again.
+func (s *Server) owedSnapshotOver(intent store.ScheduleIntent, cutShort bool) {
+	if !cutShort && !s.takeOffWhatIsOwed(intent) {
+		return
+	}
+	s.owedSnapshots.Delete(intent)
 }
 
 // unixOrZero returns t.Unix() or 0 for a zero time (unschedulable spec).
@@ -957,206 +1157,387 @@ func scheduleTargetIn(list []ScheduleTarget, t ScheduleTarget) bool {
 	return false
 }
 
-// runScheduleTargets backs up every targeted container of one schedule to the
-// policy destinations (resolved per node). Specific targets are resolved by NAME
-// to their current container (surviving recreation); a target whose container no
-// longer exists is skipped with a WARN and a throttled alert, and — when
-// schedule.autoclean_missing_days is set — auto-removed after that grace period
-// (PLAN §4.2/§4.7, F13).
-func (s *Server) runScheduleTargets(sc Schedule) {
-	count := 0
-	now := time.Now().Unix()
-	autocleanDays := s.autocleanMissingDays()
-	var toRemove []ScheduleTarget
-	// Per-run cache of each node's container list (all states) so multiple targets
-	// on one node don't re-list, and specific targets can be resolved by name.
-	listCache := map[string][]*dockercli.Container{}
-	nodeList := func(nodeID string) ([]*dockercli.Container, bool) {
-		if cs, ok := listCache[nodeID]; ok {
-			return cs, true
-		}
-		cli, err := s.reg.Get(nodeID)
-		if err != nil {
-			return nil, false
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		cs, err := dockercli.ListContainers(ctx, cli)
-		cancel()
-		if err != nil {
-			return nil, false
-		}
-		listCache[nodeID] = cs
-		return cs, true
+// scheduleListTimeout bounds one node's container list during a schedule run.
+const scheduleListTimeout = 20 * time.Second
+
+// snapshotBusyLine is logged when a scheduled app-consistent snapshot is skipped
+// because its stack is held: the stack, then its node.
+const snapshotBusyLine = "Skipping app-consistent snapshot of stack %q on %q — a backup or restore of it is already in progress"
+
+// stillWaitingLine is logged when a schedule does not queue a container's backup
+// because the one it queued earlier has not started: the container, the
+// schedule, then when the earlier one was queued.
+const stillWaitingLine = "Not queuing a second backup of %q for %q — the one this schedule queued at %s has not started yet"
+
+// stillRunningLine is logged when a schedule run by hand leaves a container out
+// because the backup the schedule queued for it is running: the container, then
+// the schedule.
+const stillRunningLine = "Skipping %q for %q — the backup this schedule queued for it is still running"
+
+// unnamedScheduleInLogs is what a schedule without a name is called in a log line.
+const unnamedScheduleInLogs = "schedule"
+
+// unsavedScheduleQueueName is what the queue knows the deprecated single schedule
+// by. Its backups still have to be told from those no schedule queued, and a
+// saved schedule's id is hexadecimal, so it is never this.
+const unsavedScheduleQueueName = "single-schedule"
+
+// scheduleRun is one pass over a schedule's targets: all of them when the
+// schedule is run by hand, those a fired window still owes when the scheduler
+// hands them out.
+type scheduleRun struct {
+	schedule      Schedule
+	began         time.Time
+	autocleanDays int
+	// listed caches each node's containers (all states) for the pass, so several
+	// targets on one node don't list it again and a target can be resolved by name.
+	listed  map[string][]*dockercli.Container
+	started int // containers queued; an app-consistent stack counts as one
+}
+
+func (s *Server) newScheduleRun(schedule Schedule) *scheduleRun {
+	return &scheduleRun{
+		schedule: schedule, began: time.Now(), autocleanDays: s.autocleanMissingDays(),
+		listed: map[string][]*dockercli.Container{},
 	}
+}
 
-	for _, t := range sc.Targets {
-		node, err := s.store.GetNode(t.NodeID)
-		if err != nil {
+// stackSnapshot is one app-consistent run of a whole stack.
+type stackSnapshot struct {
+	nodeID       string
+	nodeName     string
+	stack        string
+	destinations []string
+}
+
+// targetWork is what a schedule target comes to on its node as it stands: backups
+// to queue one by one, or one app-consistent snapshot of a stack. It is neither
+// for a target that is missing, unreachable or not due again yet.
+type targetWork struct {
+	backups  []scheduledBackup
+	snapshot *stackSnapshot
+}
+
+// runScheduleTargets backs up every target of a schedule now, for a run asked for
+// by hand, to the policy destinations (resolved per node). No window owes these
+// backups, so nothing is recorded as owed: they are queued as they are found.
+func (s *Server) runScheduleTargets(schedule Schedule) {
+	run := s.newScheduleRun(schedule)
+	for _, target := range schedule.Targets {
+		s.startUnowedWork(run, s.scheduledTargetWork(run, target))
+	}
+	s.reportScheduleRun(run)
+}
+
+func (s *Server) startUnowedWork(run *scheduleRun, work targetWork) {
+	if work.snapshot != nil {
+		s.startUnowedSnapshot(run, *work.snapshot)
+		return
+	}
+	run.started += s.queueAskedForByHand(run, work.backups)
+}
+
+// queueAskedForByHand queues a target's backups for a run asked for by hand, and
+// returns how many that came to. A container whose backup from this schedule is
+// not over yet is left out (SO-3): it waits, or it is running. A run asked for a
+// second time, after the answer to the first was lost, then backs nothing up
+// twice. A backup somebody else asked for holds nothing back — another
+// schedule's, or one from the container's own page — because it may go to
+// other destinations than this schedule's. Looking and queuing are one step, so
+// two requests a moment apart cannot both find nothing there.
+func (s *Server) queueAskedForByHand(run *scheduleRun, backups []scheduledBackup) (queued int) {
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
+	wanted := s.withoutUnderWayForSchedule(run, backups)
+	for _, owed := range wanted {
+		s.enqueueJob(s.newScheduledJob(queueNameOf(run.schedule), owed))
+	}
+	return len(wanted)
+}
+
+// withoutUnderWayForSchedule leaves out the containers whose backup from this
+// schedule is not over yet, and says so.
+func (s *Server) withoutUnderWayForSchedule(run *scheduleRun, backups []scheduledBackup) []scheduledBackup {
+	wanted := make([]scheduledBackup, 0, len(backups))
+	for _, owed := range backups {
+		if !s.underWayForSchedule(queueNameOf(run.schedule), owed.options) {
+			wanted = append(wanted, owed)
 			continue
 		}
-		cs, ok := nodeList(t.NodeID)
-		if !ok {
-			s.logSink("schedule", "WARN", fmt.Sprintf("Skipping node %q — unreachable this run", node.Name))
+		s.sayUnderWay(run, owed)
+	}
+	return wanted
+}
+
+// sayUnderWay logs why a run asked for by hand left a container out: the
+// schedule's backup of it still waits, or it is running.
+func (s *Server) sayUnderWay(run *scheduleRun, owed scheduledBackup) {
+	waiting := s.waitingForSchedule(queueNameOf(run.schedule), owed.options)
+	if waiting != nil {
+		s.sayStillWaiting(run, owed, waiting, "INFO")
+		return
+	}
+	s.logSink("schedule", "INFO", fmt.Sprintf(stillRunningLine, owed.containerName, nameInLogs(run.schedule)))
+}
+
+// withoutStillWaiting leaves out the containers whose backup from this schedule
+// is in the queue and has not started, and warns of each: a window that finds
+// its last backup still waiting is a schedule set tighter than its backups run.
+func (s *Server) withoutStillWaiting(run *scheduleRun, backups []scheduledBackup) []scheduledBackup {
+	wanted := make([]scheduledBackup, 0, len(backups))
+	for _, owed := range backups {
+		waiting := s.waitingForSchedule(queueNameOf(run.schedule), owed.options)
+		if waiting == nil {
+			wanted = append(wanted, owed)
 			continue
 		}
-		// F27: a schedule may override its offsite destinations; otherwise use the
-		// effective per-node policy set. scheduledBackupOptions always marks them
-		// explicit, so an override to an empty list means local-only.
-		dests := scheduleDests(sc, s.effectivePolicy(t.NodeID).Destinations)
+		s.sayStillWaiting(run, owed, waiting, "WARN")
+	}
+	return wanted
+}
 
-		// F47: a STACK target backs up a whole compose project. Handled before the
-		// container/whole-node branch below (a stack target has empty container fields,
-		// so it must not fall through to the whole-node path).
-		if t.Stack != "" {
-			var members []*dockercli.Container
-			for _, c := range cs {
-				if c.Stack == t.Stack {
-					members = append(members, c)
-				}
-			}
-			label := "stack:" + t.Stack
-			if len(members) == 0 {
-				// No current members — F13 auto-clean bookkeeping, keyed on the stack.
-				key := scheduleMissingKey(t.NodeID, label)
-				firstSeen := int64(0)
-				if v, _ := s.store.GetSetting(key, "0"); v != "" {
-					firstSeen, _ = strconv.ParseInt(v, 10, 64)
-				}
-				newFirst, remove := missingTargetAction(firstSeen, autocleanDays, now)
-				if newFirst != firstSeen {
-					_ = s.store.SetSetting(key, strconv.FormatInt(newFirst, 10))
-				}
-				if remove {
-					toRemove = append(toRemove, t)
-					_ = s.store.DeleteSetting(key)
-					s.logSink("schedule", "INFO", fmt.Sprintf("Auto-removed scheduled stack %q on %q — no members for over %d day(s)", t.Stack, node.Name, autocleanDays))
-					_ = s.store.Audit("scheduler", "schedule.target.autoremoved", t.NodeID+"/"+label, fmt.Sprintf("schedule=%q missing_days=%d", sc.Name, autocleanDays))
-				} else {
-					s.logSink("schedule", "WARN", fmt.Sprintf("Scheduled stack %q on %q has no current members — skipping", t.Stack, node.Name))
-					s.notifyThrottled(notify.KindTargetMissing, t.NodeID+"/"+label,
-						"Scheduled backup target missing",
-						fmt.Sprintf("The stack %q on %s is scheduled for automatic backup but has no current members — it was skipped. Remove it from the schedule in Settings, or recreate the stack.", t.Stack, node.Name),
-						targetMissingCooldown)
-				}
-				continue
-			}
-			// Members present — clear any stale missing marker.
-			if v, _ := s.store.GetSetting(scheduleMissingKey(t.NodeID, label), ""); v != "" {
-				_ = s.store.DeleteSetting(scheduleMissingKey(t.NodeID, label))
-			}
+// sayStillWaiting logs that a container was left out for a backup queued before
+// this pass began. One this very pass queued is a schedule that names the
+// container twice, or a request that arrived twice at once: nothing is waiting
+// that an operator needs to hear about.
+func (s *Server) sayStillWaiting(run *scheduleRun, owed scheduledBackup, waiting *queuedJob, level string) {
+	if !waiting.queuedAt.Before(run.began) {
+		return
+	}
+	s.logSink("schedule", level, fmt.Sprintf(stillWaitingLine, owed.containerName, nameInLogs(run.schedule), waiting.queuedAt.Format(scheduleWindowLayout)))
+}
 
-			if t.Consistent {
-				// The same run the Backup Stack button starts. F79: each service
-				// resolves its own remembered options, exactly like a
-				// non-consistent scheduled run of the same container.
-				nodeID := t.NodeID
-				started := s.startConsistentStackBackup(nodeID, t.Stack, dests, "", func(cid, name string) backup.Options {
-					return s.scheduledBackupOptions(nodeID, cid, name, dests)
-				})
-				if !started {
-					s.logSink("schedule", "WARN", fmt.Sprintf("Skipping app-consistent snapshot of stack %q on %q — a backup or restore of it is already in progress", t.Stack, node.Name))
-					continue
-				}
-				count++ // the stack counts as one scheduled unit
-				continue
-			}
+// queueNameOf is what the queue knows a schedule by: its id, or a fixed name for
+// the deprecated single schedule, which has none.
+func queueNameOf(schedule Schedule) string {
+	if schedule.ID == "" {
+		return unsavedScheduleQueueName
+	}
+	return schedule.ID
+}
 
-			// Non-consistent stack: enqueue each current member (concurrent fan-out).
-			for _, c := range members {
-				if skip, remaining := s.frequencySkip(t.NodeID, c.Name); skip {
-					s.logSink("schedule", "INFO", fmt.Sprintf("Skipping %q — min backup interval not yet elapsed (~%s remaining)", c.Name, remaining.Round(time.Minute)))
-					continue
-				}
-				s.enqueueBackup(node.Name, s.scheduledBackupOptions(t.NodeID, c.ID, c.Name, dests), prioScheduled)
-				count++
-			}
-			continue
-		}
+func nameInLogs(schedule Schedule) string {
+	if schedule.Name == "" {
+		return unnamedScheduleInLogs
+	}
+	return schedule.Name
+}
 
-		// Build (id, name) pairs to back up for this target.
-		type ct struct{ id, name string }
-		var targets []ct
-		if t.ContainerName == "" && t.ContainerID == "" {
-			// Whole-node target: every running container, plus stopped ones when the
-			// schedule opts in (F9) — chosen the way Full Server Backup chooses, so
-			// test clones (F219) and ignored containers are left out of both.
-			for _, c := range nodeBackupTargets(cs, sc.IncludeStopped, s.ignoredOn(t.NodeID)) {
-				targets = append(targets, ct{c.ID, c.Name})
-			}
-		} else {
-			// Specific target: resolve by name (preferred), else legacy id.
-			var found *dockercli.Container
-			for _, c := range cs {
-				if (t.ContainerName != "" && c.Name == t.ContainerName) ||
-					(t.ContainerName == "" && c.ID == t.ContainerID) {
-					found = c
-					break
-				}
-			}
-			if found == nil {
-				label := t.ContainerName
-				if label == "" {
-					label = t.ContainerID
-				}
-				// Auto-clean bookkeeping (F13): remember when the target first went
-				// missing; after the grace period, drop it so it stops alerting forever.
-				key := scheduleMissingKey(t.NodeID, label)
-				firstSeen := int64(0)
-				if v, _ := s.store.GetSetting(key, "0"); v != "" {
-					firstSeen, _ = strconv.ParseInt(v, 10, 64)
-				}
-				newFirst, remove := missingTargetAction(firstSeen, autocleanDays, now)
-				if newFirst != firstSeen {
-					_ = s.store.SetSetting(key, strconv.FormatInt(newFirst, 10))
-				}
-				if remove {
-					toRemove = append(toRemove, t)
-					_ = s.store.DeleteSetting(key)
-					s.logSink("schedule", "INFO", fmt.Sprintf("Auto-removed scheduled target %q on %q — missing for over %d day(s)", label, node.Name, autocleanDays))
-					_ = s.store.Audit("scheduler", "schedule.target.autoremoved", t.NodeID+"/"+label, fmt.Sprintf("schedule=%q missing_days=%d", sc.Name, autocleanDays))
-				} else {
-					s.logSink("schedule", "WARN", fmt.Sprintf("Scheduled target %q on %q no longer exists — skipping (remove it from the schedule in Settings, or recreate the container)", label, node.Name))
-					s.notifyThrottled(notify.KindTargetMissing, t.NodeID+"/"+label,
-						"Scheduled backup target missing",
-						fmt.Sprintf("The container %q on %s is scheduled for automatic backup but no longer exists — it was skipped. Remove it from the schedule in Settings, or restore/recreate the container.", label, node.Name),
-						targetMissingCooldown)
-				}
-				continue
-			}
-			// Resolved — clear any stale missing marker so a recreated container
-			// doesn't carry an old first-seen timestamp (F13).
-			label := t.ContainerName
-			if label == "" {
-				label = t.ContainerID
-			}
-			if v, _ := s.store.GetSetting(scheduleMissingKey(t.NodeID, label), ""); v != "" {
-				_ = s.store.DeleteSetting(scheduleMissingKey(t.NodeID, label))
-			}
-			targets = append(targets, ct{found.ID, found.Name})
-		}
+func (s *Server) startUnowedSnapshot(run *scheduleRun, snapshot stackSnapshot) {
+	if !s.startScheduledSnapshot(snapshot, nil) {
+		s.logSink("schedule", "WARN", fmt.Sprintf(snapshotBusyLine, snapshot.stack, snapshot.nodeName))
+		return
+	}
+	run.started++ // the stack counts as one scheduled unit
+}
 
-		for _, tg := range targets {
-			// Per-container frequency throttle: skip a container whose min backup
-			// interval hasn't elapsed since its last successful backup, so a "large"
-			// container can back up less often than the global schedule (PLAN §4.2).
-			if skip, remaining := s.frequencySkip(t.NodeID, tg.name); skip {
-				s.logSink("schedule", "INFO", fmt.Sprintf("Skipping %q — min backup interval not yet elapsed (~%s remaining)", tg.name, remaining.Round(time.Minute)))
-				continue
-			}
-			// Scheduled priority + jitter: a fleet-wide window is staggered and
-			// yields to interactive backups. Options honor the container's remembered
-			// manual choices (compression / app-native export / save image), F3.
-			s.enqueueBackup(node.Name, s.scheduledBackupOptions(t.NodeID, tg.id, tg.name, dests), prioScheduled)
-			count++
+// startScheduledSnapshot starts the same run the Backup Stack button starts. F79:
+// each service resolves its own remembered options, exactly like a
+// non-consistent scheduled run of the same container.
+func (s *Server) startScheduledSnapshot(snapshot stackSnapshot, whenOver func(cutShort bool)) bool {
+	return s.startConsistentStackBackup(snapshot.nodeID, snapshot.stack, snapshot.destinations, "", func(containerID, name string) backup.Options {
+		return s.scheduledBackupOptions(snapshot.nodeID, containerID, name, snapshot.destinations)
+	}, whenOver)
+}
+
+func (s *Server) reportScheduleRun(run *scheduleRun) {
+	label := nameInLogs(run.schedule)
+	s.logSink("schedule", "INFO", fmt.Sprintf("Scheduled backup %q started for %d container(s)", label, run.started))
+	_ = s.store.Audit("scheduler", "schedule.run", label, fmt.Sprintf("%d containers", run.started))
+}
+
+// scheduledTargetWork resolves one schedule target against its node as it stands.
+// Specific targets are resolved by NAME to their current container (surviving
+// recreation); a target whose container no longer exists is skipped with a WARN
+// and a throttled alert, and — when schedule.autoclean_missing_days is set —
+// auto-removed after that grace period (PLAN §4.2/§4.7, F13).
+func (s *Server) scheduledTargetWork(run *scheduleRun, target ScheduleTarget) targetWork {
+	node, err := s.store.GetNode(target.NodeID)
+	if err != nil {
+		return targetWork{}
+	}
+	containers, reachable := s.listedForRun(run, target.NodeID)
+	if !reachable && s.isStopping() {
+		return targetWork{}
+	}
+	if !reachable {
+		s.logSink("schedule", "WARN", fmt.Sprintf("Skipping node %q — unreachable this run", node.Name))
+		return targetWork{}
+	}
+	// F27: a schedule may override its offsite destinations; otherwise use the
+	// effective per-node policy set. scheduledBackupOptions always marks them
+	// explicit, so an override to an empty list means local-only.
+	destinations := scheduleDests(run.schedule, s.effectivePolicy(target.NodeID).Destinations)
+	// F47: a STACK target backs up a whole compose project. It is told apart
+	// first: a stack target has empty container fields, so it must not fall
+	// through to the whole-node path.
+	if target.Stack != "" {
+		return s.scheduledStackWork(run, target, node, containers, destinations)
+	}
+	chosen := s.scheduledContainers(run, target, node, containers)
+	return targetWork{backups: s.scheduledBackups(node, chosen, destinations)}
+}
+
+// listedForRun lists a node's containers once per run. The list stops with
+// DockBack, so a stop does not wait out a node that is slow to answer.
+func (s *Server) listedForRun(run *scheduleRun, nodeID string) (containers []*dockercli.Container, reachable bool) {
+	if listed, known := run.listed[nodeID]; known {
+		return listed, true
+	}
+	daemon, err := s.reg.Get(nodeID)
+	if err != nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(s.rootContext(), scheduleListTimeout)
+	defer cancel()
+	listed, err := dockercli.ListContainers(ctx, daemon)
+	if err != nil {
+		return nil, false
+	}
+	run.listed[nodeID] = listed
+	return listed, true
+}
+
+func (s *Server) scheduledStackWork(run *scheduleRun, target ScheduleTarget, node *store.Node, containers []*dockercli.Container, destinations []string) targetWork {
+	members := stackMembers(containers, target.Stack)
+	if len(members) == 0 {
+		// No current members — F13 auto-clean bookkeeping, keyed on the stack.
+		s.settleMissingTarget(run, target, missingStack(target.Stack, node.Name, run.autocleanDays))
+		return targetWork{}
+	}
+	s.forgetMissingTarget(target.NodeID, stackTargetLabel(target.Stack))
+	if target.Consistent {
+		return targetWork{snapshot: &stackSnapshot{nodeID: target.NodeID, nodeName: node.Name, stack: target.Stack, destinations: destinations}}
+	}
+	// Non-consistent stack: each current member is queued (concurrent fan-out).
+	return targetWork{backups: s.scheduledBackups(node, members, destinations)}
+}
+
+func stackMembers(containers []*dockercli.Container, stack string) []*dockercli.Container {
+	var members []*dockercli.Container
+	for _, container := range containers {
+		if container.Stack == stack {
+			members = append(members, container)
 		}
 	}
-	// Persist any auto-removed targets to this schedule's row (once, F13).
-	s.removeScheduleTargets(sc.ID, toRemove)
+	return members
+}
 
-	label := sc.Name
+// scheduledContainers is what a whole-node or single-container target backs up.
+func (s *Server) scheduledContainers(run *scheduleRun, target ScheduleTarget, node *store.Node, containers []*dockercli.Container) []*dockercli.Container {
+	wholeNode := target.ContainerName == "" && target.ContainerID == ""
+	if wholeNode {
+		// Every running container, plus stopped ones when the schedule opts in
+		// (F9) — chosen the way Full Server Backup chooses, so test clones (F219)
+		// and ignored containers are left out of both.
+		return nodeBackupTargets(containers, run.schedule.IncludeStopped, s.ignoredOn(target.NodeID))
+	}
+	label := target.ContainerName
 	if label == "" {
-		label = "schedule"
+		label = target.ContainerID
 	}
-	s.logSink("schedule", "INFO", fmt.Sprintf("Scheduled backup %q started for %d container(s)", label, count))
-	_ = s.store.Audit("scheduler", "schedule.run", label, fmt.Sprintf("%d containers", count))
+	found := targetedContainer(containers, target)
+	if found == nil {
+		// Auto-clean bookkeeping (F13): remember when the target first went
+		// missing; after the grace period, drop it so it stops alerting forever.
+		s.settleMissingTarget(run, target, missingContainer(label, node.Name, run.autocleanDays))
+		return nil
+	}
+	// Resolved — clear any stale missing marker so a recreated container
+	// doesn't carry an old first-seen timestamp (F13).
+	s.forgetMissingTarget(target.NodeID, label)
+	return []*dockercli.Container{found}
+}
+
+// targetedContainer resolves a specific target by name (preferred), else legacy id.
+func targetedContainer(containers []*dockercli.Container, target ScheduleTarget) *dockercli.Container {
+	for _, container := range containers {
+		byName := target.ContainerName != "" && container.Name == target.ContainerName
+		byLegacyID := target.ContainerName == "" && container.ID == target.ContainerID
+		if byName || byLegacyID {
+			return container
+		}
+	}
+	return nil
+}
+
+// scheduledBackups is one backup of each container that is due. Per-container
+// frequency throttle: a container whose min backup interval hasn't elapsed since
+// its last successful backup is skipped, so a "large" container can back up less
+// often than the global schedule (PLAN §4.2). Options honor the container's
+// remembered manual choices (compression / app-native export / save image), F3.
+func (s *Server) scheduledBackups(node *store.Node, containers []*dockercli.Container, destinations []string) []scheduledBackup {
+	backups := make([]scheduledBackup, 0, len(containers))
+	for _, container := range containers {
+		if skip, remaining := s.frequencySkip(node.ID, container.Name); skip {
+			s.logSink("schedule", "INFO", fmt.Sprintf("Skipping %q — min backup interval not yet elapsed (~%s remaining)", container.Name, remaining.Round(time.Minute)))
+			continue
+		}
+		backups = append(backups, scheduledBackup{
+			nodeName: node.Name, containerName: container.Name,
+			options: s.scheduledBackupOptions(node.ID, container.ID, container.Name, destinations),
+		})
+	}
+	return backups
+}
+
+// missingTarget is how a schedule target that is not on its node is described.
+type missingTarget struct {
+	label   string // what its first-seen marker and its alert are keyed on
+	removed string // the log line when it is taken out of the schedule
+	skipped string // the log line when it is only skipped
+	alert   string
+}
+
+func stackTargetLabel(stack string) string { return "stack:" + stack }
+
+func missingStack(stack, nodeName string, autocleanDays int) missingTarget {
+	return missingTarget{
+		label:   stackTargetLabel(stack),
+		removed: fmt.Sprintf("Auto-removed scheduled stack %q on %q — no members for over %d day(s)", stack, nodeName, autocleanDays),
+		skipped: fmt.Sprintf("Scheduled stack %q on %q has no current members — skipping", stack, nodeName),
+		alert:   fmt.Sprintf("The stack %q on %s is scheduled for automatic backup but has no current members — it was skipped. Remove it from the schedule in Settings, or recreate the stack.", stack, nodeName),
+	}
+}
+
+func missingContainer(label, nodeName string, autocleanDays int) missingTarget {
+	return missingTarget{
+		label:   label,
+		removed: fmt.Sprintf("Auto-removed scheduled target %q on %q — missing for over %d day(s)", label, nodeName, autocleanDays),
+		skipped: fmt.Sprintf("Scheduled target %q on %q no longer exists — skipping (remove it from the schedule in Settings, or recreate the container)", label, nodeName),
+		alert:   fmt.Sprintf("The container %q on %s is scheduled for automatic backup but no longer exists — it was skipped. Remove it from the schedule in Settings, or restore/recreate the container.", label, nodeName),
+	}
+}
+
+// settleMissingTarget is the F13 bookkeeping for a target that is not on its
+// node: it remembers when the target first went missing, and once the grace
+// period has passed takes it out of the saved schedule.
+func (s *Server) settleMissingTarget(run *scheduleRun, target ScheduleTarget, missing missingTarget) {
+	key := scheduleMissingKey(target.NodeID, missing.label)
+	firstSeen := int64(0)
+	if recorded, _ := s.store.GetSetting(key, "0"); recorded != "" {
+		firstSeen, _ = strconv.ParseInt(recorded, 10, 64)
+	}
+	newFirst, remove := missingTargetAction(firstSeen, run.autocleanDays, run.began.Unix())
+	if newFirst != firstSeen {
+		_ = s.store.SetSetting(key, strconv.FormatInt(newFirst, 10))
+	}
+	if !remove {
+		s.logSink("schedule", "WARN", missing.skipped)
+		s.notifyThrottled(notify.KindTargetMissing, target.NodeID+"/"+missing.label,
+			"Scheduled backup target missing", missing.alert, targetMissingCooldown)
+		return
+	}
+	s.removeScheduleTargets(run.schedule.ID, []ScheduleTarget{target})
+	_ = s.store.DeleteSetting(key)
+	s.logSink("schedule", "INFO", missing.removed)
+	_ = s.store.Audit("scheduler", "schedule.target.autoremoved", target.NodeID+"/"+missing.label, fmt.Sprintf("schedule=%q missing_days=%d", run.schedule.Name, run.autocleanDays))
+}
+
+// forgetMissingTarget clears the first-seen marker of a target that is back.
+func (s *Server) forgetMissingTarget(nodeID, label string) {
+	key := scheduleMissingKey(nodeID, label)
+	if recorded, _ := s.store.GetSetting(key, ""); recorded != "" {
+		_ = s.store.DeleteSetting(key)
+	}
 }

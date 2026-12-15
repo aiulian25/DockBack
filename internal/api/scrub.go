@@ -22,6 +22,9 @@ import (
 const (
 	scrubTickInterval    = 30 * time.Minute
 	defaultScrubPerCycle = 3
+	// scheduledScrubTimeout and manualVerifyTimeout bound the re-read of one copy.
+	scheduledScrubTimeout = time.Hour
+	manualVerifyTimeout   = 30 * time.Minute
 )
 
 // scrubIntervalDays is the configured re-verify cadence (0 = scrub disabled).
@@ -63,11 +66,18 @@ func (s *Server) startScrub() {
 }
 
 // scrubTick re-verifies the most-overdue successful backups (bounded per cycle).
+// A cycle is owned work (DBC-009): shutdown stops the read in flight and waits for
+// it, the copy stays due, and no cycle starts once shutdown has begun.
 func (s *Server) scrubTick() {
 	days := s.scrubIntervalDays()
 	if days <= 0 {
 		return
 	}
+	end, admitted := s.admitWork()
+	if !admitted {
+		return
+	}
+	defer end()
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).Unix()
 	// Slim projection (perf Fix 7): batch selection reads only
 	// status/locations/last-verified/created. The few selected backups are
@@ -82,7 +92,7 @@ func (s *Server) scrubTick() {
 		if gerr != nil {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		ctx, cancel := context.WithTimeout(s.rootContext(), scheduledScrubTimeout)
 		s.engine.Scrub(ctx, full, t.Source)
 		cancel()
 	}
@@ -221,9 +231,17 @@ func (s *Server) handleVerifyBackup(w http.ResponseWriter, r *http.Request) {
 	} else if source == "" && !hasLocalCopy(locs) {
 		source = firstDataDestID(locs)
 	}
+	// Owned work, admitted before the request is answered (DBC-009): shutdown
+	// stops the read and waits for it, and no read starts once it has begun.
+	endOp, admitted := s.admitWork()
+	if !admitted {
+		errJSON(w, http.StatusServiceUnavailable, stoppingMessage)
+		return
+	}
 	_ = s.store.Audit(userFrom(r), "backup.verify", b.ID, b.TargetName+" source="+firstNonEmptyStr(source, "local"))
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer endOp()
+		ctx, cancel := context.WithTimeout(s.rootContext(), manualVerifyTimeout)
 		defer cancel()
 		s.engine.Scrub(ctx, b, source)
 	}()

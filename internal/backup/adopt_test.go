@@ -12,12 +12,15 @@ import (
 	"dockback/internal/store"
 )
 
+// orphanCiphertext is the archive writeOrphan stores.
+const orphanCiphertext = "ciphertext-bytes-here"
+
 // writeOrphan puts a `.dback` archive + its (signed, readable) manifest sidecar on
 // be under archiveKey, signed with signKey — WITHOUT creating a catalog row.
 func writeOrphan(t *testing.T, e *Engine, be storage.Backend, archiveKey string, man Manifest, signKey []byte) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := be.Put(ctx, archiveKey, strings.NewReader("ciphertext-bytes-here")); err != nil {
+	if _, err := be.Put(ctx, archiveKey, strings.NewReader(orphanCiphertext)); err != nil {
 		t.Fatal(err)
 	}
 	// A real manifest always records WHICH master key wrapped its DEK (packEncryptStore
@@ -62,7 +65,8 @@ func TestAdoptFromBackend(t *testing.T) {
 	}, other)
 
 	// First run: exactly one adopted (ours), one skipped (third-key).
-	adopted, skipped, err := e.AdoptFromBackend(ctx, be, "S3 offsite", "dest-1", "s3")
+	adoption, err := e.AdoptFromBackend(ctx, be, "S3 offsite", "dest-1", "s3")
+	adopted, skipped := adoption.Adopted, adoption.Skipped
 	if err != nil {
 		t.Fatalf("adopt: %v", err)
 	}
@@ -96,7 +100,7 @@ func TestAdoptFromBackend(t *testing.T) {
 	if b.StorageKey != "node1/web/2026-01-01_00-00-00_abc.dback" {
 		t.Errorf("storage key = %q", b.StorageKey)
 	}
-	if b.SizeBytes != int64(len("ciphertext-bytes-here")) {
+	if b.SizeBytes != int64(len(orphanCiphertext)) {
 		t.Errorf("size = %d, want the stat'd archive size", b.SizeBytes)
 	}
 	var locs []Location
@@ -110,7 +114,8 @@ func TestAdoptFromBackend(t *testing.T) {
 	}
 
 	// Second run is idempotent: nothing new, the ours-one now counts as skipped.
-	adopted2, skipped2, err := e.AdoptFromBackend(ctx, be, "S3 offsite", "dest-1", "s3")
+	adoption2, err := e.AdoptFromBackend(ctx, be, "S3 offsite", "dest-1", "s3")
+	adopted2, skipped2 := adoption2.Adopted, adoption2.Skipped
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +157,8 @@ func TestAdoptSkipReportRevealsOnlyTheFingerprint(t *testing.T) {
 		TargetName: "their-confidential-app", CreatedAt: "2026-05-05T00:00:00Z",
 	}, other)
 
-	_, skipped, err := e.AdoptFromBackend(context.Background(), be, "shared bucket", "d1", "s3")
+	adoption, err := e.AdoptFromBackend(context.Background(), be, "shared bucket", "d1", "s3")
+	skipped := adoption.Skipped
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +198,8 @@ func TestAdoptSkipSealedForeignManifestHasNoFingerprint(t *testing.T) {
 		BackupID: "bk-sealed-theirs", NodeID: "n", TargetName: "app", CreatedAt: "2026-06-06T00:00:00Z",
 	}, other)
 
-	_, skipped, err := e.AdoptFromBackend(context.Background(), be, "B2", "d1", "s3")
+	adoption, err := e.AdoptFromBackend(context.Background(), be, "B2", "d1", "s3")
+	skipped := adoption.Skipped
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +267,8 @@ func TestAdoptFromBackendEncrypted(t *testing.T) {
 		BackupID: "bk-enc", NodeID: "n", TargetName: "app", CreatedAt: "2026-03-03T00:00:00Z",
 	}, key)
 
-	adopted, skipped, err := e.AdoptFromBackend(ctx, be, "B2", "dest-b2", "s3")
+	adoption, err := e.AdoptFromBackend(ctx, be, "B2", "dest-b2", "s3")
+	adopted, skipped := adoption.Adopted, adoption.Skipped
 	if err != nil {
 		t.Fatal(err)
 	}

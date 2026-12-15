@@ -2,9 +2,10 @@
 // see all its backups. Detail drawer shows the verification report, manifest,
 // and destructive restore / download / delete actions.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { locations, rowSummary, failedCopies, LOCATION_INCOMPLETE, parseBlob as safe } from "../lib/backupRows";
+import { locations, rowSummary, failedCopies, heldBackCopies, windowDeferredCopies, needsSomeone, failedItsCheck, soundOffsiteCopy, LOCATION_INCOMPLETE, parseBlob as safe } from "../lib/backupRows";
 import { FileSearchProgress, mergeFileSearch } from "../lib/fileSearchProgress";
-import { verificationScope } from "../lib/verificationScope";
+import { ALWAYS_ON_VERIFICATION_SUMMARY, verificationScope } from "../lib/verificationScope";
+import { recheckClocks, recheckOutcome, RECHECK_GAVE_NO_VERDICT, type RecheckClocks } from "../lib/recheckOutcome";
 import { ipFromNodeAddr } from "../lib/nodeAddress";
 import {
   ShieldCheck, ShieldAlert, ShieldX, Download, Trash2, RotateCcw, X,
@@ -32,19 +33,22 @@ import ExportDownloadButton from "../components/ExportDownloadButton";
 import RestoreFileButton from "../components/RestoreFileButton";
 import StepUpPrompt from "../components/StepUpPrompt";
 import DeletionIncomplete from "../components/DeletionIncomplete";
+import WaitingBackupsCard from "../components/WaitingBackupsCard";
 import { BACKUP_STATUS_DELETING, isDeletionIncomplete, keptCopiesNotice } from "../lib/backupDeletion";
 
 
-function verifyChip(v: string) {
+function verifyChip(v: string, sealedToOfflineKey: boolean) {
   const chip = v === "verified" ? <Chip kind="ok"><ShieldCheck size={12} /> Verified</Chip>
     : v === "failed" ? <Chip kind="err"><ShieldX size={12} /> Failed</Chip>
     : <Chip kind="warn"><ShieldAlert size={12} /> Unverified</Chip>;
-  return <span title={verificationScope(v)}>{chip}</span>;
+  return <span title={verificationScope(v, sealedToOfflineKey)}>{chip}</span>;
 }
 // Long enough to read a sentence that names what a delete left behind.
 const DELETE_NOTICE_MS = 12000;
 // A backup can outlive its server: one whose last copy could not be deleted yet.
 const REMOVED_SERVER_NAME = "a server that was removed";
+// Whose a rebuilt stack folder is. Said under both ways the dialog can know the folder.
+const REBUILT_FOLDER_OWNER_NOTE = "What is written there is owned to match the folder. A folder that is new, or root's, goes to the owner you pinned for this container, or else to the owner it had when the backup was made, or else to the ids the image declares.";
 
 function incompleteDeletesNotice(count: number) {
   return `${count} backup${count === 1 ? " still has" : "s still have"} a copy that could not be deleted yet. ${count === 1 ? "It stays" : "They stay"} listed as "Deletion incomplete" until DockBack can remove ${count === 1 ? "it" : "them"}.`;
@@ -391,7 +395,7 @@ export default function Backups() {
   return (
     <div>
       <h1 className="text-2xl font-bold">Backups</h1>
-      <p className="mb-6 mt-1 text-on-surface-variant">Every backup is read back end to end and integrity-checked before it is marked verified. Test restores and restore drills, where you run them, prove a restore works.</p>
+      <p className="mb-6 mt-1 text-on-surface-variant">{ALWAYS_ON_VERIFICATION_SUMMARY}</p>
 
       {/* F100: a restore outlives the page that started it. Without this, reloading
           mid-restore left a UI that looked idle while a destructive operation ran
@@ -412,6 +416,8 @@ export default function Backups() {
           )}
         </div>
       ))}
+
+      <WaitingBackupsCard />
 
       {!selected ? (
         groups.length === 0 ? (
@@ -565,15 +571,20 @@ export default function Backups() {
                     <td className="px-5 py-4">
                       <div className="flex items-center gap-1.5">
                         {gradeBadge(b.confidence)}
-                        {!isDeletionIncomplete(b) && verifyChip(b.verified)}
+                        {!isDeletionIncomplete(b) && verifyChip(b.verified, rowSummary(b).write_only)}
                         {failedCopies(b).length > 0 && (
                           <span title={`Off-site incomplete: ${failedCopies(b).map((l) => l.name).join(", ")} not fully uploaded`}>
                             <Chip kind="warn"><AlertTriangle size={12} /> Degraded</Chip>
                           </span>
                         )}
-                        {deferredCopies(b).length > 0 && (
-                          <span title={`Deferred to upload window: ${deferredCopies(b).map((l) => l.name).join(", ")} — will mirror when the window opens, or use Send offsite now.`}>
+                        {windowDeferredCopies(b).length > 0 && (
+                          <span title={`Deferred to upload window: ${windowDeferredCopies(b).map((l) => l.name).join(", ")} — will mirror when the window opens, or use Send offsite now.`}>
                             <Chip kind="muted"><Clock size={12} /> Deferred</Chip>
+                          </span>
+                        )}
+                        {heldBackCopies(b).length > 0 && (
+                          <span title={`Not sent to ${heldBackCopies(b).map((l) => l.name).join(", ")}: held back by an earlier generation of this backup. Open it to see which one, and what to do.`}>
+                            <Chip kind={heldBackCopies(b).some(needsSomeone) ? "warn" : "muted"}><Clock size={12} /> Held back</Chip>
                           </span>
                         )}
                         {immutableCopies(b).length > 0 && (
@@ -1155,17 +1166,23 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   // the checkbox list can label each.
   // A deferred copy holds no data either, so it's still a valid "Send offsite now"
   // target — treat only a genuinely-good copy as already-held (F14).
-  const goodDestIds = new Set((locations(b) || []).filter((l) => l.kind === "dest" && !noDataLoc(l) && l.status !== LOCATION_INCOMPLETE).map((l) => l.dest_id));
+  const goodDestIds = new Set(locations(b).filter(soundOffsiteCopy).map((l) => l.dest_id));
+  // A copy that failed its last check is there, and is not to be relied on: sending
+  // again replaces it, and only when someone ticks it.
+  const replaceDestIds = new Set(locations(b).filter(failedItsCheck).map((l) => l.dest_id));
   const failedDestIds = new Set((locations(b) || []).filter((l) => l.kind === "dest" && l.status === "failed").map((l) => l.dest_id));
   const incompleteDestIds = new Set((locations(b) || []).filter((l) => l.kind === "dest" && l.status === LOCATION_INCOMPLETE).map((l) => l.dest_id));
   const mirrorTargets = dests.filter((d) => d.enabled && !goodDestIds.has(d.id));
+  const tickedByDefault = mirrorTargets.filter((d) => !replaceDestIds.has(d.id));
+  const hasNoCopyYet = (destId: string) => !incompleteDestIds.has(destId) && !failedDestIds.has(destId) && !replaceDestIds.has(destId);
   const toggleMSel = (id: string) => setMSel((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
-  // Default every pending destination to ticked when the list loads / backup changes.
+  // Default every pending destination to ticked when the list loads, the backup
+  // changes, or its copies do: the row arrives before its copies, and a tick must
+  // not outlive the copy it was for.
   useEffect(() => {
-    const good = new Set((locations(b) || []).filter((l) => l.kind === "dest" && !noDataLoc(l) && l.status !== LOCATION_INCOMPLETE).map((l) => l.dest_id));
-    setMSel(new Set(dests.filter((d) => d.enabled && !good.has(d.id)).map((d) => d.id)));
+    setMSel(new Set(tickedByDefault.map((d) => d.id)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dests, b.id]);
+  }, [dests, b.id, b.locations]);
 
   // Live progress for a RUNNING backup, viewable from anywhere (Backups → click
   // the running backup). The log stream replays recent history on connect, so
@@ -1195,8 +1212,12 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   // "deferred" copies hold no data — not selectable as a source (F14).
   const allCopies = locations(b);
   const copies = allCopies.filter((l) => !noDataLoc(l));
-  const failed = allCopies.filter((l) => l.status === "failed" || l.status === LOCATION_INCOMPLETE);
-  const deferred = allCopies.filter((l) => l.status === "deferred");
+  // An unfinished copy is shown once: held back by an earlier generation, or else
+  // failed, or else waiting for its upload window.
+  const heldBack = allCopies.filter((l) => !!l.blocked);
+  const heldBackNeedsSomeone = heldBack.some(needsSomeone);
+  const failed = allCopies.filter((l) => (l.status === "failed" || l.status === LOCATION_INCOMPLETE) && !l.blocked);
+  const deferred = allCopies.filter((l) => l.status === "deferred" && !l.blocked);
   // Reset the source choice when switching versions (a copy may not exist there).
   useEffect(() => { setSource(""); }, [b.id]);
   // F218: a verdict belongs to the backup it was about — switching rows in the
@@ -1337,9 +1358,9 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   // runs server-side in a goroutine and a browser that connects to the stream a
   // moment late would miss its only terminal line and hang forever — in front of
   // a destructive action. The stream is used for the visible progress; the row's
-  // last_verified_at moving is what decides.
+  // last_verified_at moving is what decides. A check that could not reach its
+  // copy moves only that copy's stamp, and ends the wait with nothing restored.
   const verifyThenRestore = async () => {
-    const before = b.last_verified_at || 0;
     setVrState("verifying"); setVrLines([]); setVrErr("");
 
     const start = Date.now();
@@ -1353,7 +1374,9 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
     vrEsRef.current = unsubscribe;
     const stop = () => { unsubscribe(); if (vrEsRef.current === unsubscribe) vrEsRef.current = null; };
 
+    let before: RecheckClocks;
     try {
+      before = recheckClocks(await api.backup(b.id));
       await api.verifyBackup(b.id);
     } catch (e) {
       stop(); setVrState("idle"); setVrErr(`Couldn't start verification: ${(e as Error).message}`);
@@ -1367,10 +1390,12 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
       await new Promise((r) => setTimeout(r, 2500));
       let fresh: Backup | null = null;
       try { fresh = await api.backup(b.id); } catch { continue; } // a blip is not a verdict
-      if ((fresh.last_verified_at || 0) <= before) continue; // still running
+      const outcome = recheckOutcome(before, fresh);
+      if (outcome === "running") continue;
       stop();
       setVrState("idle");
       onChanged(); // pull the fresh report into the drawer either way
+      if (outcome === "no-verdict") { setVrErr(RECHECK_GAVE_NO_VERDICT); return; }
       if (fresh.verified === "verified") return runRestore(false);
       // AC2: a failed verification does not restore. The report is in the
       // drawer's own Verification section, which the refresh above just updated.
@@ -1528,7 +1553,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
           <button onClick={onClose} className="text-on-surface-variant hover:text-on-surface"><X size={20} /></button>
         </div>
 
-        <div className="mb-4 flex flex-wrap gap-2">{statusChip(b.status)}{verifyChip(b.verified)}<Chip kind="muted">{fmtBytes(b.size_bytes)}</Chip>{uncoveredSkips.length > 0 && <Chip kind="warn">Partial · {uncoveredSkips.length} not captured</Chip>}{coveredSkips.length > 0 && <span title="Shared folder(s) captured once via another container's backups — not data loss."><Chip kind="ok">{coveredSkips.length} captured via {coveredSkips[0].covered_by}</Chip></span>}{(b.chain_dependents || 0) > 0 && <span title={`${b.chain_dependents} newer incremental backup(s) build on this one — deleting it offers a whole-chain delete instead of orphaning them.`}><Chip kind="muted"><Layers size={12} /> baseline of {b.chain_dependents} delta{b.chain_dependents === 1 ? "" : "s"}</Chip></span>}{pinned && <Chip kind="ok"><Pin size={12} /> Pinned</Chip>}{man?.has_original_compose && <span title="The genuine host compose file(s) were captured from the source host, with the stack's .env — a restore that rebuilds the stack folder writes them back as the files Compose runs. Browse them under config/original-compose/."><Chip kind="ok"><FileText size={12} /> original compose included</Chip></span>}</div>
+        <div className="mb-4 flex flex-wrap gap-2">{statusChip(b.status)}{verifyChip(b.verified, rowSummary(b).write_only)}<Chip kind="muted">{fmtBytes(b.size_bytes)}</Chip>{uncoveredSkips.length > 0 && <Chip kind="warn">Partial · {uncoveredSkips.length} not captured</Chip>}{coveredSkips.length > 0 && <span title="Shared folder(s) captured once via another container's backups — not data loss."><Chip kind="ok">{coveredSkips.length} captured via {coveredSkips[0].covered_by}</Chip></span>}{(b.chain_dependents || 0) > 0 && <span title={`${b.chain_dependents} newer incremental backup(s) build on this one — deleting it offers a whole-chain delete instead of orphaning them.`}><Chip kind="muted"><Layers size={12} /> baseline of {b.chain_dependents} delta{b.chain_dependents === 1 ? "" : "s"}</Chip></span>}{pinned && <Chip kind="ok"><Pin size={12} /> Pinned</Chip>}{man?.has_original_compose && <span title="The genuine host compose file(s) were captured from the source host, with the stack's .env — a restore that rebuilds the stack folder writes them back as the files Compose runs. Browse them under config/original-compose/."><Chip kind="ok"><FileText size={12} /> original compose included</Chip></span>}</div>
         {b.error && <div className="mb-4 rounded bg-error/10 px-3 py-2 text-sm text-error">{b.error}</div>}
 
         {/* F50: restore-confidence grade + what would raise it. */}
@@ -1553,7 +1578,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                         </button>
                       )}
                       {/offsite/i.test(rz) && mirrorTargets.length > 0 && (
-                        <button onClick={mirrorNow} disabled={mState === "running"} className="flex items-center gap-1 rounded border border-outline-variant px-1.5 py-0.5 text-on-surface-variant hover:text-on-surface disabled:opacity-50">
+                        <button onClick={mirrorNow} disabled={mState === "running" || mSel.size === 0} className="flex items-center gap-1 rounded border border-outline-variant px-1.5 py-0.5 text-on-surface-variant hover:text-on-surface disabled:opacity-50">
                           <BackupCloudIcon size={12} active={mState === "running"} /> Send offsite
                         </button>
                       )}
@@ -1932,6 +1957,27 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                 <div className="mt-1 pl-6 text-on-surface-variant">The local copy is verified and safe. Retry the offsite copy now (below) — no need to re-run the backup — or DockBack retries it automatically.</div>
               </div>
             )}
+            {heldBack.length > 0 && (
+              <div className={`mt-2 rounded px-3 py-2 text-xs ${heldBackNeedsSomeone ? "bg-warning/10 text-warning" : "bg-secondary/10 text-secondary"}`}>
+                <div className="flex items-center gap-2 font-medium">
+                  {heldBackNeedsSomeone ? <AlertTriangle size={14} className="shrink-0" /> : <Clock size={14} className="shrink-0" />} Held back by an earlier generation
+                </div>
+                <ul className="mt-1 space-y-0.5 pl-6">
+                  {heldBack.map((l, i) => {
+                    const blockingGeneration = versions.find((version) => version.id === l.blocked_by);
+                    return (
+                      <li key={i}>
+                        • <span className="font-medium">{l.name}</span> ({l.type}) — {l.detail}
+                        {blockingGeneration && (
+                          <button className="ml-2 underline hover:text-on-surface" onClick={() => onPick(blockingGeneration)}>Open that backup</button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+                <div className="mt-1 pl-6 text-on-surface-variant">The local copy is verified and safe. An incremental backup cannot be restored without the generations under it, so its copy is sent to a destination only once theirs are sound there.</div>
+              </div>
+            )}
             {deferred.length > 0 && (
               <div className="mt-2 rounded bg-secondary/10 px-3 py-2 text-xs text-secondary">
                 <div className="flex items-center gap-2 font-medium"><Clock size={14} className="shrink-0" /> Deferred — waiting for the upload window</div>
@@ -1956,7 +2002,8 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                       <span className="text-on-surface-variant">({d.type})</span>
                       {incompleteDestIds.has(d.id) && <span className="text-warning">repair — the archive is there, its recovery envelope is not</span>}
                       {failedDestIds.has(d.id) && <span className="text-warning">retry — failed last time</span>}
-                      {!incompleteDestIds.has(d.id) && !failedDestIds.has(d.id) && <span className="text-on-surface-variant">no copy yet</span>}
+                      {replaceDestIds.has(d.id) && <span className="text-warning">replace — the copy there failed verification</span>}
+                      {hasNoCopyYet(d.id) && <span className="text-on-surface-variant">no copy yet</span>}
                     </label>
                   ))}
                 </div>
@@ -2325,9 +2372,9 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
             {reconstructHost && (
               <div className="rounded bg-secondary/10 px-3 py-2 text-xs text-secondary">
                 {knownWorkingDir ? (
-                  <span>Rebuilds <span className="font-mono break-all">{knownWorkingDir}</span> and writes <span className="font-mono">{man?.compose_file || "docker-compose.yml"}</span> there. Folders are created and owned to match their parent directory.</span>
+                  <span>Rebuilds <span className="font-mono break-all">{knownWorkingDir}</span> and writes <span className="font-mono">{man?.compose_file || "docker-compose.yml"}</span> there. {REBUILT_FOLDER_OWNER_NOTE}</span>
                 ) : isComposeContainer ? (
-                  <span>Rebuilds this stack's original directory (recorded in the backup{b.stack ? <> for project <span className="font-mono break-all">{b.stack}</span></> : null}) and writes its <span className="font-mono">docker-compose.yml</span> there. Folders are created and owned to match their parent directory.</span>
+                  <span>Rebuilds this stack's original directory (recorded in the backup{b.stack ? <> for project <span className="font-mono break-all">{b.stack}</span></> : null}) and writes its <span className="font-mono">docker-compose.yml</span> there. {REBUILT_FOLDER_OWNER_NOTE}</span>
                 ) : (
                   <div className="flex flex-col gap-1.5">
                     <span>This container wasn't started with <span className="font-mono">docker compose</span>, so there's no recorded directory. Choose a base directory — the folder will be <span className="font-mono break-all">{(hostBaseDir.replace(/\/+$/, "") || "/your/base")}/{b.target_name}</span>:</span>
@@ -2777,7 +2824,6 @@ function Row({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
   return <div className="flex gap-3"><dt className="w-32 shrink-0 text-on-surface-variant">{k}</dt><dd className={`break-all ${mono ? "font-mono text-xs" : ""}`}>{v}</dd></div>;
 }
 // Offsite copies deferred to their upload window — postponed, not failed (F14).
-function deferredCopies(b: Backup) { return locations(b).filter((l) => l.status === "deferred"); }
 // A location holds no restorable data when it failed or was deferred (F14).
 function noDataLoc(l: { status?: string }) { return l.status === "failed" || l.status === "deferred"; }
 // Immutable copies present (WORM / object-lock, PLAN §9.1).

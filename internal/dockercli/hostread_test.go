@@ -1,6 +1,9 @@
 package dockercli
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,33 +42,41 @@ func TestReadHostFileSharesTheSSHPathGrammar(t *testing.T) {
 // The cap is applied INSIDE the container, so an enormous file is never carried
 // into this process to be measured and thrown away. One byte over is requested
 // deliberately: it is what separates "exactly at the limit" from "truncated".
-func TestHostReadScriptBoundsTheReadAtTheSource(t *testing.T) {
-	script := hostReadScript("/volume1/docker/gc/.env", 1<<20)
-	if !strings.Contains(script, "head -c 1048577 ") {
-		t.Errorf("the read must be bounded at maxBytes+1 by head, got: %s", script)
-	}
-	if !strings.Contains(script, "'"+hostReadMount+"/volume1/docker/gc/.env'") {
-		t.Errorf("the path must be read under the read-only host mount and quoted, got: %s", script)
-	}
-	// The grammar already excludes quotes, but the quoting is what makes a legal
-	// space in a path reach `head` as one argument.
-	spaced := hostReadScript("/opt/my stacks/.env", 4096)
-	if !strings.Contains(spaced, "'"+hostReadMount+"/opt/my stacks/.env'") {
-		t.Errorf("a path containing a space must be passed as one argument, got: %s", spaced)
+func TestHostReadCommandBoundsTheReadAtTheSource(t *testing.T) {
+	const megabyte = 1 << 20
+	want := []string{"head", "-c", "1048577", hostReadMount}
+	if got := hostReadCommand(megabyte); !slices.Equal(got, want) {
+		t.Errorf("the read must be bounded at maxBytes+1 by head and name the mount point only, got %q", got)
 	}
 }
 
-// Nothing about a read may create anything. Binding the file's PARENT would:
-// Docker creates a missing bind source before mounting it even for :ro, so a
-// stale compose path would leave an empty directory behind on the host.
-func TestHostReadMountIsReadOnlyRoot(t *testing.T) {
-	if hostReadMount == "" || !strings.HasPrefix(hostReadMount, "/") {
-		t.Fatalf("the host read mount must be an absolute path, got %q", hostReadMount)
+// SP-4: the reader is given the file, not the host. And nothing about a read
+// may create anything: the file is bound through the mount API, which refuses a
+// missing source, so a stale compose path leaves no empty directory behind and
+// comes back worded the way callers match on.
+func TestTheHostFileReaderIsGivenTheFileItself(t *testing.T) {
+	const envFile = "/opt/my stacks/app/.env"
+	host := &fakeHost{has: []string{envFile}}
+	file := hostLook{asked: envFile, source: envFile, target: hostReadMount}
+
+	id, _, _, err := createGivenOnly(context.Background(), host.create, []hostLook{file})
+	if err != nil || id != fakeHelperID || len(host.created) != 1 {
+		t.Fatalf("id %q, error %v, helpers %d", id, err, len(host.created))
 	}
-	// Mirrors the bind this builds: "/:<mount>:ro". Asserted as a string so a
-	// change from :ro to :rw cannot pass unnoticed.
-	if got := "/:" + hostReadMount + ":ro"; !strings.HasSuffix(got, ":ro") {
-		t.Errorf("the host filesystem must be bound read-only, got %q", got)
+	given := host.created[0]
+	if len(given) != 1 || given[0].Source != envFile || given[0].Target != hostReadMount || !given[0].ReadOnly {
+		t.Errorf("the reader was given %+v", given)
+	}
+
+	gone := &fakeHost{}
+	if id, _, missing, err := createGivenOnly(context.Background(), gone.create, []hostLook{file}); id != "" || err != nil || len(missing) != 1 {
+		t.Errorf("a file the host has not: id %q, missing %v, error %v", id, missing, err)
+	}
+	if len(gone.created) != 0 {
+		t.Error("a helper was created for a file the host has not")
+	}
+	if !strings.Contains(strings.ToLower(errors.Join(errNoSuchHostFile).Error()), "no such file") {
+		t.Errorf("callers stay quiet about a missing .env by these words: %v", errNoSuchHostFile)
 	}
 }
 

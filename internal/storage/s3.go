@@ -326,6 +326,10 @@ func (s *S3) PutVersion(ctx context.Context, key string, r io.Reader) (int64, st
 		// (PLAN §9.1). The bucket must have Object Lock enabled.
 		opts.Mode = s.lockMode
 		opts.RetainUntilDate = time.Now().UTC().Add(time.Duration(s.lockDays) * 24 * time.Hour)
+		// S3 requires a Content-MD5 or a checksum header on an upload made under
+		// a retention period. The stream is sent in parts, and a server that
+		// enforces the rule refuses every part that carries neither.
+		opts.SendContentMd5 = true
 	}
 	info, err := s.client.PutObject(uploadCtx, s.bucket, s.objKey(key), &activityReader{r: r, activity: activity}, -1, opts)
 	if err != nil {
@@ -445,13 +449,55 @@ func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {
 		if obj.Err != nil {
 			return nil, obj.Err
 		}
-		k := obj.Key
-		if s.prefix != "" {
-			k = strings.TrimPrefix(k, s.prefix+"/")
-		}
-		out = append(out, k)
+		out = append(out, s.logicalKey(obj.Key))
 	}
 	return out, nil
+}
+
+// logicalKey is an object's key as Get and Delete take it: the key in the
+// bucket, without the prefix configured on this backend.
+func (s *S3) logicalKey(objectKey string) string {
+	if s.prefix == "" {
+		return objectKey
+	}
+	return strings.TrimPrefix(objectKey, s.prefix+"/")
+}
+
+// s3VersionsNotImplemented is the code a provider without object versions
+// answers a version listing with.
+const s3VersionsNotImplemented = "NotImplemented"
+
+// keepsNoVersions reports whether err is a provider saying it has no version
+// listing at all, as opposed to refusing this one or failing to answer it.
+func keepsNoVersions(err error) bool {
+	resp := minio.ToErrorResponse(err)
+	return resp.Code == s3VersionsNotImplemented || resp.StatusCode == http.StatusNotImplemented
+}
+
+// ListVersions returns every version and delete marker under prefix. See
+// VersionLister.
+func (s *S3) ListVersions(ctx context.Context, prefix string) ([]ObjectVersion, error) {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	listing := minio.ListObjectsOptions{Prefix: s.objKey(prefix), Recursive: true, WithVersions: true}
+	entries := []ObjectVersion{}
+	for object := range s.client.ListObjects(ctx, s.bucket, listing) {
+		if object.Err != nil && keepsNoVersions(object.Err) {
+			return []ObjectVersion{}, nil
+		}
+		if object.Err != nil {
+			return nil, fmt.Errorf("s3 list versions: %w", object.Err)
+		}
+		entries = append(entries, ObjectVersion{
+			Key:          s.logicalKey(object.Key),
+			VersionID:    object.VersionID,
+			Size:         object.Size,
+			Current:      object.IsLatest,
+			DeleteMarker: object.IsDeleteMarker,
+			ModifiedAt:   object.LastModified,
+		})
+	}
+	return entries, nil
 }
 
 // Name identifies the backend.

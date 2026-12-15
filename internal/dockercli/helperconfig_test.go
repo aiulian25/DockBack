@@ -43,13 +43,25 @@ var unconfinedByDesign = map[string]string{
 	"recreate.go":      "recreates the operator's own container, exactly as it was recorded",
 	"verifyrestore.go": "drill and deep-verification sandboxes, which set their own isolation",
 	"cloneredact.go":   "the test-clone sandbox, which sets its own isolation",
-	"composecheck.go":  "runs the Compose CLI image, not the helper image",
 	"nvidia.go":        "the GPU probe: no network, but its capabilities are the GPU runtime's (tested below)",
 }
 
 // netnsProbe is the one helper that must share a container's network: it exists to
 // look at that network and mounts nothing.
 const netnsProbe = `NetworkMode: container.NetworkMode("container:" + targetID)`
+
+// confinedLiterals are the two ways a helper's host configuration is written:
+// confined for file work, or more tightly for a helper that only looks.
+var confinedLiterals = []string{"confineHelper(&container.HostConfig{", "confineLooker(&container.HostConfig{"}
+
+func writesAConfinedHostConfig(line string) bool {
+	for _, literal := range confinedLiterals {
+		if strings.Contains(line, literal) {
+			return true
+		}
+	}
+	return false
+}
 
 func TestEveryHelperHostConfigIsConfined(t *testing.T) {
 	sources, err := filepath.Glob("*.go")
@@ -68,7 +80,7 @@ func TestEveryHelperHostConfigIsConfined(t *testing.T) {
 			if !strings.Contains(line, "container.HostConfig{") || strings.Contains(line, netnsProbe) {
 				continue
 			}
-			if !strings.Contains(line, "confineHelper(&container.HostConfig{") {
+			if !writesAConfinedHostConfig(line) {
 				t.Errorf("%s:%d builds a host configuration that is not confined: %s", source, number+1, strings.TrimSpace(line))
 			}
 		}

@@ -435,3 +435,21 @@ func TestSummarizeListRowCarriesSQLiteFallback(t *testing.T) {
 		t.Error("the list row must flag a raw-copied embedded database")
 	}
 }
+
+// The list tells a copy held back by an earlier generation from one waiting for
+// its upload window (DBC-007), so the slim row carries what holds it back.
+func TestTheListRowSaysWhatHoldsACopyBack(t *testing.T) {
+	locs := []backup.Location{
+		{Kind: "local", Name: "Local", Type: "local"},
+		{Kind: "dest", Name: "offsite", Type: "s3", Status: "deferred", Blocked: backup.BlockedParentMissing, BlockedBy: "gen-1"},
+		{Kind: "dest", Name: "nas", Type: "smb", Status: "deferred"},
+	}
+	b := &store.Backup{ID: "b1", Status: "success"}
+
+	summarizeListRow(b, &backup.Manifest{}, locs)
+
+	copies := b.Summary.Copies
+	if len(copies) != 3 || copies[1].Blocked != backup.BlockedParentMissing || copies[2].Blocked != "" {
+		t.Fatalf("only the held-back copy says so: %+v", copies)
+	}
+}

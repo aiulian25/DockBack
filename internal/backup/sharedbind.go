@@ -69,11 +69,14 @@ type bindSharer struct {
 //
 // The single definition of "these containers share this directory", used both
 // to pick a capture owner and to compare what the sharers are running.
+//
+// A helper of DockBack's own is never a sharer. It is listed with the mounts it
+// borrows, and it is gone within seconds.
 func bindSharers(containers []*dockercli.Container) map[string][]bindSharer {
 	bySource := map[string][]bindSharer{}
 	seen := map[string]map[string]bool{} // source -> container names
 	for _, c := range containers {
-		if c == nil {
+		if c == nil || c.Helper {
 			continue
 		}
 		for _, m := range c.Mounts {

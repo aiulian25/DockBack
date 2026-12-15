@@ -32,6 +32,14 @@ func (e *Engine) MigrateBackupLayout(ctx context.Context, b *store.Backup, newKe
 	if e.hasLiveImmutable(b) {
 		return false, true, nil
 	}
+	// The move ends by deleting the archive under its old name, which a reader
+	// that has checked it is about to open again. So the move takes the backup the
+	// way a delete does, and waits for a later run while anything reads it (DBC-005).
+	release, lerr := e.leases.remove(b.ID)
+	if lerr != nil {
+		return false, false, lerr
+	}
+	defer release()
 
 	type target struct {
 		loc Location

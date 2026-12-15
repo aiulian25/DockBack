@@ -7,10 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// entryNames lists what a folder holds, for a failure message.
+func entryNames(t *testing.T, folder string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
 
 // forgejo's scripts and README had to come back from a guide on the 2026-10-04 recovery
 // night. The project folder is captured without its bind-mounted data and its
@@ -46,6 +61,9 @@ func TestProjectFolderRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer folder.Close()
+	if owner, own := folder.Owner(ctx), strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()); owner != own {
+		t.Errorf("the folder's owner was read as %q, and this test made it as %s", owner, own)
+	}
 	entries, err := folder.Entries(ctx, []string{"data"}, []string{"node_modules"})
 	if err != nil {
 		t.Fatal(err)
@@ -89,8 +107,50 @@ func TestProjectFolderRoundTrip(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(restored, "data")); !os.IsNotExist(err) {
 		t.Errorf("bind-mounted data is the volume capture's, not the project folder's: %v", err)
 	}
-	if leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(restored), ".*"+projectStagingSuffix)); len(leftovers) > 0 {
-		t.Errorf("the staging folder must be removed: %v", leftovers)
+	// SP-4: the restore is given the folder itself, so it stages what it extracts
+	// in the sidecar and leaves nothing beside the folder or in it.
+	if beside := entryNames(t, filepath.Dir(restored)); !slices.Equal(beside, []string{"forgejo"}) {
+		t.Errorf("the restore left something beside the folder: %v", beside)
+	}
+	if inside := entryNames(t, restored); !slices.Equal(inside, []string{"README.md", "scripts"}) {
+		t.Errorf("the folder holds more than the project's own entries: %v", inside)
+	}
+}
+
+// SP-4: a restore of one project's folder must not be able to write to the
+// project beside it. It was given the folder that holds both.
+func TestRestoringAProjectFolderCreatesItAndTouchesNothingBesideIt(t *testing.T) {
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	stacks := t.TempDir()
+	const neighboursFile = "neighbour/docker-compose.yml"
+	writeFiles(t, stacks, map[string]string{neighboursFile: "services: {}\n"})
+	source := filepath.Join(t.TempDir(), "app")
+	writeFiles(t, source, map[string]string{"README.md": "how to run this stack\n"})
+
+	folder, err := OpenProjectFolder(ctx, c, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer folder.Close()
+	var archive bytes.Buffer
+	if _, err := folder.Tar(ctx, []string{"README.md"}, &archive, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	gone := filepath.Join(stacks, "app")
+	if _, err := RestoreProjectFolder(ctx, c, gone, &archive); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(gone, "README.md")); string(got) != "how to run this stack\n" {
+		t.Errorf("a folder that was gone must come back with its files, got %q", got)
+	}
+	if beside := entryNames(t, stacks); !slices.Equal(beside, []string{"app", "neighbour"}) {
+		t.Errorf("the folder that holds the projects now holds %v", beside)
+	}
+	if got, _ := os.ReadFile(filepath.Join(stacks, neighboursFile)); string(got) != "services: {}\n" {
+		t.Errorf("the project beside it was changed: %q", got)
 	}
 }
 

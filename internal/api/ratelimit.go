@@ -378,7 +378,7 @@ func forwardedIP(hop string) net.IP {
 // past our own proxies lands on the first address none of them vouched for —
 // the real caller.
 func (s *Server) forwardedClient(xff string) string {
-	hops := strings.Split(xff, ",")
+	hops := strings.Split(xff, forwardedListSeparator)
 	for i := len(hops) - 1; i >= 0; i-- {
 		ip := forwardedIP(hops[i])
 		if ip == nil {
@@ -397,17 +397,49 @@ func (s *Server) forwardedClient(xff string) string {
 	return ""
 }
 
+// The two headers a reverse proxy passes the address it was called from in,
+// and what stands between the addresses of a forwarded-for list.
+const (
+	forwardedForHeader     = "X-Forwarded-For"
+	realIPHeader           = "X-Real-IP"
+	forwardedListSeparator = ","
+)
+
+// forwardedChain is every X-Forwarded-For line of the request as one chain, in
+// the order the lines arrived.
+//
+// Lines that bear one name are one list (RFC 9110 §5.3), and a proxy may add a
+// line of its own after the caller's instead of extending it: HAProxy's
+// `option forwardfor` does. The first line alone is then the caller's own claim.
+func forwardedChain(r *http.Request) string {
+	return strings.Join(r.Header.Values(forwardedForHeader), forwardedListSeparator)
+}
+
+// nearestRealIP is the address in the last X-Real-IP line, which is the one the
+// nearest proxy wrote, or "" when that line holds no address.
+func nearestRealIP(r *http.Request) string {
+	lines := r.Header.Values(realIPHeader)
+	if len(lines) == 0 {
+		return ""
+	}
+	ip := forwardedIP(lines[len(lines)-1])
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
 // clientIP returns the caller's IP — the forwarded client IP when the request
 // came through a trusted proxy, otherwise the direct peer.
 func (s *Server) clientIP(r *http.Request) string {
 	if !s.trustForwarded(r) {
 		return remoteHost(r)
 	}
-	if client := s.forwardedClient(r.Header.Get("X-Forwarded-For")); client != "" {
+	if client := s.forwardedClient(forwardedChain(r)); client != "" {
 		return client
 	}
-	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); xr != "" {
-		return xr
+	if client := nearestRealIP(r); client != "" {
+		return client
 	}
 	return remoteHost(r)
 }

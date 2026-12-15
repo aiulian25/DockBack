@@ -1,10 +1,13 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -25,6 +28,59 @@ type scheduleView struct {
 	Schedule
 	LastRun int64 `json:"last_run"`
 	NextRun int64 `json:"next_run"`
+	// Revision names what the catalog holds for the schedule. A page sends it back
+	// with a save, which is refused once the schedule has been changed since (SO-4).
+	Revision string `json:"revision"`
+}
+
+// scheduleSave is a schedule as a page writes it back: what it now says, and the
+// revision of the one the page had read. A client that sends no revision has
+// not said what it read, and its save is written over whatever is there.
+type scheduleSave struct {
+	Schedule
+	Revision string `json:"revision"`
+}
+
+const (
+	// scheduleIDLength is the length of a schedule's id, in hexadecimal digits.
+	scheduleIDLength = 12
+	// scheduleRevisionLength is how much of the digest names a revision.
+	scheduleRevisionLength = 16
+	// scheduleChangedKey marks a refusal as "this is not the schedule you read", so
+	// that a page reloads its list instead of showing a failure it cannot explain.
+	scheduleChangedKey = "schedule_changed"
+
+	scheduleChangedElsewhere = "this schedule was changed somewhere else after this page loaded it — nothing was saved"
+	scheduleDraftSavedBefore = "this schedule was already saved from this page, and what is saved differs from what was sent — nothing was saved"
+)
+
+// scheduleIDPattern is what a page may propose as the id of a schedule it is
+// about to create: the shape of the ids DockBack makes itself.
+var scheduleIDPattern = regexp.MustCompile(fmt.Sprintf(`^[0-9a-f]{%d}$`, scheduleIDLength))
+
+// resolveScheduleID keeps a well-formed id a page chose for its draft, so that
+// the same draft saved a second time is the same schedule (SO-2), and otherwise
+// makes one.
+func resolveScheduleID(proposed string) string {
+	if scheduleIDPattern.MatchString(proposed) {
+		return proposed
+	}
+	return randToken()[:scheduleIDLength]
+}
+
+// scheduleRevision names what the catalog holds for a schedule: what was saved,
+// and whether it is on. Every writer of the row changes it, whoever it is. When
+// the schedule last ran is not part of it, so a window that fires while a page
+// has the schedule open does not make that page's copy stale.
+func scheduleRevision(row *store.Schedule) string {
+	digest := sha256.Sum256(fmt.Appendf(nil, "%t\x00%s", row.Enabled, row.OptionsJSON))
+	return hex.EncodeToString(digest[:])[:scheduleRevisionLength]
+}
+
+// scheduleChanged refuses a save of a schedule that is no longer the one the
+// page read.
+func scheduleChanged(w http.ResponseWriter, why string) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": why, scheduleChangedKey: true})
 }
 
 // toRow converts a friendly schedule into its persisted row form, validating the
@@ -95,7 +151,7 @@ func (s *Server) viewFor(row *store.Schedule) scheduleView {
 	if sc.Enabled {
 		next = unixOrZero(sc.nextRun(time.Now()))
 	}
-	return scheduleView{Schedule: sc, LastRun: row.LastRun, NextRun: next}
+	return scheduleView{Schedule: sc, LastRun: row.LastRun, NextRun: next, Revision: scheduleRevision(row)}
 }
 
 // handleListSchedules returns all named schedules with last/next run times.
@@ -114,13 +170,17 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 
 // handleCreateSchedule creates a new named schedule. A fresh schedule starts with
 // last_run=0 so the next tick baselines it (fires at the NEXT window, not now).
+//
+// A create never writes over a schedule that is there (SO-2). The page names its
+// draft before it saves it; a save whose answer was lost is sent again under the
+// same name, and finds the schedule the first one made.
 func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	var sc Schedule
 	if err := readJSON(r, &sc); err != nil {
 		errJSON(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	sc.ID = randToken()[:12] // server-assigned; any client id is ignored
+	sc.ID = resolveScheduleID(sc.ID)
 	if sc.Name == "" {
 		sc.Name = "Schedule"
 	}
@@ -129,16 +189,45 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.UpsertSchedule(row); err != nil {
+	created, err := s.store.CreateSchedule(row)
+	if err != nil {
 		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !created {
+		s.answerNotWritten(w, row, scheduleDraftSavedBefore)
 		return
 	}
 	_ = s.store.Audit(userFrom(r), "schedule.create", sc.Name, fmt.Sprintf("kind=%s targets=%d", sc.Kind, len(sc.Targets)))
 	writeJSON(w, http.StatusOK, s.viewFor(row))
 }
 
+// answerNotWritten answers a create or an update that wrote nothing, because the
+// schedule was not what the request took it for: a create found its id taken, an
+// update had read an earlier revision. The page is given the schedule as it is
+// saved while that is what the request asks for: it sent the same thing once
+// already and did not hear the answer, or somebody made the same change. Once
+// it differs — the page's copy was edited before it was sent again, or the
+// schedule was changed elsewhere — the page is told why, because either write
+// would undo the other.
+func (s *Server) answerNotWritten(w http.ResponseWriter, asked *store.Schedule, refusal string) {
+	saved, err := s.store.GetSchedule(asked.ID)
+	if err != nil || scheduleRevision(saved) != scheduleRevision(asked) {
+		scheduleChanged(w, refusal)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.viewFor(saved))
+}
+
 // handleUpdateSchedule edits an existing schedule in place, preserving its last_run
 // baseline (a time change takes effect from the next window).
+//
+// The update is a full replace, so one made from a copy that somebody has since
+// changed would undo that change (SO-4). A save says which revision it read and
+// is refused when the schedule has moved on; the write itself goes through only
+// over the row read here, so two saves at once cannot both land. A save that
+// finds the schedule already as it asks is not refused: it is answered as saved,
+// which is what a save sent again after its answer was lost has to hear.
 func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	existing, err := s.store.GetSchedule(id)
@@ -146,11 +235,12 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusNotFound, "schedule not found")
 		return
 	}
-	var sc Schedule
-	if err := readJSON(r, &sc); err != nil {
+	var save scheduleSave
+	if err := readJSON(r, &save); err != nil {
 		errJSON(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	sc := save.Schedule
 	sc.ID = id
 	if sc.Name == "" {
 		sc.Name = "Schedule"
@@ -160,11 +250,21 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	row.LastRun = existing.LastRun // keep the baseline across edits
-	if err := s.store.UpsertSchedule(row); err != nil {
+	readAnEarlierOne := save.Revision != "" && save.Revision != scheduleRevision(existing)
+	if readAnEarlierOne {
+		s.answerNotWritten(w, row, scheduleChangedElsewhere)
+		return
+	}
+	replaced, err := s.store.ReplaceSchedule(row, existing)
+	if err != nil {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !replaced {
+		s.answerNotWritten(w, row, scheduleChangedElsewhere)
+		return
+	}
+	row.LastRun = existing.LastRun // the baseline is kept across edits: shown, not written
 	_ = s.store.Audit(userFrom(r), "schedule.update", sc.Name, fmt.Sprintf("enabled=%v kind=%s targets=%d", sc.Enabled, sc.Kind, len(sc.Targets)))
 	writeJSON(w, http.StatusOK, s.viewFor(row))
 }

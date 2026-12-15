@@ -42,9 +42,15 @@ type Engine struct {
 	// mirrorClaims holds the backups being mirrored right now, whoever asked, so the
 	// drain, a manual send and a backfill cannot upload the same one twice.
 	mirrorClaims sync.Map // backupID -> struct{}
-	// deleteClaims holds the backups being deleted right now, so two deletes of one
-	// backup do not run side by side and an upload does not start under a delete.
-	deleteClaims sync.Map // backupID -> struct{}
+	// leases is what reads each backup right now and what is removing one, so a
+	// delete never runs under a reader or beside another delete (readlease.go).
+	leases archiveLeases
+	// holdClaims holds the hold-journal rows being worked on right now: by the
+	// operation that took the hold, or by one attempt at settling what it left.
+	holdClaims sync.Map // journal row id -> struct{}
+	// containerGates keeps a settlement off a container that a backup or restore is
+	// working on, and the other way round.
+	containerGates sync.Map // nodeID/containerID -> *sync.RWMutex
 
 	Store   *store.Store
 	Reg     *dockercli.Registry
@@ -192,17 +198,30 @@ type holdResult struct {
 	resume   func() // set when owned, by hold
 }
 
-// acquireHold is the Docker side of a hold, journaled, for a container and a stack
-// member alike. A container that turns out to be already paused or stopped is held
-// still by somebody else, which serves the copy, and is not this run's to release.
+// acquireHold is the Docker side of a hold, for a container and a stack member
+// alike. Nothing is paused or stopped unless the journal holds the intent first: a
+// hold that is not on record could not be released after a restart (DBC-003). A
+// container that is already paused or stopped is held still by somebody else, which
+// serves the copy, and is not this run's to touch or to release. That holds for a
+// container somebody else stops after the journal has looked, too: the daemon then
+// has nothing to stop, and a stop this run did not make is not one it undoes
+// (DBC-010).
 func (e *Engine) acquireHold(ctx context.Context, cli *client.Client, nodeID, containerID, opID, pm string) (holdResult, error) {
-	var err error
+	kind, verb := holdKindPause, "pause"
 	if pm == PauseStop {
-		e.journalHoldIntent(ctx, cli, nodeID, opID, containerID, holdKindStop)
-		err = cli.ContainerStop(ctx, containerID, container.StopOptions{})
-	} else {
-		e.journalHoldIntent(ctx, cli, nodeID, opID, containerID, holdKindPause)
-		err = cli.ContainerPause(ctx, containerID)
+		kind, verb = holdKindStop, "stop"
+	}
+	alreadyHeld, err := e.journalHoldIntent(ctx, cli, nodeID, opID, containerID, kind)
+	if err != nil {
+		return holdResult{achieved: QuiesceLive}, fmt.Errorf("did not %s the container for a consistent copy, and copied nothing in its place: %w", verb, err)
+	}
+	if alreadyHeld != "" {
+		return holdResult{achieved: alreadyHeld}, nil
+	}
+	alreadyStopped, err := e.takeHold(ctx, cli, nodeID, containerID, pm)
+	if err == nil && alreadyStopped {
+		e.withdrawHoldIntent(opID, containerID)
+		return holdResult{achieved: QuiesceAlreadyStopped}, nil
 	}
 	if err == nil {
 		e.journalHoldAcquired(opID, containerID)
@@ -217,11 +236,17 @@ func (e *Engine) acquireHold(ctx context.Context, cli *client.Client, nodeID, co
 			return holdResult{achieved: QuiesceAlreadyStopped}, nil
 		}
 	}
-	verb := "pause"
-	if pm == PauseStop {
-		verb = "stop"
-	}
 	return holdResult{achieved: QuiesceLive}, fmt.Errorf("could not %s the container for a consistent copy: %w. Nothing was copied in its place, because a live copy is not what this backup was set to take. If live is acceptable for this container, set its mode to Live copy", verb, err)
+}
+
+// takeHold pauses or stops a container whose intent is on record. alreadyStopped is
+// a stop the daemon had nothing to do for. A pause has no such answer: a daemon
+// refuses to pause a container that is paused or not running.
+func (e *Engine) takeHold(ctx context.Context, cli *client.Client, nodeID, containerID, pm string) (alreadyStopped bool, err error) {
+	if pm == PauseStop {
+		return e.Reg.StopContainer(ctx, nodeID, containerID)
+	}
+	return false, cli.ContainerPause(ctx, containerID)
 }
 
 // resumeContainer brings a quiesced container back after the volume snapshot —
@@ -237,15 +262,15 @@ func (e *Engine) resumeContainer(cli *client.Client, containerID, logID string, 
 	if paused {
 		e.logf(logID, "INFO", "Unpausing container — it was paused for %s", heldFor)
 		if err := cli.ContainerUnpause(ctx, containerID); err != nil {
-			e.logf(logID, "ERR", "Failed to unpause container: %v — unpause it manually", err)
-			e.notifyHoldNotReleased(containerID, "paused", err)
+			e.logf(logID, "ERR", "Failed to unpause container: %v — DockBack keeps trying; unpause it manually if it is needed now", err)
+			e.holdNotReleased(logID, containerID, "paused", err)
 			return
 		}
 	} else {
 		e.logf(logID, "INFO", "Restarting container after volume snapshot — it was stopped for %s", heldFor)
 		if err := cli.ContainerStart(ctx, containerID, container.StartOptions{}); err != nil {
-			e.logf(logID, "ERR", "Failed to restart container after backup: %v — start it manually", err)
-			e.notifyHoldNotReleased(containerID, "stopped", err)
+			e.logf(logID, "ERR", "Failed to restart container after backup: %v — DockBack keeps trying; start it manually if it is needed now", err)
+			e.holdNotReleased(logID, containerID, "stopped", err)
 			return
 		}
 	}
@@ -1108,6 +1133,9 @@ func (e *Engine) runVolumeOnly(ctx context.Context, nodeName string, opts Option
 	if len(e.MasterKey()) != 32 {
 		return id, e.fail(b, fmt.Errorf("encryption key not configured"))
 	}
+	if why, refused := e.emptyBackupsFolderRefusal(ctx); refused {
+		return id, e.fail(b, errors.New(why))
+	}
 	if free, ferr := e.Storage.FreeBytes(ctx); ferr == nil && free > 0 {
 		e.logf(id, "INFO", "Destination free space: %s", humanBytes(int64(free)))
 	}
@@ -1205,7 +1233,7 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 	// Best-effort: a failed mirror never fails the (verified) local backup.
 	locs := []Location{{Kind: "local", Name: "local", Type: "local"}}
 	// Automatic path: honour each destination's upload window (overrideWindow=false).
-	locs = append(locs, e.mirror(ctx, id, key, manBytes, opts.Destinations, opts.DestinationsExplicit, false, nil)...)
+	locs = append(locs, e.mirror(ctx, id, key, manBytes, opts.Destinations, opts.DestinationsExplicit, false, repairPlan{})...)
 
 	e.alertOnRepeatedFailures(name, stampOffsiteAttempts(locs, nil, time.Now()))
 
@@ -1261,7 +1289,7 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 	b.ManifestJSON = string(manBytes)
 	b.CompletedAt = time.Now().Unix()
 	b.DurationMs = time.Since(start).Milliseconds() // F28: wall-clock run time
-	if err := e.Store.UpdateBackup(b); err != nil {
+	if err := e.Store.PublishBackupCapture(id, captureOf(b)); err != nil {
 		return id, err
 	}
 	e.logf(id, "INFO", "Backup stored: %s (%s)", key, humanBytes(size))
@@ -1279,31 +1307,7 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 	}
 
 	// 6) Always-on verification (PLAN §4.3 — non-negotiable).
-	e.logf(id, "INFO", "Verifying backup (always-on)")
-	rep := e.Verify(ctx, b, man, "local")
-	b.VerificationJSON = mustJSON(rep)
-	// Embed the report so the manifest is the full contract (PLAN §4.12): update
-	// the manifest-of-record (DB) and drop a verification sidecar beside the local
-	// archive. The immutable signed sidecar (§3.5) stays as written at capture.
-	man.Verification = rep
-	if mb, err := json.MarshalIndent(man, "", "  "); err == nil {
-		b.ManifestJSON = string(mb)
-	}
-	if _, err := e.Storage.Put(ctx, key+".verification.json", strings.NewReader(mustJSON(rep))); err != nil {
-		e.logf(id, "WARN", "Could not write verification sidecar: %v", err)
-	}
-	if rep.OK {
-		b.Verified = "verified"
-		b.LastVerifiedAt = time.Now().Unix() // seeds the scrub "last verified" clock (§9.4)
-		e.logf(id, "INFO", "Verification PASSED")
-		e.notify(notify.KindBackupSuccess, "Backup verified: "+name, fmt.Sprintf("%s on %s — %s, verified OK.", name, nodeName, humanBytes(size)))
-	} else {
-		b.Verified = "failed"
-		e.logf(id, "ERR", "Verification FAILED: %s", rep.Summary())
-		// The headline alert (PLAN §4.10): a backup exists but did NOT verify.
-		e.notify(notify.KindVerifyFailed, "VERIFICATION FAILED: "+name, fmt.Sprintf("%s on %s did not pass verification — do NOT trust this backup. %s", name, nodeName, rep.Summary()))
-	}
-	_ = e.Store.UpdateBackup(b)
+	e.verifyCapture(ctx, b, man, name, nodeName)
 
 	// 7) Enforce the user's retention policy across ALL locations (PLAN §4.6):
 	//    keep only the newest N successful backups of this target.
@@ -1322,38 +1326,183 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 // a destination ID → that destination's copy. The result is stamped onto that
 // copy's Location (VerifiedAt/VerifyOK); only a LOCAL scrub also updates the
 // backup's global verified badge + last-verified clock, so the UI list badge keeps
-// its existing meaning. A failed scrub names the exact copy in its alert.
+// its existing meaning. A backup with no local archive, adopted from a destination,
+// gets both from a scrub of its one copy (recordScrub). A failed scrub names the
+// exact copy in its alert. A scrub that could not reach its copy read nothing: it
+// is recorded on the copy, alerts, and leaves the backup's own state as it was.
 func (e *Engine) Scrub(ctx context.Context, b *store.Backup, source string) *VerificationReport {
 	man := &Manifest{}
 	_ = json.Unmarshal([]byte(b.ManifestJSON), man)
 	label := e.locationLabel(source, b)
-	rep := e.Verify(ctx, b, man, source)
-	now := time.Now().Unix()
-
-	// Stamp the per-copy result (all cases).
-	e.recordLocationVerify(b, source, now, rep.OK)
-	e.recordEnvelopeProblem(b, source, rep)
-	// A local scrub also drives the legacy global verified/last-verified fields
-	// (unchanged UI-list semantics). A destination scrub touches ONLY its location.
-	if source == "" || source == "local" {
-		if rep.OK {
-			b.Verified = "verified"
-		} else {
-			b.Verified = "failed"
-		}
-		b.VerificationJSON = mustJSON(rep)
-		b.LastVerifiedAt = now
+	// Held across the read and the save of what it found (DBC-005). A backup that
+	// is on its way out is not read at all: a copy vanishing under the scrub would
+	// be recorded, and reported, as a backup that no longer verifies.
+	release, lerr := e.leases.read(readerVerify, b.ID)
+	if lerr != nil {
+		e.logf(b.ID, "WARN", "Scrub of %s (%s copy) skipped: %v", b.TargetName, label, lerr)
+		return unreadReport(lerr)
 	}
-	_ = e.Store.UpdateBackup(b)
+	defer release()
+	read := copyRead(b, source)
+	rep := e.Verify(ctx, b, man, source)
+	// Canceled is DockBack stopping, or whoever asked for the read taking it back
+	// (DBC-009). What a read that was cut short could not open is no finding about
+	// the copy: it stays due, and is read again.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		e.logf(b.ID, "INFO", "Scrub of %s (%s copy) was stopped before it finished — nothing was recorded, and the copy is read again later", b.TargetName, label)
+		return rep
+	}
 
+	e.keepEarlierRead(b.ID, source, rep)
+	saveErr := e.recordScrub(b, source, read, rep, time.Now().Unix())
+	if errors.Is(saveErr, errCopyReplaced) || errors.Is(saveErr, store.ErrBackupNotSaved) {
+		// What was read is not this backup's copy any more, so it is no finding
+		// about the backup either way. The copy stays due and is read again.
+		e.logf(b.ID, "WARN", "Scrub of %s (%s copy) was not recorded: %v", b.TargetName, label, saveErr)
+		return rep
+	}
+	if saveErr != nil {
+		e.logf(b.ID, "ERR", "Scrub of %s (%s copy) finished, but its result could not be saved: %v", b.TargetName, label, saveErr)
+	}
+
+	e.reportScrub(b, label, rep)
+	return rep
+}
+
+// reportScrub says how a scrub ended: in the run log, and in an alert when the copy
+// did not pass. A copy that was not reached is reported as that, and not as one
+// that no longer verifies.
+func (e *Engine) reportScrub(b *store.Backup, label string, rep *VerificationReport) {
 	if rep.OK {
 		e.logf(b.ID, "INFO", "Scrub OK: %s (%s copy) still verifies", b.TargetName, label)
-	} else {
-		e.logf(b.ID, "ERR", "Scrub FAILED: %s (%s copy) no longer verifies — %s", b.TargetName, label, rep.Summary())
-		e.notify(notify.KindScrubFailed, "SCRUB FAILED: "+b.TargetName+" ("+label+")",
-			fmt.Sprintf("The %s copy of %s no longer verifies (possible bit-rot or a destination gone bad). %s", label, b.TargetName, rep.Summary()))
+		return
 	}
-	return rep
+	title := "SCRUB FAILED: " + b.TargetName + " (" + label + ")"
+	if rep.copyUnreached() {
+		e.logf(b.ID, "ERR", "Scrub could not reach %s (%s copy), so the backup's verified state and last-verified time are left as they were — %s", b.TargetName, label, rep.Summary())
+		e.notify(notify.KindScrubFailed, title,
+			fmt.Sprintf("The %s copy of %s could not be reached, so it was not checked: its store gave no answer, or it is a folder that holds nothing at all, as one does when its drive is not mounted. This is no finding about the archive, and the backup's verified state is left as it was. Check the copy again once it can be reached. %s", label, b.TargetName, rep.Summary()))
+		return
+	}
+	e.logf(b.ID, "ERR", "Scrub FAILED: %s (%s copy) no longer verifies — %s", b.TargetName, label, rep.Summary())
+	e.notify(notify.KindScrubFailed, title,
+		fmt.Sprintf("The %s copy of %s no longer verifies (possible bit-rot or a destination gone bad). %s", label, b.TargetName, rep.Summary()))
+}
+
+// recordScrub saves what re-reading one copy found. Every result is stamped on the
+// copy that was read. The backup's own verdict and last-verified clock are set by
+// the copy verdictSource names: the local archive, which is what the list badge
+// has always meant (F44), or the one copy of a backup adopted from a destination,
+// which is all there is to judge it by. Which copy that is goes by the row the
+// scrub holds: a row has a local archive, or lacks one, from the day it is made.
+//
+// A check that did not reach its copy is no finding about the archive, and gives
+// no verdict: one that called the backup failed would have retention prune it for
+// an outage. It is still stamped on the copy as a check that did not pass, as it
+// always was, so the scrub's rotation moves on to the next copy.
+func (e *Engine) recordScrub(b *store.Backup, source string, read copyIdentity, rep *VerificationReport, at int64) error {
+	stamp := stampCopy(source, read, at, rep)
+	readTheVerdictSource := givesVerdict(storedLocations(b.LocationsJSON), source) && !rep.copyUnreached()
+	if !readTheVerdictSource {
+		return e.Store.ReviseBackupLocations(b.ID, stamp)
+	}
+	return e.Store.RecordBackupVerification(b.ID, verdictOf(rep, at), stamp)
+}
+
+// verdictOf is the backup's own verdict a read of its archive gives. An unusable
+// envelope beside a destination's archive is recorded on that copy (stampCopy),
+// and is no finding about the archive.
+func verdictOf(rep *VerificationReport, lastVerifiedAt int64) store.BackupVerdict {
+	verified := verifiedFailed
+	if rep.archiveVerifies() {
+		verified = verifiedOK
+	}
+	return store.BackupVerdict{Verified: verified, ReportJSON: mustJSON(rep), LastVerifiedAt: lastVerifiedAt}
+}
+
+// captureOf is the part of a row a capture publishes once its archive is stored.
+func captureOf(b *store.Backup) store.BackupCapture {
+	return store.BackupCapture{
+		SizeBytes:     b.SizeBytes,
+		CipherSHA256:  b.CipherSHA256,
+		StorageKey:    b.StorageKey,
+		ManifestJSON:  b.ManifestJSON,
+		LocationsJSON: b.LocationsJSON,
+		CompletedAt:   b.CompletedAt,
+		DurationMs:    b.DurationMs,
+	}
+}
+
+// verifyCapture reads back the archive a run has just stored and leaves a
+// verification sidecar beside it. The signed sidecar (§3.5) stays as written at
+// capture.
+func (e *Engine) verifyCapture(ctx context.Context, b *store.Backup, man *Manifest, name, nodeName string) {
+	e.logf(b.ID, "INFO", "Verifying backup (always-on)")
+	read := copyRead(b, sourceLocal)
+	rep := e.Verify(ctx, b, man, sourceLocal)
+	man.Verification = rep
+	if _, err := e.Storage.Put(ctx, b.StorageKey+".verification.json", strings.NewReader(mustJSON(rep))); err != nil {
+		e.logf(b.ID, "WARN", "Could not write verification sidecar: %v", err)
+	}
+	e.concludeFirstVerification(b, read, rep, name, nodeName)
+}
+
+// concludeFirstVerification saves a new backup's verdict and only then says how it
+// went. A "verified" that reached the operator and not the catalog is one that
+// retention, the offsite drain and the restore page all disagree with.
+func (e *Engine) concludeFirstVerification(b *store.Backup, read copyIdentity, rep *VerificationReport, name, nodeName string) {
+	saved := e.saveFirstVerdict(b, read, rep)
+	if !rep.OK {
+		e.logf(b.ID, "ERR", "Verification FAILED: %s", rep.Summary())
+		// The headline alert (PLAN §4.10): a backup exists but did NOT verify.
+		e.notify(notify.KindVerifyFailed, "VERIFICATION FAILED: "+name, fmt.Sprintf("%s on %s did not pass verification — do NOT trust this backup. %s", name, nodeName, rep.Summary()))
+		return
+	}
+	if !saved {
+		return
+	}
+	e.logf(b.ID, "INFO", "Verification PASSED")
+	e.notify(notify.KindBackupSuccess, "Backup verified: "+name, fmt.Sprintf("%s on %s — %s, verified OK.", name, nodeName, humanBytes(b.SizeBytes)))
+}
+
+// saveFirstVerdict records the first verification and reports whether the catalog
+// holds it. A passing one seeds the scrub's last-verified clock (§9.4). b follows
+// the catalog: unsaved, it still reads as unverified, so nothing prunes on its word.
+func (e *Engine) saveFirstVerdict(b *store.Backup, read copyIdentity, rep *VerificationReport) bool {
+	var lastVerifiedAt int64
+	if rep.OK {
+		lastVerifiedAt = time.Now().Unix()
+	}
+	verdict := verdictOf(rep, lastVerifiedAt)
+	if err := e.Store.RecordBackupVerification(b.ID, verdict, confirmCopy(sourceLocal, read)); err != nil {
+		e.logf(b.ID, "ERR", "The verification result could not be saved (%v), so this backup stays listed as unverified. Verify it again from its page.", err)
+		return false
+	}
+	b.Verified, b.VerificationJSON, b.LastVerifiedAt = verdict.Verified, verdict.ReportJSON, verdict.LastVerifiedAt
+	e.embedVerification(b, rep)
+	return true
+}
+
+// embedVerification adds the report to the manifest-of-record, so the manifest is
+// the full contract (PLAN §4.12). It starts from the stored manifest, not from the
+// one this run wrote: a key rotation may have re-wrapped it since.
+func (e *Engine) embedVerification(b *store.Backup, rep *VerificationReport) {
+	err := e.Store.ReviseBackupManifest(b.ID, func(stored string) (string, error) {
+		man := &Manifest{}
+		if err := unmarshal(stored, man); err != nil {
+			return "", err
+		}
+		man.Verification = rep
+		withReport, err := json.MarshalIndent(man, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		b.ManifestJSON = string(withReport)
+		return b.ManifestJSON, nil
+	})
+	if err != nil {
+		e.logf(b.ID, "WARN", "Could not add the verification report to the stored manifest: %v", err)
+	}
 }
 
 // Offsite upload guarding (PLAN §4.5/§9.1). Instead of a fixed total cap (which
@@ -1658,9 +1807,10 @@ var mirrorRetryBackoff = 5 * time.Second
 // every step is logged so the user can see exactly where a mirror is.
 // overrideWindow ignores per-destination upload windows (a deliberate on-demand
 // "Send offsite now" pushes now regardless); the automatic backup-run path passes
-// false so a metered target's window is honoured (F14). repairs names the copies
-// whose archive is already there, by destination, so only the envelope is published.
-func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, sel []string, explicit, overrideWindow bool, repairs map[string]Location) []Location {
+// false so a metered target's window is honoured (F14). repair names the copies
+// whose archive is already there, so only the envelope is published, and says
+// whether the local archive can still vouch for them (DBC-004).
+func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, sel []string, explicit, overrideWindow bool, repair repairPlan) []Location {
 	var written []Location
 	dests, err := e.Store.ListDestinations()
 	if err != nil || len(dests) == 0 {
@@ -1694,7 +1844,7 @@ func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, se
 			e.logf(id, "ERR", "Mirror to %s: %v", d.Name, err)
 			_ = e.Store.SetDestinationStatus(d.ID, "error")
 			failedLoc.Detail = mirrorFailReason(err, false)
-			written = append(written, failedLoc)
+			written = append(written, repair.unsent(failedLoc))
 			continue
 		}
 		policy := parseUploadPolicy(cfg)
@@ -1705,13 +1855,18 @@ func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, se
 		// push (overrideWindow) uploads regardless.
 		if !overrideWindow && !inUploadWindow(policy.Start, policy.End, time.Now()) {
 			e.logf(id, "INFO", "Deferring mirror to %s — now is outside its upload window (%s–%s)", d.Name, policy.Start, policy.End)
-			written = append(written, Location{Kind: "dest", DestID: d.ID, Name: d.Name, Type: d.Type, Status: "deferred",
-				Detail: fmt.Sprintf("outside upload window %s–%s", policy.Start, policy.End)})
+			written = append(written, repair.unsent(Location{Kind: "dest", DestID: d.ID, Name: d.Name, Type: d.Type, Status: "deferred",
+				Detail: fmt.Sprintf("outside upload window %s–%s", policy.Start, policy.End)}))
 			continue
 		}
-		if reason := e.parentBlocking(manBytes, d.ID); reason != "" {
-			e.logf(id, "INFO", "Deferring mirror to %s — %s", d.Name, reason)
-			written = append(written, Location{Kind: "dest", DestID: d.ID, Name: d.Name, Type: d.Type, Status: "deferred", Detail: reason})
+		if dependency := e.parentDependency(manBytes, d.ID); dependency.holdsBack() {
+			e.logf(id, "INFO", "Deferring mirror to %s — %s", d.Name, dependency.detail())
+			written = append(written, repair.unsent(dependency.deferral(Location{Kind: "dest", DestID: d.ID, Name: d.Name, Type: d.Type})))
+			continue
+		}
+		if prior, replacing := repair.replacing[d.ID]; replacing && !repair.sourceVouches() {
+			e.logf(id, "ERR", "The copy on %s failed its last check and cannot be replaced: %s", d.Name, reasonNoSoundSource)
+			written = append(written, notReplaced(prior, failedLoc, reasonNoSoundSource))
 			continue
 		}
 
@@ -1720,7 +1875,14 @@ func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, se
 			e.logf(id, "ERR", "Mirror to %s: %v", d.Name, err)
 			_ = e.Store.SetDestinationStatus(d.ID, "error")
 			failedLoc.Detail = mirrorFailReason(err, false)
-			written = append(written, failedLoc)
+			written = append(written, repair.unsent(failedLoc))
+			continue
+		}
+		if why, refused := e.emptyFolderRefusal(ctx, backend, d.ID); refused {
+			e.logf(id, "ERR", "Mirror to %s refused: %s", d.Name, why)
+			_ = e.Store.SetDestinationStatus(d.ID, "error")
+			failedLoc.Detail = why
+			written = append(written, repair.unsent(failedLoc))
 			continue
 		}
 		// Per-destination rate limiter (F14), chained inside the shared aggregate
@@ -1733,13 +1895,26 @@ func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, se
 			e.logf(id, "INFO", "Mirroring to %s (%s)…", d.Name, d.Type)
 		}
 		start := time.Now()
-		prior, repairing := repairs[d.ID]
-		if repairing && archiveGone(ctx, backend, key) {
+		settled, stuck := e.stuckWithoutSource(ctx, id, backend, key, repair, failedLoc)
+		if ctx.Err() != nil { // canceled while reading the copy back: no finding about it
+			e.logf(id, "INFO", "Mirror to %s canceled", d.Name)
+			return written
+		}
+		if stuck {
+			_ = e.Store.SetDestinationStatus(d.ID, "error")
+			written = append(written, settled)
+			continue
+		}
+		prior, repairing := repair.holding[d.ID]
+		if repairing && repair.sourceVouches() && archiveGone(ctx, backend, key) {
 			e.logf(id, "WARN", "%s no longer holds the archive, so it is uploaded again", d.Name)
 			prior, repairing = Location{}, false
 		}
 		if repairing {
 			e.logf(id, "INFO", "The archive is already on %s — publishing only its recovery envelope", d.Name)
+		}
+		if _, replacing := repair.replacing[d.ID]; replacing {
+			e.logf(id, "INFO", "The copy on %s failed its last check — sending the archive again to replace it", d.Name)
 		}
 
 		// Upload with bounded retry/back-off on transient failures (PLAN §4.5) and
@@ -1799,7 +1974,7 @@ func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, se
 			}
 			_ = e.Store.SetDestinationStatus(d.ID, "error")
 			failedLoc.Detail = mirrorFailReason(perr, atomic.LoadInt32(&stalled) == 1)
-			written = append(written, failedLoc)
+			written = append(written, repair.failedUpload(failedLoc))
 			continue
 		}
 		loc := Location{Kind: "dest", DestID: d.ID, Name: d.Name, Type: d.Type}
@@ -1814,7 +1989,7 @@ func (e *Engine) mirror(ctx context.Context, id, key string, manBytes []byte, se
 		eerr := e.publishEnvelopeWithRetry(ctx, id, d.Name, backend, key, manBytes, seal)
 		if eerr != nil {
 			loc.Status = LocationIncomplete
-			loc.Detail = "archive uploaded, recovery envelope missing: " + mirrorFailReason(eerr, false)
+			loc.Detail = incompleteDetail + mirrorFailReason(eerr, false)
 		}
 		e.recordReplicaLock(ctx, id, backend, key, requiredSidecarSuffixes(seal), prior, &loc)
 		written = append(written, loc)
@@ -1850,100 +2025,93 @@ func putArchive(ctx context.Context, backend storage.Backend, key string, r io.R
 // copy. Progress is logged under the backup id so the UI's log stream shows it.
 // overrideWindow is for a deliberate on-demand push, which also starts a failing
 // copy's count again; backfill honours windows and leaves a copy deferred.
-func (e *Engine) MirrorExisting(ctx context.Context, backupID string, destIDs []string, overrideWindow bool) error {
+//
+// Each destination is planned on its own (DBC-004). A copy whose archive is
+// already on its destination needs only its envelope, which is built from the
+// catalog, so it is finished even with the local archive gone or failed, once its
+// own bytes are read back and match. ErrMirrorSourceGone is the answer only when
+// every destination asked about needs an archive that no longer exists.
+//
+// It answers per destination (DBC-008): one SendResult for each destination it was
+// asked about, saying what became of that copy. The error is about the send as a
+// whole and never stands for a copy that did not arrive: a failed, deferred or
+// incomplete copy is a result, with a nil error. ErrNothingToMirror and
+// ErrMirrorSourceGone come with the results that explain them. A send that ended
+// before it looked at any destination has none.
+func (e *Engine) MirrorExisting(ctx context.Context, backupID string, destIDs []string, overrideWindow bool) ([]SendResult, error) {
 	if _, busy := e.mirrorClaims.LoadOrStore(backupID, struct{}{}); busy {
-		return ErrMirrorBusy
+		return nil, ErrMirrorBusy
 	}
 	defer e.mirrorClaims.Delete(backupID)
-	if _, deleting := e.deleteClaims.Load(backupID); deleting {
-		return ErrMirrorBusy
+	release, lerr := e.leases.read(readerMirror, backupID)
+	if lerr != nil {
+		return nil, ErrMirrorBusy
 	}
+	defer release()
 	b, err := e.Store.GetBackup(backupID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if b.Status != "success" || b.StorageKey == "" {
-		return fmt.Errorf("only a completed local backup can be mirrored")
+		return nil, fmt.Errorf("only a completed local backup can be mirrored")
 	}
-	// The mirror reads the local archive; make sure it's actually there.
-	//
-	// An UNANSWERED stat is not a missing archive (Backend.Stat): a blip on the
-	// backups volume would otherwise be reported to the operator as their local
-	// copy having disappeared. Log it and carry on — the mirror's own Get is the
-	// real test, and it fails with the actual reason.
-	_, ok, serr := e.Storage.Stat(ctx, b.StorageKey)
-	if serr != nil {
-		e.logf(backupID, "WARN", "Could not check the local archive before mirroring (%v) — continuing; the copy step will report any real problem", serr)
-	}
-	if serr == nil && !ok {
-		return ErrMirrorSourceGone
-	}
+	repair := repairPlan{holding: map[string]Location{}, replacing: map[string]Location{}, sourceGone: e.localArchiveGone(ctx, b), sourceFailed: b.Verified == verifiedFailed, wantSHA256: b.CipherSHA256}
 
 	var existing []Location
 	_ = unmarshal(b.LocationsJSON, &existing)
 	good := map[string]bool{}
-	repairs := map[string]Location{}
 	for _, l := range existing {
 		if l.Kind == "dest" && l.Status == LocationIncomplete {
-			repairs[l.DestID] = l
+			repair.holding[l.DestID] = l
 		}
-		if l.Kind == "dest" && !needsPublishing(l.Status) {
-			good[l.DestID] = true // already holds a copy — don't re-upload (deferred/failed still need one)
+		if l.Healthy() {
+			good[l.DestID] = true // already holds a sound copy — don't re-upload (deferred/failed still need one)
+		}
+		if l.awaitsReplacing() {
+			repair.replacing[l.DestID] = l // finished, but failed its last check: a send replaces it (DBC-007)
 		}
 	}
-	dests, _ := e.Store.ListDestinations()
-	want := map[string]bool{}
-	for _, id := range destIDs {
-		want[id] = true
+	dests, err := e.Store.ListDestinations()
+	if err != nil {
+		return nil, fmt.Errorf("cannot list the destinations: %w", err)
 	}
-	var sel []string
-	for _, d := range dests {
-		if !d.Enabled || good[d.ID] {
-			continue
-		}
-		if len(destIDs) > 0 && !want[d.ID] {
-			continue
-		}
-		sel = append(sel, d.ID)
-	}
-	if len(sel) == 0 {
+	plan := planSend(dests, destIDs, good)
+	if len(plan.selected) == 0 {
 		e.logf(backupID, "INFO", "Nothing to mirror — every enabled destination already has a copy of this backup")
-		return ErrNothingToMirror
+		return plan.settled, ErrNothingToMirror
+	}
+	sel, err := e.sendable(backupID, plan.selected, repair)
+	results := append(plan.settled, plan.refusing(sel, ErrMirrorSourceGone.Error())...)
+	if err != nil {
+		return results, err
 	}
 
 	e.mirrorMissingAncestors(ctx, b, sel, overrideWindow)
-	e.logf(backupID, "INFO", "Mirroring the existing local backup to %d destination(s) — reusing the stored archive, no re-capture", len(sel))
-	newLocs := e.mirror(ctx, backupID, b.StorageKey, []byte(b.ManifestJSON), sel, true, overrideWindow, repairs)
+	if !repair.sourceGone {
+		e.logf(backupID, "INFO", "Mirroring the existing local backup to %d destination(s) — reusing the stored archive, no re-capture", len(sel))
+	}
+	newLocs := e.mirror(ctx, backupID, b.StorageKey, []byte(b.ManifestJSON), sel, true, overrideWindow, repair)
 
-	// Reload before saving so a concurrent scrub/verify's fields aren't clobbered;
-	// only the locations are ours to update here.
-	if fresh, gerr := e.Store.GetBackup(backupID); gerr == nil {
-		b = fresh
-		_ = unmarshal(b.LocationsJSON, &existing)
-	}
-	counted := existing
-	if overrideWindow {
-		counted = nil
-	}
-	alert := stampOffsiteAttempts(newLocs, counted, time.Now())
-	b.LocationsJSON = mustJSON(mergeLocations(existing, newLocs))
-	if uerr := e.Store.UpdateBackup(b); uerr != nil {
-		return uerr
+	alert, serr := e.recordMirror(b, newLocs, overrideWindow, time.Now())
+	if serr != nil {
+		return nil, serr
 	}
 	e.alertOnRepeatedFailures(b.TargetName, alert)
+	e.announceAbandoned(b, newLocs)
+	results = append(results, plan.sent(sel, newLocs)...)
 
 	okN, failN, deferredN := 0, 0, 0
 	for _, l := range newLocs {
 		if l.Kind != "dest" {
 			continue
 		}
-		switch l.Status {
-		case "failed", LocationIncomplete:
-			failN++
-		case "deferred":
+		switch {
+		case l.Status == "deferred":
 			deferredN++
-		default:
+		case l.Healthy():
 			okN++
+		default: // failed, incomplete, or a copy that failed its check and was not replaced
+			failN++
 		}
 	}
 	if deferredN > 0 {
@@ -1951,10 +2119,37 @@ func (e *Engine) MirrorExisting(ctx context.Context, backupID string, destIDs []
 	}
 	if failN == 0 {
 		e.logf(backupID, "INFO", "Mirror complete — %d destination(s) now hold this backup", okN)
-		return nil
+		return results, nil
+	}
+	if repair.sourceGone {
+		e.logf(backupID, "WARN", "Mirror finished: %d succeeded, %d not finished — the local archive is gone, so what each destination holds is all there is", okN, failN)
+		return results, nil
 	}
 	e.logf(backupID, "WARN", "Mirror finished: %d succeeded, %d still failing — the local copy remains safe", okN, failN)
-	return nil
+	return results, nil
+}
+
+// recordMirror saves what an upload did onto the locations the catalog holds now,
+// which a scrub or a give-up may have changed while it sent. A deliberate send
+// starts a failing copy's count again. It returns the copies that have now failed
+// often enough to say so. An upload under a key the backup has since left is not
+// a copy of it, and is not recorded as one.
+func (e *Engine) recordMirror(b *store.Backup, sent []Location, restartCount bool, now time.Time) ([]Location, error) {
+	var alert []Location
+	err := e.Store.ReviseBackupLocations(b.ID, func(current store.BackupCopies) (string, error) {
+		if current.StorageKey != b.StorageKey {
+			return "", errCopyReplaced
+		}
+		var existing []Location
+		_ = unmarshal(current.LocationsJSON, &existing)
+		counted := existing
+		if restartCount {
+			counted = nil
+		}
+		alert = stampOffsiteAttempts(sent, counted, now)
+		return mustJSON(mergeLocations(existing, sent)), nil
+	})
+	return alert, err
 }
 
 // fail marks a backup failed and logs it. It deliberately does NOT emit the
@@ -1965,7 +2160,9 @@ func (e *Engine) fail(b *store.Backup, err error) error {
 	b.Status = "failed"
 	b.Error = err.Error()
 	b.CompletedAt = time.Now().Unix()
-	_ = e.Store.UpdateBackup(b)
+	if saveErr := e.Store.SetBackupStatus(b.ID, b.Status, b.Error); saveErr != nil {
+		e.logf(b.ID, "ERR", "Could not record that this backup failed: %v", saveErr)
+	}
 	e.logf(b.ID, "ERR", "Backup failed: %v", err)
 	return err
 }

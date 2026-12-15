@@ -2,6 +2,10 @@
 # production topology (app reaches Docker only through the socket-proxy; app is
 # non-root, read-only rootfs) but on its own project/port/volumes so it never
 # collides with a running dev instance. Brought up + torn down by scripts/e2e.sh.
+#
+# The data-proof cases run a second copy of this stack beside the first, built from
+# a release's source: E2E_BUILD_CONTEXT, E2E_IMAGE, E2E_PORT and the two subnets
+# are what has to differ between them. Unset, each is what the drill always used.
 networks:
   # app <-> socket-proxy only (no egress), mirroring the production topology.
   # Pinned subnets so the drill works even when Docker's auto address-pool is
@@ -10,12 +14,12 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 10.213.207.0/24
+        - subnet: ${E2E_INTERNAL_SUBNET:-10.213.207.0/24}
   # Non-internal network so the app's published localhost port is reachable.
   e2e_pub:
     ipam:
       config:
-        - subnet: 10.213.208.0/24
+        - subnet: ${E2E_PUBLIC_SUBNET:-10.213.208.0/24}
 
 volumes:
   e2e-data:
@@ -32,6 +36,10 @@ services:
       EXEC: 1
       VERSION: 1
       INFO: 1
+      # The image lets these two through unless it is told otherwise. They are
+      # named, as in the shipped file, so that this list is all the proxy allows.
+      EVENTS: 1
+      PING: 1
       POST: 1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -40,10 +48,10 @@ services:
 
   backup-app:
     build:
-      context: ..
+      context: ${E2E_BUILD_CONTEXT:-..}
       args:
         VERSION: ${VERSION:-e2e}
-    image: dockback:latest
+    image: ${E2E_IMAGE:-dockback:latest}
     # Long enough for DockBack to drain on SIGTERM: Docker's default is 10 seconds.
     stop_grace_period: 60s
     depends_on:

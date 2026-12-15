@@ -116,6 +116,47 @@ DockBack checks for this **before** it empties anything, and refuses the restore
 
 The value is yours to choose and your application never uses it: it sets root on the rebuilt engine, while the application's own user and password are recreated from the container's environment exactly as they were. Add it to the container, recreate it, and restore again.
 
+## What a restore replaces, and what it leaves
+
+A restore **puts back every file its backup holds** and **leaves a file the backup does not hold where it is**. It writes over what is there; it does not empty a folder first. Afterwards you have the backup's files exactly as they were, plus anything created since that the backup never knew about.
+
+That is deliberate. Emptying a folder first would delete things no backup holds: a file another container wrote into a folder they share, data in a mount you left out of the backup, whatever was created after the backup ran.
+
+Only what cannot be merged, or what DockBack makes itself, is replaced whole:
+
+| Kind of restore | A file the backup holds | A file the backup does not hold |
+|---|---|---|
+| **In place**, and **recreating** the container over the volumes that are there | put back as it was | left where it is |
+| From an **incremental** backup | put back as it was | left where it is, except a path the chain saw deleted or replaced between two of its backups, which is removed again |
+| A **volume backed up by itself** | put back as it was | left where it is |
+| **One file** | that file is put back | nothing else is written or removed |
+| A **database**, from its dump | the database is rebuilt whole from the dump | gone: a table or row made after the backup does not survive |
+| **Restore as a copy** and **Test restore** | written into fresh volumes | there is none: the copy holds what the backup holds and nothing else, and the original is not written to |
+| A **stack's files only** | put back only if it is missing; a file that is there is kept exactly as it is | left where it is |
+
+Two cases to know before you start:
+
+- **A mount you left out of the backup is never written to.** Nothing in it is put back, changed or removed.
+- **A folder another container also writes to is restored like any other.** Every file the backup holds there is put back, including files the other container wrote and has changed since. Files it has added since are left. The restore card names shared data before you confirm. If the other container's newer files matter, restore as a copy and move across only what you need.
+
+If a folder has to hold exactly what the backup held and nothing more, empty it yourself before restoring, or restore as a copy, whose volumes start empty.
+
+### A container that mounts a part of a volume
+
+A container can mount one folder of a named volume and not the whole of it: `volume-subpath=` on `docker run --mount`, or `subpath:` under `volume:` in a Compose file's long syntax. Several containers can then keep their data in one volume, each in a folder of its own.
+
+A backup of such a container holds that folder and nothing else of the volume. A restore writes into that folder. What else the volume holds is not changed.
+
+Every compose file DockBack builds from such a container mounts that folder too, in Compose's long syntax: `subpath:` under `volume:`, with `nocopy:` and `read_only:` where the container had them. That is the file each backup holds for a restore by hand, and the one a restore writes in the stack's folder. A service brought up from it is given that folder, and not the whole volume.
+
+Docker starts nothing that mounts a folder its volume does not hold. So a restore makes the folder first where it is missing: when the volume was lost and is created again, or when the container is still there and its volume was made anew. The run log names each folder it made:
+
+```
+Made the part tenants/one of volume shared_data, which this container mounts at /data — the volume did not hold it, and Docker starts nothing that mounts a part its volume does not hold
+```
+
+The folder, and any folder above it that is missing, is made as root's with the mode 755. The restored data then gives the folder the owner and the mode it was backed up with. The folders above it stay root's, since a backup holds nothing of them. Only what is missing is made. What the volume already holds is left as it is, and nothing is made through a symbolic link inside the volume.
+
 ## Who owns the restored files
 
 A restore writes files with the **numeric** ids they had when they were captured, which is what makes a restore work across machines that have entirely different user accounts. Numbers mean the same thing everywhere; names do not.

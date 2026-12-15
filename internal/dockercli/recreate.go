@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -142,8 +144,10 @@ type CloneOptions struct {
 // is removed (see provideRecordedImage).
 //
 // An existing container of the name is only set aside until its replacement
-// exists, and keeps running meanwhile. Any failure before that returns
-// ErrNothingReplaced with the original back under its own name.
+// exists and is on every network the saved container was on, and keeps running
+// meanwhile. Any failure before that returns ErrNothingReplaced with the
+// original back under its own name; a replacement that was created by then is
+// removed again (see confirmNetworks).
 func RecreateContainer(ctx context.Context, c *client.Client, inspectJSON []byte, imageDigest string, clone *CloneOptions, nets []NetworkSpec, allowDifferentImage bool) (newID, newName string, warnings []string, err error) {
 	priorID, priorName, priorHoldingName := "", "", ""
 	defer func() {
@@ -345,42 +349,189 @@ func RecreateContainer(ctx context.Context, c *client.Client, inspectJSON []byte
 		return "", "", warnings, fmt.Errorf("creating container %q: %w", name, err)
 	}
 
-	// Reconnect any additional networks the container was attached to, with
-	// their aliases preserved.
-	if insp.NetworkSettings != nil {
-		for nname, ep := range insp.NetworkSettings.Networks {
-			if nname == primary && netCfg != nil {
-				continue // already attached with aliases at create
-			}
-			spec := specFor(nname)
-			if isCustomNetwork(nname) {
-				warnings = append(warnings, ensureNetworkSpec(ctx, c, spec)...)
-			}
-			var aliases []string
-			if ep != nil {
-				aliases = cleanAliases(ep.Aliases, insp.Config.Hostname)
-			}
-			es := &network.EndpointSettings{Aliases: aliases}
-			if ipam := endpointIPAM(spec); ipam != nil {
-				es.IPAMConfig = ipam
-			}
-			if cerr := c.NetworkConnect(ctx, nname, resp.ID, es); cerr != nil && es.IPAMConfig != nil {
-				// The recorded address may be taken, or outside the subnet this host
-				// gave the network. Reattaching WITHOUT it beats leaving the container
-				// off its own stack network — but say so, because a service addressed
-				// by IP will not work until it is corrected.
-				es.IPAMConfig = nil
-				if rerr := c.NetworkConnect(ctx, nname, resp.ID, es); rerr == nil {
-					warnings = append(warnings, fmt.Sprintf(
-						"could not reattach %s at %s (%v) — connected with a dynamic address instead",
-						nname, spec.IPv4, cerr))
-				} else {
-					warnings = append(warnings, fmt.Sprintf("could not reattach network %s (%v)", nname, rerr))
-				}
-			}
-		}
+	// DBC-006: the networks the primary did not bring with it, and then proof of
+	// all of them. Until that holds, the original keeps its claim on the name.
+	endpoints := recordedEndpoints(&insp, specFor)
+	joinedAtCreate := func(endpoint recordedEndpoint) bool { return netCfg != nil && endpoint.network == primary }
+	attachWarnings, refusals := attachRecordedNetworks(ctx, c, resp.ID, slices.DeleteFunc(slices.Clone(endpoints), joinedAtCreate))
+	warnings = append(warnings, attachWarnings...)
+	confirmWarnings, err := confirmNetworks(ctx, c, resp.ID, endpoints, refusals)
+	warnings = append(warnings, confirmWarnings...)
+	if err != nil {
+		return "", "", warnings, discardReplacement(c, resp.ID, fmt.Errorf("the container created for %q cannot take its place — %w", name, err))
 	}
 	return resp.ID, name, warnings, nil
+}
+
+// recordedEndpoint is one network the saved container was on, with the aliases and
+// the address the backup recorded for its place there.
+type recordedEndpoint struct {
+	network string
+	spec    NetworkSpec
+	aliases []string
+}
+
+// settings is what a daemon is asked for when it attaches the endpoint. Without
+// pinAddress the recorded address is left out, for the attempt after a refused one.
+func (e recordedEndpoint) settings(pinAddress bool) *network.EndpointSettings {
+	settings := &network.EndpointSettings{Aliases: e.aliases}
+	if pinAddress {
+		settings.IPAMConfig = endpointIPAM(e.spec)
+	}
+	return settings
+}
+
+// recordedEndpoints lists the networks a saved container was on, in name order.
+// Pure.
+func recordedEndpoints(insp *types.ContainerJSON, specFor func(string) NetworkSpec) []recordedEndpoint {
+	if insp.NetworkSettings == nil {
+		return nil
+	}
+	names := slices.Sorted(maps.Keys(insp.NetworkSettings.Networks))
+	endpoints := make([]recordedEndpoint, 0, len(names))
+	for _, name := range names {
+		endpoint := recordedEndpoint{network: name, spec: specFor(name)}
+		if recorded := insp.NetworkSettings.Networks[name]; recorded != nil {
+			endpoint.aliases = cleanAliases(recorded.Aliases, insp.Config.Hostname)
+		}
+		endpoints = append(endpoints, endpoint)
+	}
+	return endpoints
+}
+
+// attachRecordedNetworks puts a created container on each of endpoints, creating a
+// network that is not there first. It returns what it had to give up, and the
+// daemon's refusal for every network it could not attach.
+func attachRecordedNetworks(ctx context.Context, c *client.Client, containerID string, endpoints []recordedEndpoint) (warnings []string, refusals map[string]error) {
+	refusals = map[string]error{}
+	for _, endpoint := range endpoints {
+		warnings = append(warnings, ensureNetworkSpec(ctx, c, endpoint.spec)...)
+		warning, refusal := attachEndpoint(ctx, c, containerID, endpoint)
+		if warning != "" {
+			warnings = append(warnings, warning)
+		}
+		if refusal != nil {
+			refusals[endpoint.network] = refusal
+		}
+	}
+	return warnings, refusals
+}
+
+// attachEndpoint puts a created container on one recorded network. There is one
+// fallback, for an address this host will not give (taken, or outside the subnet
+// the network has here): the container joins without it, and the warning says so,
+// because a service addressed by IP will not work until that is corrected. Any
+// other refusal is returned as it is.
+func attachEndpoint(ctx context.Context, c *client.Client, containerID string, endpoint recordedEndpoint) (warning string, refusal error) {
+	pinned := endpoint.settings(true)
+	refusal = c.NetworkConnect(ctx, endpoint.network, containerID, pinned)
+	if refusal == nil || pinned.IPAMConfig == nil {
+		return "", refusal
+	}
+	addressRefusal := refusal
+	if refusal = c.NetworkConnect(ctx, endpoint.network, containerID, endpoint.settings(false)); refusal != nil {
+		return "", fmt.Errorf("%w; its recorded address was refused first: %v", refusal, addressRefusal)
+	}
+	return fmt.Sprintf("could not reattach %s at %s (%v) — connected with a dynamic address instead", endpoint.network, endpoint.spec.IPv4, addressRefusal), nil
+}
+
+// confirmNetworks holds a recreated container to the networks the saved one was
+// on. What a daemon answers to an attachment is not what the container ends up
+// with: one that has not started yet is given a network the daemon cannot find
+// without complaint, and fails on it only when it starts. So the daemon is asked
+// what the container is on, and whether each of those networks is there.
+//
+// The error names every network the container is not on, or that does not exist.
+// A warning is a network it is on without what the backup recorded for it.
+func confirmNetworks(ctx context.Context, c *client.Client, containerID string, endpoints []recordedEndpoint, refusals map[string]error) (warnings []string, err error) {
+	if len(endpoints) == 0 {
+		return nil, nil
+	}
+	created, err := c.ContainerInspect(ctx, containerID)
+	if err != nil {
+		return nil, fmt.Errorf("its networks could not be confirmed: %w", err)
+	}
+	attached := map[string]*network.EndpointSettings{}
+	if created.NetworkSettings != nil {
+		attached = created.NetworkSettings.Networks
+	}
+	var missing []string
+	for _, endpoint := range endpoints {
+		_, isAttached := attached[endpoint.network]
+		warning, problem := endpointStanding(ctx, c, endpoint, isAttached, refusals[endpoint.network])
+		if warning != "" {
+			warnings = append(warnings, warning)
+		}
+		if problem != "" {
+			missing = append(missing, fmt.Sprintf("%s (%s)", endpoint.network, problem))
+		}
+	}
+	if len(missing) > 0 {
+		return warnings, fmt.Errorf("it is not on every network the original was on: %s", strings.Join(missing, "; "))
+	}
+	return warnings, nil
+}
+
+// endpointStanding says where one recorded network stands for a recreated
+// container: missing, with why (problem); joined without what was recorded for it
+// (warning); or as recorded, with nothing to say.
+func endpointStanding(ctx context.Context, c *client.Client, endpoint recordedEndpoint, attached bool, refusal error) (warning, problem string) {
+	if !attached && refusal != nil {
+		return "", refusal.Error()
+	}
+	if !attached {
+		return "", "the daemon accepted the attachment, but the container is not on it"
+	}
+	if unavailable := networkUnavailable(ctx, c, endpoint.network); unavailable != "" {
+		return "", unavailable
+	}
+	if refusal == nil {
+		return "", ""
+	}
+	return joinedByModeOnlyWarning(endpoint, refusal), ""
+}
+
+// networkUnavailable says why a container cannot count on a network, or "" when
+// the daemon has it. Docker's built-in networks are on every host.
+func networkUnavailable(ctx context.Context, c *client.Client, name string) string {
+	if !isCustomNetwork(name) {
+		return ""
+	}
+	if _, err := c.NetworkInspect(ctx, name, network.InspectOptions{}); err != nil {
+		return fmt.Sprintf("the daemon cannot show this network, so the container could not start on it: %v", err)
+	}
+	return ""
+}
+
+// joinedByModeOnlyWarning words a network the container is on through its network
+// mode alone, after the daemon refused to attach it with what the backup recorded.
+// With nothing recorded for it nothing was lost, and there is nothing to say.
+func joinedByModeOnlyWarning(endpoint recordedEndpoint, refusal error) string {
+	var lost []string
+	if len(endpoint.aliases) > 0 {
+		lost = append(lost, "aliases "+strings.Join(endpoint.aliases, ", "))
+	}
+	if endpointIPAM(endpoint.spec) != nil {
+		lost = append(lost, "static address")
+	}
+	if len(lost) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s: the container is on this network through its network mode only — the daemon refused to apply its recorded %s (%v)",
+		endpoint.network, strings.Join(lost, " and "), refusal)
+}
+
+// discardReplacement removes a container that was created to replace another and
+// cannot, so the name is free for the original again. It was never started. Its
+// volumes are left alone: the named ones are the original's too. It gets its own
+// context for the reason putPriorBack does.
+func discardReplacement(c *client.Client, replacementID string, cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), priorCleanupWindow)
+	defer cancel()
+	if err := c.ContainerRemove(ctx, replacementID, container.RemoveOptions{Force: true}); err != nil {
+		return fmt.Errorf("%w — and it could not be removed (%v)", cause, err)
+	}
+	return cause
 }
 
 // quotedOrNone renders a captured logging driver for a message, distinguishing
@@ -450,10 +601,24 @@ func stripForClone(insp *types.ContainerJSON) {
 	// applied to identity, which is the one that leaks into the control plane
 	// rather than into the host.
 	for k := range insp.Config.Labels {
-		if strings.HasPrefix(k, "com.docker.compose.") || strings.HasPrefix(k, "dockback.") {
+		if claimsIdentity(k) {
 			delete(insp.Config.Labels, k)
 		}
 	}
+}
+
+// The label namespaces that say who a container is: its place in a compose
+// project, and the backup policy its owner declared for it.
+const (
+	composeLabelNamespace = "com.docker.compose."
+	policyLabelNamespace  = "dockback."
+)
+
+// claimsIdentity reports whether a label makes its container somebody. A
+// container DockBack makes for its own use (a clone, a drill's throwaway) must
+// not carry one.
+func claimsIdentity(label string) bool {
+	return strings.HasPrefix(label, composeLabelNamespace) || strings.HasPrefix(label, policyLabelNamespace)
 }
 
 // cloneHostConfig builds a copy's host configuration from an allowlist: only what

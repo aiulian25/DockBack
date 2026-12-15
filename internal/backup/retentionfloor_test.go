@@ -28,6 +28,79 @@ type floorRow struct {
 	parent   string
 	label    string
 	pinned   bool
+	// target is the container the backup belongs to. Empty means floorTarget.
+	target string
+	// manifest shapes what the backup declares it holds and stands on.
+	manifest manifestShape
+	// rawManifest replaces the stored manifest outright, to store one that cannot be read.
+	rawManifest string
+	// report is the verification report stored with the row.
+	report *VerificationReport
+}
+
+type manifestShape func(*Manifest)
+
+func shaped(shapes ...manifestShape) manifestShape {
+	return func(m *Manifest) {
+		for _, shape := range shapes {
+			shape(m)
+		}
+	}
+}
+
+func holdsMounts(destinations ...string) manifestShape {
+	return func(m *Manifest) {
+		for _, destination := range destinations {
+			m.Volumes = append(m.Volumes, VolumeRef{Destination: destination, Type: "volume"})
+		}
+	}
+}
+
+func holdsBind(destination, source string) manifestShape {
+	return func(m *Manifest) {
+		m.Volumes = append(m.Volumes, VolumeRef{Destination: destination, Type: "bind", Source: source})
+	}
+}
+
+func skipsMount(destination string) manifestShape {
+	return func(m *Manifest) {
+		m.SkippedMounts = append(m.SkippedMounts, SkippedMount{Destination: destination, Type: "bind", Reason: "left out"})
+	}
+}
+
+func skipsBindCoveredBy(destination, source, owner string) manifestShape {
+	return func(m *Manifest) {
+		m.SkippedMounts = append(m.SkippedMounts, SkippedMount{Destination: destination, Source: source, Type: "bind", Reason: "shared", CoveredBy: owner})
+	}
+}
+
+func holdsDatabaseDump(m *Manifest) {
+	m.Databases = append(m.Databases, DBDump{Service: "db", Engine: "postgres", Path: "db/db.sql"})
+}
+
+func holdsBundledImage(m *Manifest) {
+	m.ImageTar = &ImageTarRef{Ref: "app:1"}
+}
+
+func isIncremental(m *Manifest) { m.Incremental = true }
+
+func sealedToAnOfflineKey(m *Manifest) { m.WrappedKeyPub = "sealed-dek" }
+
+func storedAs(cipherSHA256 string) manifestShape {
+	return func(m *Manifest) { m.CipherSHA256 = cipherSHA256 }
+}
+
+func pinsParentAs(cipherSHA256 string) manifestShape {
+	return func(m *Manifest) { m.ParentCipherSHA256 = cipherSHA256 }
+}
+
+// reportOf is a passing verification report made of the named checks.
+func reportOf(checks ...string) *VerificationReport {
+	report := &VerificationReport{OK: true}
+	for _, name := range checks {
+		report.Checks = append(report.Checks, Check{Name: name, OK: true})
+	}
+	return report
 }
 
 const (
@@ -48,13 +121,19 @@ func floorCatalog(t *testing.T, rows ...floorRow) *Engine {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The rows name archives that were never stored. In a folder that holds nothing
+	// that reads as a drive that is not mounted, and a prune would remove none.
+	hold(t, local, anotherBackupsArchiveKey)
 	for i, row := range rows {
-		man, err := json.Marshal(Manifest{BackupID: row.id, TargetName: floorTarget, Parent: row.parent})
-		if err != nil {
-			t.Fatal(err)
+		target := row.target
+		if target == "" {
+			target = floorTarget
 		}
-		b := &store.Backup{ID: row.id, NodeID: floorNode, TargetName: floorTarget, Status: "success", Verified: row.verified,
-			Label: row.label, Pinned: row.pinned, CreatedAt: int64(1_700_000_000 + i*86_400), ManifestJSON: string(man), StorageKey: "k/" + row.id}
+		b := &store.Backup{ID: row.id, NodeID: floorNode, TargetName: target, Status: "success", Verified: row.verified,
+			Label: row.label, Pinned: row.pinned, CreatedAt: int64(1_700_000_000 + i*86_400), ManifestJSON: floorManifest(t, row, target), StorageKey: "k/" + row.id}
+		if row.report != nil {
+			b.VerificationJSON = mustJSON(row.report)
+		}
 		if err := st.CreateBackup(b); err != nil {
 			t.Fatal(err)
 		}
@@ -73,6 +152,22 @@ func floorCatalog(t *testing.T, rows ...floorRow) *Engine {
 		}
 	}
 	return &Engine{Store: st, Storage: local, Log: func(string, string, string) {}}
+}
+
+func floorManifest(t *testing.T, row floorRow, target string) string {
+	t.Helper()
+	if row.rawManifest != "" {
+		return row.rawManifest
+	}
+	manifest := Manifest{BackupID: row.id, TargetName: target, Parent: row.parent}
+	if row.manifest != nil {
+		row.manifest(&manifest)
+	}
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
 }
 
 func setGenerations(t *testing.T, e *Engine, n string) {
@@ -307,4 +402,288 @@ func TestThePlanSaysWhyAPointStays(t *testing.T) {
 	if len(plan.Prune) != 0 {
 		t.Errorf("nothing should be pruned: %v", plan.Prune)
 	}
+}
+
+// floorPlan is the plan for floorTarget with one generation kept.
+func floorPlan(t *testing.T, e *Engine) RetentionPlan {
+	t.Helper()
+	list, err := e.Store.ListBackupsForTarget(floorNode, floorTarget, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := e.PlanRetention(floorNode, floorTarget, list, RetentionConfig{Generations: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+// DBC-001. A verified badge says the archive reads back. It does not say the
+// archive holds what an older one held, and it is not the chain proof a restore
+// runs. The floor used to take the badge for both.
+
+const (
+	sharedBindSource  = "/srv/shared"
+	sharedBindOwner   = "owner"
+	sharedDestination = "/shared"
+)
+
+// The audit's reproduction: one generation kept, an older backup that captured
+// the data and a newer one that left a mount out. The older one is the only
+// copy of that mount.
+func TestAPartialBackupCannotReplaceTheLastCompleteOne(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "complete", verified: rowVerified, manifest: holdsMounts("/config", "/data")},
+		floorRow{id: "partial", verified: rowVerified, manifest: shaped(holdsMounts("/config"), skipsMount("/data"))})
+	setGenerations(t, e, "1")
+	if reason := floorPlan(t, e).Reasons["complete"]; reason != RetainedLastComplete {
+		t.Errorf("the plan should say the complete backup stays for what it holds, got %q", reason)
+	}
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "complete", "partial")
+}
+
+func TestThePerTargetSweepKeepsTheLastCompleteBackupToo(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "complete", verified: rowVerified, manifest: holdsMounts("/config", "/data")},
+		floorRow{id: "partial", verified: rowVerified, manifest: shaped(holdsMounts("/config"), skipsMount("/data"))})
+
+	e.enforceRetention(context.Background(), floorNode, floorTarget, RetentionConfig{Generations: 1})
+
+	expectCatalog(t, e, "complete", "partial")
+}
+
+// The floor is the newest backup nothing kept can stand in for, not the oldest
+// complete one: a complete backup still replaces the complete one before it.
+func TestOnlyTheNewestIrreplaceableBackupIsKept(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "complete-1", verified: rowVerified, manifest: holdsMounts("/data")},
+		floorRow{id: "complete-2", verified: rowVerified, manifest: holdsMounts("/data")},
+		floorRow{id: "partial-1", verified: rowVerified, manifest: skipsMount("/data")},
+		floorRow{id: "partial-2", verified: rowVerified, manifest: skipsMount("/data")})
+	setGenerations(t, e, "1")
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "complete-2", "partial-2")
+}
+
+func TestACompleteBackupReplacesAnOlderPartialOne(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "partial", verified: rowVerified, manifest: shaped(holdsMounts("/config"), skipsMount("/data"))},
+		floorRow{id: "complete", verified: rowVerified, manifest: holdsMounts("/config", "/data")})
+	setGenerations(t, e, "1")
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "complete")
+}
+
+// A partial backup that holds everything the older one held loses nothing by
+// replacing it, even when the older one was complete for a smaller container.
+func TestAPartialBackupReplacesAnOlderOneItFullyCovers(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "before-the-new-mount", verified: rowVerified, manifest: holdsMounts("/config")},
+		floorRow{id: "partial", verified: rowVerified, manifest: shaped(holdsMounts("/config", "/data"), skipsMount("/media"))})
+	setGenerations(t, e, "1")
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "partial")
+}
+
+// A skipped bind marked as captured by another container is only as good as that
+// container's own backups. The mark is written at capture and never rechecked.
+func TestASkipCoveredElsewhereNeedsTheOtherContainersBackup(t *testing.T) {
+	ownBackups := []floorRow{
+		{id: "captured-it", verified: rowVerified, manifest: holdsBind(sharedDestination, sharedBindSource)},
+		{id: "left-it-to-owner", verified: rowVerified, manifest: skipsBindCoveredBy(sharedDestination, sharedBindSource, sharedBindOwner)},
+	}
+	ownerHolds := holdsBind("/data", sharedBindSource)
+	cases := []struct {
+		name         string
+		ownerBackups []floorRow
+		want         []string
+	}{
+		{"the other container has no backup", nil, []string{"captured-it", "left-it-to-owner"}},
+		{"its only backup failed verification",
+			[]floorRow{{id: "owner-failed", target: sharedBindOwner, verified: rowFailed, manifest: ownerHolds}},
+			[]string{"captured-it", "left-it-to-owner"}},
+		{"its backup holds a different path",
+			[]floorRow{{id: "owner-other", target: sharedBindOwner, verified: rowVerified, manifest: holdsBind("/data", "/srv/other")}},
+			[]string{"captured-it", "left-it-to-owner"}},
+		{"it has a verified backup of the path",
+			[]floorRow{{id: "owner-good", target: sharedBindOwner, verified: rowVerified, manifest: ownerHolds}},
+			[]string{"left-it-to-owner"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := floorCatalog(t, append(tc.ownerBackups, ownBackups...)...)
+
+			e.enforceRetention(context.Background(), floorNode, floorTarget, RetentionConfig{Generations: 1})
+
+			expectCatalog(t, e, tc.want...)
+		})
+	}
+}
+
+// Two partial backups that hold different things answer different questions.
+// Neither order lets one stand in for the other.
+func TestBackupsHoldingDifferentThingsCannotReplaceEachOther(t *testing.T) {
+	imageOnly := shaped(holdsBundledImage, skipsMount("/data"))
+	databaseOnly := shaped(holdsDatabaseDump, skipsMount("/data"))
+	orders := map[string][]floorRow{
+		"image first":    {{id: "image-only", verified: rowVerified, manifest: imageOnly}, {id: "database-only", verified: rowVerified, manifest: databaseOnly}},
+		"database first": {{id: "database-only", verified: rowVerified, manifest: databaseOnly}, {id: "image-only", verified: rowVerified, manifest: imageOnly}},
+	}
+	for name, rows := range orders {
+		t.Run(name, func(t *testing.T) {
+			e := floorCatalog(t, rows...)
+			setGenerations(t, e, "1")
+
+			e.PruneAll(context.Background())
+
+			expectCatalog(t, e, "image-only", "database-only")
+		})
+	}
+}
+
+// A delta is only a recovery point when a restore can walk it back to a full.
+// Every chain here carries verified badges and none of them restores.
+func TestADeltaThatCannotBeRestoredIsNotTheFloor(t *testing.T) {
+	good := floorRow{id: "good", verified: rowVerified}
+	cases := map[string][]floorRow{
+		"a delta that names no parent": {good,
+			{id: "orphan-delta", verified: rowVerified, manifest: isIncremental}},
+		"a chain whose baseline is itself a delta": {good,
+			{id: "not-a-full", verified: rowVerified, manifest: isIncremental},
+			{id: "delta", verified: rowVerified, parent: "not-a-full", manifest: isIncremental}},
+		"a parent that is not in the catalog": {good,
+			{id: "delta", verified: rowVerified, parent: "gone", manifest: isIncremental}},
+		"a chain that loops": {good,
+			{id: "loop-a", verified: rowVerified, parent: "loop-b", manifest: isIncremental},
+			{id: "loop-b", verified: rowVerified, parent: "loop-a", manifest: isIncremental}},
+	}
+	for name, rows := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := floorCatalog(t, rows...)
+			setGenerations(t, e, "1")
+
+			e.PruneAll(context.Background())
+
+			want := []string{}
+			for _, row := range rows {
+				want = append(want, row.id)
+			}
+			expectCatalog(t, e, want...)
+		})
+	}
+}
+
+// A delta records the hash of the parent it was cut against. When the parent's
+// stored bytes are no longer those, a restore refuses the chain, so the delta is
+// no recovery point and its parent has to stand as one in its own right.
+func TestADeltaWhoseParentChangedIsNotTheFloor(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "older", verified: rowVerified},
+		floorRow{id: "full", verified: rowVerified, manifest: storedAs("rewritten")},
+		floorRow{id: "delta", verified: rowVerified, parent: "full", manifest: shaped(isIncremental, pinsParentAs("as-captured"))})
+
+	plan := floorPlan(t, e)
+
+	if plan.Reasons["full"] != RetainedLastHealthy {
+		t.Errorf("full is the newest point that restores, and the plan should keep it as that: %v", plan.Reasons)
+	}
+	if len(plan.Prune) != 1 || plan.Prune[0].ID != "older" {
+		t.Errorf("prune = %v, want only the backup the full replaces", plan.Prune)
+	}
+}
+
+func TestADeltaWithAMatchingPinIsStillTheFloor(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "older", verified: rowVerified},
+		floorRow{id: "full", verified: rowVerified, manifest: storedAs("as-captured")},
+		floorRow{id: "delta", verified: rowVerified, parent: "full", manifest: shaped(isIncremental, pinsParentAs("as-captured"))},
+		floorRow{id: "pending", verified: rowUnverified})
+
+	plan := floorPlan(t, e)
+
+	if plan.Reasons["delta"] != RetainedLastHealthy || plan.Reasons["full"] != RetainedChain {
+		t.Errorf("reasons = %v", plan.Reasons)
+	}
+}
+
+// A write-only backup verified without its offline key has had its ciphertext
+// and manifest checked and its contents never read. That is custody, and it
+// cannot retire the last backup whose contents were read back.
+func TestAWriteOnlyBackupNeverReadBackCannotReplaceOneThatWas(t *testing.T) {
+	cases := []struct {
+		name       string
+		report     *VerificationReport
+		wantReason string
+		want       []string
+	}{
+		{"verified without the offline key", reportOf(checkArchivePayload), RetainedLastReadBack, []string{"read-back", "sealed"}},
+		{"no stored report says how it was verified", nil, RetainedLastReadBack, []string{"read-back", "sealed"}},
+		{"read back with the offline key", reportOf(checkArchiveComplete), "", []string{"sealed"}},
+		{"read back earlier, and its stored bytes checked since", reportOf(checkArchivePayload, checkArchiveReadEarlier), "", []string{"sealed"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := floorCatalog(t,
+				floorRow{id: "read-back", verified: rowVerified},
+				floorRow{id: "sealed", verified: rowVerified, manifest: sealedToAnOfflineKey, report: tc.report})
+			setGenerations(t, e, "1")
+			if reason := floorPlan(t, e).Reasons["read-back"]; reason != tc.wantReason {
+				t.Errorf("reason for the read-back backup = %q, want %q", reason, tc.wantReason)
+			}
+
+			e.PruneAll(context.Background())
+
+			expectCatalog(t, e, tc.want...)
+		})
+	}
+}
+
+// Reading a delta back says nothing about the full it is applied to. A restore
+// needs both, so the chain is only as proven as its least-read member.
+func TestADeltaIsOnlyAsProvenAsItsBaseline(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "read-back", verified: rowVerified},
+		floorRow{id: "sealed-full", verified: rowVerified, manifest: sealedToAnOfflineKey, report: reportOf(checkArchivePayload)},
+		floorRow{id: "sealed-delta", verified: rowVerified, parent: "sealed-full",
+			manifest: shaped(sealedToAnOfflineKey, isIncremental), report: reportOf(checkArchiveComplete)})
+	setGenerations(t, e, "1")
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "read-back", "sealed-full", "sealed-delta")
+}
+
+func TestWriteOnlyBackupsStillAgeOutAmongThemselves(t *testing.T) {
+	custody := reportOf(checkArchivePayload)
+	e := floorCatalog(t,
+		floorRow{id: "sealed-1", verified: rowVerified, manifest: sealedToAnOfflineKey, report: custody},
+		floorRow{id: "sealed-2", verified: rowVerified, manifest: sealedToAnOfflineKey, report: custody})
+	setGenerations(t, e, "1")
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "sealed-2")
+}
+
+// A catalog row whose manifest cannot be read says nothing about what it holds
+// or stands on. Nothing of that container is pruned on a guess.
+func TestAnUnreadableManifestPrunesNothing(t *testing.T) {
+	e := floorCatalog(t,
+		floorRow{id: "v1", verified: rowVerified},
+		floorRow{id: "unreadable", verified: rowVerified, rawManifest: "{not a manifest"},
+		floorRow{id: "v3", verified: rowVerified})
+	setGenerations(t, e, "1")
+
+	e.PruneAll(context.Background())
+
+	expectCatalog(t, e, "v1", "unreadable", "v3")
 }

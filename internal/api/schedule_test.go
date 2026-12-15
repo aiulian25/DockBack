@@ -4,13 +4,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"dockback/internal/backup"
+	"dockback/internal/config"
 	"dockback/internal/dockercli"
+	"dockback/internal/notify"
 	"dockback/internal/store"
 )
 
@@ -587,4 +592,691 @@ func ownEntry(list []stackSchedule) *stackSchedule {
 		}
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// DBC-011: a window that has fired owes a backup of each of its targets until the
+// target has been taken on. These drive the scheduler the way the running server
+// does — a tick, a stop, another start on the same catalog — against fake Docker
+// daemons, so they say the same thing about the scheduler as it was before.
+// ---------------------------------------------------------------------------
+
+const (
+	scheduleTestID       = "nightly"
+	scheduleTestStack    = "shop"
+	scheduleNodeOne      = "n1"
+	scheduleNodeTwo      = "n2"
+	fakeDockerAPIVersion = "1.44"
+	containerListPath    = "/containers/json"
+	composeProjectLabel  = "com.docker.compose.project"
+	// A window this old is past scheduleMissThreshold; onTimeWindowAge is not.
+	missedWindowAge = 2 * time.Hour
+	onTimeWindowAge = time.Minute
+	// baselineSlack puts a baseline between two daily windows, clear of both.
+	baselineSlack = time.Hour
+	// startsAtOnce is how many starts tick at the same moment.
+	startsAtOnce        = 8
+	snapshotStartedLine = "Starting app-consistent snapshot of the stack"
+	missedWindowLayout  = "2006-01-02 15:04"
+)
+
+// How a fake node answers its first container list.
+const (
+	answersAtOnce  = false
+	holdsFirstList = true
+)
+
+type listedContainer struct{ id, name, state, stack string }
+
+var (
+	webContainer   = listedContainer{id: "web-id", name: "web", state: "running"}
+	idleContainer  = listedContainer{id: "idle-id", name: "idle", state: "exited"}
+	dbContainer    = listedContainer{id: "db-id", name: "db", state: "running"}
+	shopWebService = listedContainer{id: "shop-web-id", name: "shop-web-1", state: "running", stack: scheduleTestStack}
+)
+
+func containerListJSON(t *testing.T, containers []listedContainer) []byte {
+	t.Helper()
+	listed := []map[string]any{}
+	for _, c := range containers {
+		entry := map[string]any{"Id": c.id, "Names": []string{"/" + c.name}, "State": c.state, "Labels": map[string]string{}}
+		if c.stack != "" {
+			entry["Labels"] = map[string]string{composeProjectLabel: c.stack}
+		}
+		listed = append(listed, entry)
+	}
+	encoded, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+// scheduleNode is a fake Docker daemon that answers container lists. Its first
+// list can be held: a node that is slow to answer, and, for the start that asked,
+// the moment DockBack died.
+type scheduleNode struct {
+	address string
+	lists   atomic.Int32
+	asked   chan struct{}
+	hold    chan struct{}
+	letGo   sync.Once
+}
+
+func (node *scheduleNode) answer() {
+	node.letGo.Do(func() { close(node.hold) })
+}
+
+func (node *scheduleNode) serve(listing []byte, holdFirstList bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("API-Version", fakeDockerAPIVersion)
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.HasSuffix(r.URL.Path, containerListPath) {
+			return
+		}
+		if node.lists.Add(1) == 1 && holdFirstList {
+			node.asked <- struct{}{}
+			select {
+			case <-node.hold:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write(listing)
+	}
+}
+
+// scheduleFleet is one catalog and its nodes, which DockBack is started on as
+// often as a test needs: every start is a new process as far as the catalog knows.
+type scheduleFleet struct {
+	t     *testing.T
+	store *store.Store
+	nodes map[string]*scheduleNode
+}
+
+func newScheduleFleet(t *testing.T) *scheduleFleet {
+	t.Helper()
+	return &scheduleFleet{t: t, store: testStore(t), nodes: map[string]*scheduleNode{}}
+}
+
+func (f *scheduleFleet) addNode(id string, holdFirstList bool, containers ...listedContainer) *scheduleNode {
+	f.t.Helper()
+	node := &scheduleNode{asked: make(chan struct{}, 1), hold: make(chan struct{})}
+	daemon := httptest.NewServer(node.serve(containerListJSON(f.t, containers), holdFirstList))
+	f.t.Cleanup(func() {
+		node.answer()
+		daemon.Close()
+	})
+	node.address = "tcp://" + daemon.Listener.Addr().String()
+	if err := f.store.UpsertNode(&store.Node{ID: id, Name: "node-" + id}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.nodes[id] = node
+	return node
+}
+
+// start is DockBack starting on the catalog. Its engine knows no node, so an
+// app-consistent snapshot that is let run ends at once.
+func (f *scheduleFleet) start() *Server {
+	f.t.Helper()
+	nodes := dockercli.NewRegistry()
+	for id, node := range f.nodes {
+		nodes.Set(dockercli.NodeConn{ID: id, Transport: dockercli.TransportTCPProxy, Address: node.address})
+	}
+	s := &Server{
+		store:    f.store,
+		cfg:      &config.Config{},
+		reg:      nodes,
+		locks:    newOpLocks(),
+		stats:    map[string]*nodeStat{},
+		jobs:     map[string]*backupJob{},
+		queueSig: make(chan struct{}, 1),
+		engine:   &backup.Engine{Store: f.store, Reg: dockercli.NewRegistry(), Log: func(string, string, string) {}},
+	}
+	f.t.Cleanup(func() { _ = drain(s, drainLimit) })
+	return s
+}
+
+// startDuringARotation is a start whose master key is being rotated, so an
+// app-consistent snapshot it starts stays under way for as long as a test needs.
+func (f *scheduleFleet) startDuringARotation() *Server {
+	f.t.Helper()
+	s := f.start()
+	release, held := s.holdBackupsForRotation()
+	if !held {
+		f.t.Fatal("the rotation should hold backups")
+	}
+	f.t.Cleanup(release)
+	return s
+}
+
+// saveDueSchedule saves a daily schedule whose latest window opened about
+// windowAge ago, with a baseline that leaves that many windows unaccounted for.
+// It returns the oldest of them, which is the one a tick accounts for.
+func (f *scheduleFleet) saveDueSchedule(windowAge time.Duration, windowsOwed int, targets ...ScheduleTarget) time.Time {
+	f.t.Helper()
+	latest := time.Now().Add(-windowAge).Truncate(time.Minute)
+	schedule := Schedule{ID: scheduleTestID, Name: "Nightly", Enabled: true, Kind: "daily", Time: latest.Format("15:04"), Targets: targets}
+	row, err := schedule.toRow()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	row.LastRun = latest.AddDate(0, 0, -windowsOwed).Add(baselineSlack).Unix()
+	if err := f.store.UpsertSchedule(row); err != nil {
+		f.t.Fatal(err)
+	}
+	return latest.AddDate(0, 0, 1-windowsOwed)
+}
+
+func (f *scheduleFleet) lastRun() int64 {
+	f.t.Helper()
+	row, err := f.store.GetSchedule(scheduleTestID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return row.LastRun
+}
+
+// queuedContainers is the container of every job in the catalog's queue.
+func (f *scheduleFleet) queuedContainers() []string {
+	f.t.Helper()
+	rows, err := f.store.ListQueuedJobs()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	containers := []string{}
+	for _, row := range rows {
+		var options backup.Options
+		if err := json.Unmarshal([]byte(row.OptsJSON), &options); err != nil {
+			f.t.Fatal(err)
+		}
+		containers = append(containers, options.ContainerID)
+	}
+	slices.Sort(containers)
+	return containers
+}
+
+func (f *scheduleFleet) mustHaveQueued(why string, want ...string) {
+	f.t.Helper()
+	if queued := f.queuedContainers(); !slices.Equal(queued, want) {
+		f.t.Fatalf("%s: the queue holds %v, want %v", why, queued, want)
+	}
+}
+
+func (f *scheduleFleet) missedWindowAlerts() []*store.Alert {
+	f.t.Helper()
+	alerts, err := f.store.ListAlerts(false, 50, 0)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	missed := []*store.Alert{}
+	for _, alert := range alerts {
+		if alert.Kind == notify.KindMissedSchedule {
+			missed = append(missed, alert)
+		}
+	}
+	return missed
+}
+
+func (f *scheduleFleet) snapshotsStarted() int {
+	f.t.Helper()
+	lines, err := f.store.GetRunLog("stack:" + scheduleTestStack)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	started := 0
+	for _, line := range lines {
+		if strings.Contains(line.Msg, snapshotStartedLine) {
+			started++
+		}
+	}
+	return started
+}
+
+// tickUntilHeld runs one scheduler tick on a start whose node holds its first
+// container list, and returns once the tick is waiting there. The channel closes
+// when the tick has returned.
+func (f *scheduleFleet) tickUntilHeld(s *Server, node *scheduleNode) <-chan struct{} {
+	f.t.Helper()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		s.schedulerTick()
+	}()
+	f.t.Cleanup(func() {
+		node.answer()
+		<-returned
+	})
+	select {
+	case <-node.asked:
+	case <-returned:
+		f.t.Fatal("the tick returned without asking the node for its containers")
+	case <-time.After(settleLimit):
+		f.t.Fatal("the tick never asked the node for its containers")
+	}
+	return returned
+}
+
+func snapshotUnderWay(s *Server) bool {
+	key := stackKey(scheduleNodeOne, scheduleTestStack, "")
+	if !s.locks.acquireRestore(key) {
+		return true
+	}
+	s.locks.releaseRestore(key)
+	return false
+}
+
+// The interruption the finding names. The window is accounted for, DockBack dies
+// while it is still asking the node what to back up, and nothing says a backup is
+// owed: the next start found a fresh baseline and queued nothing.
+func TestAWindowThatFiredBeforeDockBackDiedIsHandedOutAtTheNextStart(t *testing.T) {
+	f := newScheduleFleet(t)
+	node := f.addNode(scheduleNodeOne, holdsFirstList, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	baseline := f.lastRun()
+
+	died := f.tickUntilHeld(f.start(), node)
+
+	if f.lastRun() == baseline {
+		t.Fatal("the window should be accounted for by the time its targets are looked up")
+	}
+	f.mustHaveQueued("nothing is queued while the node has not answered")
+
+	restarted := f.start()
+	restarted.schedulerTick()
+	restarted.schedulerTick()
+
+	f.mustHaveQueued("the next start hands out what the window owed, once", webContainer.id)
+
+	node.answer()
+	<-died
+	f.mustHaveQueued("a start that was only slow does not hand it out a second time", webContainer.id)
+}
+
+// Partial fan-out: one node's backups were queued and the next node had not
+// answered. The next start finishes the window and repeats nothing.
+func TestAWindowHandedOutInPartIsFinishedWithoutRepeatingWhatWasQueued(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	slow := f.addNode(scheduleNodeTwo, holdsFirstList, dbContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne}, ScheduleTarget{NodeID: scheduleNodeTwo})
+
+	f.tickUntilHeld(f.start(), slow)
+	f.mustHaveQueued("the first node's backup is queued before the second node answers", webContainer.id)
+
+	restarted := f.start()
+	restarted.resumeQueuedJobs()
+	restarted.schedulerTick()
+
+	f.mustHaveQueued("the next start queues the rest of the window and repeats nothing", dbContainer.id, webContainer.id)
+	if depth := restarted.queueDepth(); depth != 2 {
+		t.Fatalf("the next start has %d job(s) to run, want both", depth)
+	}
+}
+
+// Duplicate startup: however many starts look at a due window at the same moment,
+// it is accounted for and handed out once.
+func TestStartsTickingAtOnceHandAWindowOutOnce(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	together := make(chan struct{})
+	var ticked sync.WaitGroup
+	for range startsAtOnce {
+		s := f.start()
+		ticked.Go(func() {
+			<-together
+			s.schedulerTick()
+		})
+	}
+
+	close(together)
+	ticked.Wait()
+
+	f.mustHaveQueued("one window is one backup of the container", webContainer.id)
+}
+
+// An app-consistent snapshot runs outside the queue, so nothing durable said it
+// was owed. One that a crash or a stop cut short was simply gone.
+func TestAnAppConsistentSnapshotCutShortIsRunAgainAtTheNextStart(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, shopWebService)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne, Stack: scheduleTestStack, Consistent: true})
+
+	died := f.startDuringARotation()
+	died.schedulerTick()
+	if !snapshotUnderWay(died) {
+		t.Fatal("the window's snapshot should be under way")
+	}
+
+	restarted := f.startDuringARotation()
+	restarted.schedulerTick()
+	if !snapshotUnderWay(restarted) {
+		t.Fatal("a snapshot that never finished must be started again by the next start")
+	}
+	restarted.schedulerTick()
+	if started := f.snapshotsStarted(); started != 2 {
+		t.Fatalf("a snapshot that is under way must not be started again: %d starts, want one by each start", started)
+	}
+
+	if err := drain(restarted, drainLimit); err != nil {
+		t.Fatal(err)
+	}
+	afterTheStop := f.startDuringARotation()
+	afterTheStop.schedulerTick()
+	if !snapshotUnderWay(afterTheStop) {
+		t.Fatal("a snapshot DockBack stopped under must be started again by the next start")
+	}
+}
+
+// The other side: a snapshot that ran to its end, whatever the end was, is over.
+func TestAnAppConsistentSnapshotThatRanIsNotRunAgain(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, shopWebService)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne, Stack: scheduleTestStack, Consistent: true})
+
+	s := f.start()
+	s.schedulerTick()
+	waitUntil(t, "the snapshot to end", func() bool { return !snapshotUnderWay(s) })
+	s.schedulerTick()
+	f.start().schedulerTick()
+
+	if started := f.snapshotsStarted(); started != 1 {
+		t.Fatalf("the snapshot was started %d times, want once", started)
+	}
+}
+
+// The normal path: a window on time is one backup of what its target takes, the
+// baseline moves, and nobody is told a window was missed.
+func TestAWindowOnTimeIsHandedOutOnce(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer, idleContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	baseline := f.lastRun()
+
+	s := f.start()
+	s.schedulerTick()
+	s.schedulerTick()
+
+	f.mustHaveQueued("a whole-server target takes the running container", webContainer.id)
+	if depth := s.queueDepth(); depth != 1 {
+		t.Fatalf("the start has %d job(s) to run, want one", depth)
+	}
+	if f.lastRun() <= baseline {
+		t.Fatal("the window must be accounted for")
+	}
+	if missed := f.missedWindowAlerts(); len(missed) != 0 {
+		t.Fatalf("a window on time is not a missed one: %+v", missed[0])
+	}
+}
+
+// Missed windows: however many were missed, one run catches up, and the alert
+// names the oldest of them, in the server's own time zone.
+func TestMissedWindowsAreCaughtUpByOneRun(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	oldest := f.saveDueSchedule(missedWindowAge, 3, ScheduleTarget{NodeID: scheduleNodeOne})
+
+	s := f.start()
+	s.schedulerTick()
+	s.schedulerTick()
+
+	f.mustHaveQueued("three missed windows are one catch-up backup", webContainer.id)
+	missed := f.missedWindowAlerts()
+	if len(missed) != 1 {
+		t.Fatalf("one catch-up is one alert, got %d", len(missed))
+	}
+	if when := oldest.Format(missedWindowLayout); !strings.Contains(missed[0].Message, when) {
+		t.Fatalf("the alert should name the window at %s: %q", when, missed[0].Message)
+	}
+}
+
+// Once DockBack is stopping, a window is left for the next start: accounting for
+// it now would leave its targets to a process that is going away.
+func TestNoWindowIsAccountedForOnceDockBackIsStopping(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	baseline := f.lastRun()
+	stopping := f.start()
+	if err := drain(stopping, drainLimit); err != nil {
+		t.Fatal(err)
+	}
+
+	stopping.schedulerTick()
+
+	if f.lastRun() != baseline {
+		t.Fatal("a start that is stopping must leave the window to the next start")
+	}
+	f.mustHaveQueued("a start that is stopping queues nothing")
+	f.start().schedulerTick()
+	f.mustHaveQueued("the next start accounts for the window and hands it out", webContainer.id)
+}
+
+// A stop while a node is slow to answer: the stop does not wait out the node,
+// nothing is queued after it, and the target is still owed.
+func TestAStopWhileANodeIsSlowLeavesItsTargetOwed(t *testing.T) {
+	f := newScheduleFleet(t)
+	node := f.addNode(scheduleNodeOne, holdsFirstList, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	stopped := f.start()
+	ticking := f.tickUntilHeld(stopped, node)
+
+	mustHaveDrained(t, drainInBackground(stopped))
+	node.answer()
+	<-ticking
+
+	f.mustHaveQueued("nothing is queued once the stop has returned")
+	f.start().schedulerTick()
+	f.mustHaveQueued("the next start hands out what the stopped one still owed", webContainer.id)
+}
+
+// A schedule's time of day is read in the zone of its baseline, which in the
+// running server is the server's own. The same two instants in another zone are a
+// different window.
+func TestScheduleDueFollowsTheZoneOfItsBaseline(t *testing.T) {
+	eastOfUTC := time.FixedZone("UTC+3", 3*60*60)
+	daily := Schedule{Enabled: true, Kind: "daily", Time: "03:00"}
+	baseline := time.Date(2026, 6, 29, 3, 0, 0, 0, eastOfUTC)
+	now := time.Date(2026, 6, 30, 3, 1, 0, 0, eastOfUTC)
+
+	fire, window, missed := scheduleDue(daily, baseline, now, scheduleMissThreshold)
+
+	if !fire || missed || !window.Equal(time.Date(2026, 6, 30, 3, 0, 0, 0, eastOfUTC)) {
+		t.Fatalf("03:00 in the baseline's zone: fire=%v missed=%v window=%v", fire, missed, window)
+	}
+	_, inUTC, missedInUTC := scheduleDue(daily, baseline.UTC(), now.UTC(), scheduleMissThreshold)
+	if !inUTC.Equal(time.Date(2026, 6, 29, 3, 0, 0, 0, time.UTC)) || !missedInUTC {
+		t.Fatalf("the same instants read in UTC are the 03:00 UTC window, long missed: window=%v missed=%v", inUTC, missedInUTC)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// What each kind of target takes. DBC-011 changes none of it, and it is held here
+// because the fan-out was taken apart to hand targets out one at a time.
+// ---------------------------------------------------------------------------
+
+const (
+	scheduleByHandName    = "By hand"
+	scheduleRunAction     = "schedule.run"
+	targetRemovedAction   = "schedule.target.autoremoved"
+	goneContainerName     = "gone"
+	offsiteForTheSchedule = "offsite-a"
+	daysOfGrace           = 1
+	missingForDays        = 2
+	recentlyBackedUpHours = 24
+)
+
+var (
+	shopDBService  = listedContainer{id: "shop-db-id", name: "shop-db-1", state: "running", stack: scheduleTestStack}
+	spareContainer = listedContainer{id: "spare-id", name: "spare", state: "exited"}
+)
+
+func (f *scheduleFleet) queuedOptions() []backup.Options {
+	f.t.Helper()
+	rows, err := f.store.ListQueuedJobs()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	queued := []backup.Options{}
+	for _, row := range rows {
+		var options backup.Options
+		if err := json.Unmarshal([]byte(row.OptsJSON), &options); err != nil {
+			f.t.Fatal(err)
+		}
+		queued = append(queued, options)
+	}
+	return queued
+}
+
+func (f *scheduleFleet) audited(action, target, detail string) bool {
+	f.t.Helper()
+	entries, err := f.store.ListAudit(1000)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Action == action && entry.Target == target && entry.Detail == detail {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *scheduleFleet) savedTargets() []ScheduleTarget {
+	f.t.Helper()
+	row, err := f.store.GetSchedule(scheduleTestID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return scheduleFromRow(row).Targets
+}
+
+func (f *scheduleFleet) missingSince(label string) string {
+	f.t.Helper()
+	since, err := f.store.GetSetting(scheduleMissingKey(scheduleNodeOne, label), "")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return since
+}
+
+func (f *scheduleFleet) setMissingSince(label string, since time.Time) {
+	f.t.Helper()
+	if err := f.store.SetSetting(scheduleMissingKey(scheduleNodeOne, label), strconv.FormatInt(since.Unix(), 10)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestARunAskedForByHandQueuesWhatEachKindOfTargetTakes(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer, idleContainer, shopWebService, shopDBService)
+	f.addNode(scheduleNodeTwo, answersAtOnce, dbContainer, spareContainer)
+	s := f.start()
+
+	s.runScheduleTargets(Schedule{
+		Name: scheduleByHandName, IncludeStopped: true,
+		DestinationsExplicit: true, Destinations: []string{offsiteForTheSchedule},
+		Targets: []ScheduleTarget{
+			{NodeID: scheduleNodeOne, ContainerName: idleContainer.name},
+			{NodeID: scheduleNodeOne, ContainerID: webContainer.id},
+			{NodeID: scheduleNodeOne, Stack: scheduleTestStack},
+			{NodeID: scheduleNodeTwo},
+		},
+	})
+
+	f.mustHaveQueued("a name whatever its state, a legacy id, every member of a stack, and a whole server with its stopped containers",
+		dbContainer.id, idleContainer.id, shopDBService.id, shopWebService.id, spareContainer.id, webContainer.id)
+	for _, options := range f.queuedOptions() {
+		if !options.DestinationsExplicit || !slices.Equal(options.Destinations, []string{offsiteForTheSchedule}) {
+			t.Errorf("%s must go where its schedule sends it: %+v", options.ContainerID, options.Destinations)
+		}
+	}
+	if !f.audited(scheduleRunAction, scheduleByHandName, "6 containers") {
+		t.Error("the run is audited with how many containers it started")
+	}
+	if depth := s.queueDepth(); depth != 6 {
+		t.Errorf("the dispatcher has %d job(s), want 6", depth)
+	}
+}
+
+// F13: a target that is not on its node is skipped and alerted on, and once it has
+// been missing for the grace period it is taken out of the saved schedule. One
+// that is back loses its marker.
+func TestAScheduleTargetThatIsGoneIsSkippedThenTakenOutOfTheSchedule(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1,
+		ScheduleTarget{NodeID: scheduleNodeOne, ContainerName: goneContainerName},
+		ScheduleTarget{NodeID: scheduleNodeOne, Stack: scheduleTestStack},
+		ScheduleTarget{NodeID: scheduleNodeOne, ContainerName: webContainer.name},
+	)
+	if err := f.store.SetSetting(autocleanMissingDaysKey, strconv.Itoa(daysOfGrace)); err != nil {
+		t.Fatal(err)
+	}
+	stackLabel := "stack:" + scheduleTestStack
+	f.setMissingSince(webContainer.name, time.Now())
+	s := f.start()
+	saved, err := f.store.GetSchedule(scheduleTestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.runScheduleTargets(scheduleFromRow(saved))
+
+	f.mustHaveQueued("only the target that is there is backed up", webContainer.id)
+	if f.missingSince(goneContainerName) == "" || f.missingSince(stackLabel) == "" {
+		t.Error("a target that is gone is remembered from its first miss")
+	}
+	if f.missingSince(webContainer.name) != "" {
+		t.Error("a target that is back loses its marker")
+	}
+	if left := f.savedTargets(); len(left) != 3 {
+		t.Fatalf("within the grace period the schedule keeps its targets, left %+v", left)
+	}
+	for _, label := range []string{goneContainerName, stackLabel} {
+		alert, err := f.store.LastAlertForDedup(alertDedup(notify.KindTargetMissing, scheduleNodeOne+"/"+label))
+		if err != nil || alert == nil {
+			t.Errorf("%s: a missing target raises an alert (%v)", label, err)
+		}
+	}
+
+	longAgo := time.Now().AddDate(0, 0, -missingForDays)
+	f.setMissingSince(goneContainerName, longAgo)
+	f.setMissingSince(stackLabel, longAgo)
+	s.runScheduleTargets(scheduleFromRow(saved))
+
+	left := f.savedTargets()
+	if len(left) != 1 || left[0].ContainerName != webContainer.name {
+		t.Fatalf("past the grace period the missing targets are taken out, left %+v", left)
+	}
+	for _, label := range []string{goneContainerName, stackLabel} {
+		if f.missingSince(label) != "" {
+			t.Errorf("%s: a removed target leaves no marker", label)
+		}
+		if !f.audited(targetRemovedAction, scheduleNodeOne+"/"+label, `schedule="Nightly" missing_days=1`) {
+			t.Errorf("%s: taking a target out is audited", label)
+		}
+	}
+}
+
+// PLAN §4.2: a container with a minimum interval is left out of a run that comes
+// before the interval is over, whether it was named or reached through its stack.
+func TestAContainerBackedUpTooRecentlyIsLeftOutOfARun(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer, shopWebService, shopDBService)
+	for _, recent := range []listedContainer{webContainer, shopWebService} {
+		throttle := store.PolicyOverride{OverrideFrequency: true, MinIntervalHours: recentlyBackedUpHours}
+		if err := f.store.SetPolicyOverride(store.ContainerScope(scheduleNodeOne, recent.name), throttle); err != nil {
+			t.Fatal(err)
+		}
+		seedBackup(t, f.store, "earlier-"+recent.id, scheduleNodeOne, recent.stack, recent.name, time.Now().Unix(), backup.Manifest{})
+	}
+
+	f.start().runScheduleTargets(Schedule{Name: scheduleByHandName, Targets: []ScheduleTarget{
+		{NodeID: scheduleNodeOne, ContainerName: webContainer.name},
+		{NodeID: scheduleNodeOne, Stack: scheduleTestStack},
+	}})
+
+	f.mustHaveQueued("only the container whose interval is over is backed up", shopDBService.id)
 }

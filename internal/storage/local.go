@@ -16,6 +16,10 @@ import (
 // "app is the backup target" model in PLAN §8.1).
 type Local struct {
 	root string
+	// ownFolders names what the program itself makes in root whether or not a
+	// drive is mounted there, so it says nothing about the drive (HoldsNothing).
+	// None for a destination, which holds only what was sent to it.
+	ownFolders map[string]bool
 	// F97: an optional post-write retention lock. Zero for the app's own primary
 	// local storage, so nothing about the default path changes.
 	retentionLock
@@ -43,6 +47,22 @@ func NewLocal(dir string) (*Local, error) {
 		return nil, err
 	}
 	return &Local{root: abs}, nil
+}
+
+// NewLocalWithOwnFolders is NewLocal for the program's own backups folder, where
+// it also keeps folders of its own: ownFolders names them, each directly in dir.
+// They are there with the drive mounted and without it, so HoldsNothing looks
+// past them.
+func NewLocalWithOwnFolders(dir string, ownFolders ...string) (*Local, error) {
+	l, err := NewLocal(dir)
+	if err != nil {
+		return nil, err
+	}
+	l.ownFolders = make(map[string]bool, len(ownFolders))
+	for _, name := range ownFolders {
+		l.ownFolders[name] = true
+	}
+	return l, nil
 }
 
 // safePath joins key onto root, rejecting traversal (PLAN §2.10).
@@ -147,6 +167,48 @@ func (l *Local) TotalBytes(_ context.Context) (uint64, error) {
 		return 0, err
 	}
 	return st.Blocks * uint64(st.Bsize), nil
+}
+
+// entriesReadAtATime is how much of a folder HoldsNothing reads before it looks:
+// the first entry that is not one of the program's own folders settles it.
+const entriesReadAtATime = 1
+
+// HoldsNothing reports whether the root folder is gone, or holds nothing beyond
+// the program's own folders, which is how it looks when the drive it is on is not
+// mounted (MountBacked). NewLocal creates the folder, so an unmounted drive leaves
+// an empty one behind, and the program then makes its own folders in that.
+func (l *Local) HoldsNothing(_ context.Context) (bool, error) {
+	folder, err := os.Open(l.root)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer folder.Close()
+	for {
+		names, err := folder.Readdirnames(entriesReadAtATime)
+		if err == io.EOF {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !l.ownsAll(names) {
+			return false, nil
+		}
+	}
+}
+
+// ownsAll reports whether every one of the names is a folder the program keeps
+// in root itself.
+func (l *Local) ownsAll(names []string) bool {
+	for _, name := range names {
+		if !l.ownFolders[name] {
+			return false
+		}
+	}
+	return true
 }
 
 // Ping is a cheap reachability check — stat the root dir, catching an unmounted

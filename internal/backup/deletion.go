@@ -20,9 +20,10 @@ import (
 // freezes every deletion of its backups until the operator clears the hold.
 var ErrTargetHeld = errors.New("this container is on hold after a suspicious change, so its backups cannot be deleted until the hold is cleared on its page")
 
-// ErrBackupBusy says a copy of the backup is being uploaded, or another delete of it
-// is under way. Deleting now would race with work that saves the row when it ends.
-var ErrBackupBusy = errors.New("this backup is being uploaded or deleted right now — try again when that has finished")
+// ErrBackupBusy says the backup cannot be deleted right now: another delete or a
+// move of it is under way, or something is reading it (a BackupInUseError, which
+// names the reader and answers to this error too).
+var ErrBackupBusy = errors.New("this backup is being deleted or moved right now — try again when that has finished")
 
 // ErrBackupRunning says the backup has not finished. Its job would go on writing an
 // archive that no record describes; cancelling the run is the way to stop it.
@@ -74,9 +75,12 @@ func awaitingDeletion(loc Location, deletion CopyDeletion, now time.Time) Locati
 
 // DeleteBackup deletes a backup everywhere it is stored. It is the only way a
 // backup leaves the catalog, so manual deletes, retention and node removal agree
-// on what happens to a copy that cannot be removed. Callers decide whether the
-// backup may be deleted at all (chain dependents, something reading it); the hold
-// is checked here because it must bind every one of them.
+// on what happens to a copy that cannot be removed, and on when a backup may not
+// be deleted at all. Everything that decides that is checked here, because it must
+// bind every one of them: the hold, a run that has not finished, anything reading
+// the backup, and a newer incremental built on it (DBC-005). The last two are
+// judged with the backup already taken for the delete, so neither a reader nor a
+// dependent can arrive between the check and the removal.
 func (e *Engine) DeleteBackup(ctx context.Context, b *store.Backup) (BackupDeletion, error) {
 	if e.retentionHeld(b.NodeID, b.TargetName) {
 		return BackupDeletion{}, ErrTargetHeld
@@ -84,12 +88,17 @@ func (e *Engine) DeleteBackup(ctx context.Context, b *store.Backup) (BackupDelet
 	if b.Status == backupStatusRunning {
 		return BackupDeletion{}, ErrBackupRunning
 	}
-	if _, claimed := e.deleteClaims.LoadOrStore(b.ID, struct{}{}); claimed {
-		return BackupDeletion{}, ErrBackupBusy
+	release, err := e.leases.remove(b.ID)
+	if err != nil {
+		return BackupDeletion{}, err
 	}
-	defer e.deleteClaims.Delete(b.ID)
-	if _, uploading := e.mirrorClaims.Load(b.ID); uploading {
-		return BackupDeletion{}, ErrBackupBusy
+	defer release()
+	dependents, err := e.livingDependents(b)
+	if err != nil {
+		return BackupDeletion{}, err
+	}
+	if len(dependents) > 0 {
+		return BackupDeletion{}, &DependentsError{IDs: dependents}
 	}
 	deletions, remaining := e.deleteCopies(ctx, b)
 	if len(remaining) == 0 {
@@ -101,7 +110,7 @@ func (e *Engine) DeleteBackup(ctx context.Context, b *store.Backup) (BackupDelet
 	}
 	b.Status = store.BackupStatusDeleting
 	b.LocationsJSON = string(locations)
-	return BackupDeletion{Copies: deletions}, e.Store.UpdateBackup(b)
+	return BackupDeletion{Copies: deletions}, e.Store.MarkBackupDeleting(b.ID, b.LocationsJSON)
 }
 
 // deletionDue says whether any copy a delete left behind is worth trying now.

@@ -69,9 +69,13 @@ func FileModes(ctx context.Context, c *client.Client, targetID string, paths []s
 		`o=$(stat -c '%u:%g' "$f" 2>/dev/null); [ -n "$o" ] || o=-; ` +
 		`printf 'MODE\t%s\t%s\t%s\n' "$f" "$m" "$o"; done`)
 
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}}), nil, nil, "")
+		hostConfig, nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("permission audit sidecar create: %w", err)
 	}

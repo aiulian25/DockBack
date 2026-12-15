@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -123,6 +125,54 @@ func TestListBackupsForTarget(t *testing.T) {
 	}
 	if none == nil || len(none) != 0 {
 		t.Fatalf("unknown target must be an empty (non-nil) slice, got %#v", none)
+	}
+}
+
+// ListBackupManifestFields hands a caller a few manifest facts for every backup of
+// a target without the manifests themselves. What it must not do is change a
+// value's type on the way, drop a row, or hide one whose manifest is unreadable.
+func TestListBackupManifestFields(t *testing.T) {
+	st := tStore(t)
+	store := func(id, target, status string, createdAt int64, manifest string) {
+		t.Helper()
+		b := &Backup{ID: id, NodeID: "n1", TargetName: target, Status: status, Verified: "verified",
+			CreatedAt: createdAt, ManifestJSON: manifest, VerificationJSON: `{"ok":true}`}
+		if err := st.CreateBackup(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateBackup(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store("older", "app", "success", 1, `{"parent":"base","incremental":true,"skipped_mounts":[{"destination":"/media"}],"deleted":["a","b"]}`)
+	store("newer", "app", "success", 2, `{"incremental":false,"volumes":[{"destination":"/data"}]}`)
+	store("failed-run", "app", "failed", 3, `{"parent":"older"}`)
+	store("other-target", "db", "success", 4, `{"parent":"x"}`)
+
+	rows, err := st.ListBackupManifestFields("n1", "app", []string{"parent", "incremental", "skipped_mounts", "volumes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(rows) != 2 || rows[0].ID != "newer" || rows[1].ID != "older" {
+		t.Fatalf("want this target's successful backups, newest first, got %+v", rows)
+	}
+	want := map[string]string{
+		"older": `{"parent":"base","incremental":true,"skipped_mounts":[{"destination":"/media"}],"volumes":null}`,
+		"newer": `{"parent":null,"incremental":false,"skipped_mounts":null,"volumes":[{"destination":"/data"}]}`,
+	}
+	for _, row := range rows {
+		if row.ManifestJSON != want[row.ID] {
+			t.Errorf("%s: slim manifest %s, want %s", row.ID, row.ManifestJSON, want[row.ID])
+		}
+		if row.Verified != "verified" || row.VerificationJSON != `{"ok":true}` || row.CreatedAt == 0 {
+			t.Errorf("%s: the verdict columns did not come with it: %+v", row.ID, row)
+		}
+	}
+
+	store("unreadable", "app", "success", 5, `{not a manifest`)
+	if _, err := st.ListBackupManifestFields("n1", "app", []string{"parent"}); err == nil {
+		t.Error("a row whose manifest is not JSON must fail the call, not be skipped")
 	}
 }
 
@@ -446,5 +496,286 @@ func TestClearSessionsScrubsStepUp(t *testing.T) {
 	}
 	if v, _ := st.GetSetting("retention.generations", ""); v != "10" {
 		t.Fatal("unrelated settings must survive ClearSessions")
+	}
+}
+
+// DBC-002. Each test below saves through one of the writes that own a part of a
+// backup's row and checks what the others saved is still there.
+
+const (
+	evidenceBackupID   = "bk-evidence"
+	evidenceStorageKey = "node1/app/2026-01-01_00-00-00_abc.dback"
+	evidenceManifest   = `{"wrapped_key":"wrapped-by-the-first-key"}`
+	evidenceLocalCopy  = `[{"kind":"local","name":"local","type":"local"}]`
+	evidenceTwoCopies  = `[{"kind":"local","name":"local","type":"local"},{"kind":"dest","dest_id":"d1","name":"nas","type":"smb","version_id":"version-1"}]`
+	evidencePassReport = `{"ok":true}`
+	evidenceFailReport = `{"ok":false}`
+	evidenceVerifiedAt = 1700000000
+	evidenceVerified   = "verified"
+	evidenceFailed     = "failed"
+)
+
+func evidenceStore(t *testing.T) *Store {
+	t.Helper()
+	st := tStore(t)
+	seeded := &Backup{ID: evidenceBackupID, NodeID: "n1", TargetName: "app", Status: backupStatusSuccess, Verified: evidenceVerified,
+		StorageKey: evidenceStorageKey, ManifestJSON: evidenceManifest, VerificationJSON: evidencePassReport,
+		LocationsJSON: evidenceLocalCopy, LastVerifiedAt: evidenceVerifiedAt}
+	if err := st.CreateBackup(seeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateBackup(seeded); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func evidenceRow(t *testing.T, st *Store) *Backup {
+	t.Helper()
+	b, err := st.GetBackup(evidenceBackupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func storeLocations(locationsJSON string) LocationRevision {
+	return func(BackupCopies) (string, error) { return locationsJSON, nil }
+}
+
+func keepLocations(current BackupCopies) (string, error) { return current.LocationsJSON, nil }
+
+var evidenceFailedVerdict = BackupVerdict{Verified: evidenceFailed, ReportJSON: evidenceFailReport, LastVerifiedAt: evidenceVerifiedAt + 1}
+
+// The audit's probe, in both orders: two workers hold the same verified row, one
+// records a failed read, the other a copy it sent. Neither write carries the
+// other's fields, so there is nothing stale for the later one to put back.
+func TestAVerdictAndACopyReceiptSurviveEachOtherInEitherOrder(t *testing.T) {
+	orders := []struct {
+		name string
+		save func(t *testing.T, st *Store)
+	}{
+		{"the failed read is saved first", func(t *testing.T, st *Store) {
+			if err := st.RecordBackupVerification(evidenceBackupID, evidenceFailedVerdict, keepLocations); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.ReviseBackupLocations(evidenceBackupID, storeLocations(evidenceTwoCopies)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"the copy receipt is saved first", func(t *testing.T, st *Store) {
+			if err := st.ReviseBackupLocations(evidenceBackupID, storeLocations(evidenceTwoCopies)); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RecordBackupVerification(evidenceBackupID, evidenceFailedVerdict, keepLocations); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, order := range orders {
+		t.Run(order.name, func(t *testing.T) {
+			st := evidenceStore(t)
+			order.save(t, st)
+			saved := evidenceRow(t, st)
+			if saved.Verified != evidenceFailed || saved.VerificationJSON != evidenceFailReport || saved.LastVerifiedAt != evidenceFailedVerdict.LastVerifiedAt {
+				t.Errorf("the failed read was lost: verified=%q report=%s at=%d", saved.Verified, saved.VerificationJSON, saved.LastVerifiedAt)
+			}
+			if saved.LocationsJSON != evidenceTwoCopies {
+				t.Errorf("the copy receipt was lost: %s", saved.LocationsJSON)
+			}
+		})
+	}
+}
+
+func TestALocationRevisionIsHandedWhatTheCatalogHoldsNow(t *testing.T) {
+	st := evidenceStore(t)
+	const movedKey = "node1/app/moved.dback"
+	if err := st.ReviseBackupLocations(evidenceBackupID, storeLocations(evidenceTwoCopies)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetBackupStorageKey(evidenceBackupID, movedKey); err != nil {
+		t.Fatal(err)
+	}
+	var handed BackupCopies
+	err := st.ReviseBackupLocations(evidenceBackupID, func(current BackupCopies) (string, error) {
+		handed = current
+		return current.LocationsJSON, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (BackupCopies{StorageKey: movedKey, LocationsJSON: evidenceTwoCopies}); handed != want {
+		t.Errorf("handed %+v, want %+v", handed, want)
+	}
+}
+
+// A worker refuses when its result is about a copy the catalog no longer records.
+// Its verdict is about that copy too, so it must not be saved on its own.
+func TestARefusedLocationRevisionSavesNeitherItNorTheVerdict(t *testing.T) {
+	st := evidenceStore(t)
+	errObsolete := errors.New("about a copy that was replaced")
+	refuse := func(BackupCopies) (string, error) { return "", errObsolete }
+
+	if err := st.RecordBackupVerification(evidenceBackupID, evidenceFailedVerdict, refuse); !errors.Is(err, errObsolete) {
+		t.Fatalf("err = %v, want the worker's own refusal handed back", err)
+	}
+	if err := st.ReviseBackupLocations(evidenceBackupID, refuse); !errors.Is(err, errObsolete) {
+		t.Fatalf("err = %v, want the worker's own refusal handed back", err)
+	}
+
+	saved := evidenceRow(t, st)
+	if saved.Verified != evidenceVerified || saved.VerificationJSON != evidencePassReport || saved.LastVerifiedAt != evidenceVerifiedAt {
+		t.Errorf("a verdict about a replaced copy was saved: verified=%q report=%s at=%d", saved.Verified, saved.VerificationJSON, saved.LastVerifiedAt)
+	}
+	if saved.LocationsJSON != evidenceLocalCopy {
+		t.Errorf("locations changed: %s", saved.LocationsJSON)
+	}
+}
+
+func TestPublishingACaptureWritesTheCaptureAndLeavesTheVerdict(t *testing.T) {
+	st := evidenceStore(t)
+	capture := BackupCapture{SizeBytes: 42, CipherSHA256: "abc", StorageKey: "node1/app/new.dback",
+		ManifestJSON: `{"backup_id":"bk-evidence"}`, LocationsJSON: evidenceTwoCopies, CompletedAt: 1700000100, DurationMs: 1500}
+	if err := st.PublishBackupCapture(evidenceBackupID, capture); err != nil {
+		t.Fatal(err)
+	}
+	saved := evidenceRow(t, st)
+	published := BackupCapture{SizeBytes: saved.SizeBytes, CipherSHA256: saved.CipherSHA256, StorageKey: saved.StorageKey,
+		ManifestJSON: saved.ManifestJSON, LocationsJSON: saved.LocationsJSON, CompletedAt: saved.CompletedAt, DurationMs: saved.DurationMs}
+	if published != capture {
+		t.Errorf("published %+v, want %+v", published, capture)
+	}
+	if saved.Status != backupStatusSuccess {
+		t.Errorf("status = %q, want a stored backup", saved.Status)
+	}
+	if saved.Verified != evidenceVerified || saved.VerificationJSON != evidencePassReport || saved.LastVerifiedAt != evidenceVerifiedAt {
+		t.Errorf("a capture wrote the verdict: verified=%q report=%s at=%d", saved.Verified, saved.VerificationJSON, saved.LastVerifiedAt)
+	}
+}
+
+func TestAManifestRevisionStartsFromTheStoredManifest(t *testing.T) {
+	st := evidenceStore(t)
+	const rewrapped = `{"wrapped_key":"wrapped-again-by-a-rotation"}`
+	const withReport = `{"wrapped_key":"wrapped-again-by-a-rotation","verification":{"ok":true}}`
+	if err := st.UpdateBackupManifest(evidenceBackupID, rewrapped); err != nil {
+		t.Fatal(err)
+	}
+	var handed string
+	err := st.ReviseBackupManifest(evidenceBackupID, func(stored string) (string, error) {
+		handed = stored
+		return withReport, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handed != rewrapped {
+		t.Errorf("handed %s, want the manifest the rotation stored", handed)
+	}
+	if saved := evidenceRow(t, st); saved.ManifestJSON != withReport {
+		t.Errorf("manifest = %s", saved.ManifestJSON)
+	}
+}
+
+// ADV-03 for the narrow writes: nothing a worker finishes late brings a backup
+// back from being deleted, and a save that reached no row says so.
+func TestEvidenceWritesLeaveADeletingOrDeletedBackupAlone(t *testing.T) {
+	writes := []struct {
+		name string
+		save func(st *Store) error
+	}{
+		{"capture", func(st *Store) error {
+			return st.PublishBackupCapture(evidenceBackupID, BackupCapture{StorageKey: "late", LocationsJSON: evidenceTwoCopies})
+		}},
+		{"locations", func(st *Store) error {
+			return st.ReviseBackupLocations(evidenceBackupID, storeLocations(evidenceTwoCopies))
+		}},
+		{"verdict", func(st *Store) error {
+			return st.RecordBackupVerification(evidenceBackupID, evidenceFailedVerdict, keepLocations)
+		}},
+		{"manifest", func(st *Store) error {
+			return st.ReviseBackupManifest(evidenceBackupID, func(string) (string, error) { return `{"late":true}`, nil })
+		}},
+	}
+	for _, write := range writes {
+		t.Run(write.name+" on a backup being deleted", func(t *testing.T) {
+			st := evidenceStore(t)
+			if err := st.MarkBackupDeleting(evidenceBackupID, evidenceLocalCopy); err != nil {
+				t.Fatal(err)
+			}
+			before := *evidenceRow(t, st)
+			if err := write.save(st); !errors.Is(err, ErrBackupNotSaved) {
+				t.Fatalf("err = %v, want ErrBackupNotSaved", err)
+			}
+			if after := *evidenceRow(t, st); after != before {
+				t.Errorf("the row changed:\n got %+v\nwant %+v", after, before)
+			}
+		})
+		t.Run(write.name+" on a backup that is gone", func(t *testing.T) {
+			st := evidenceStore(t)
+			if err := st.DeleteBackup(evidenceBackupID); err != nil {
+				t.Fatal(err)
+			}
+			if err := write.save(st); !errors.Is(err, ErrBackupNotSaved) {
+				t.Fatalf("err = %v, want ErrBackupNotSaved", err)
+			}
+		})
+	}
+}
+
+func TestMarkingABackupDeletingKeepsEverythingButItsStatusAndCopies(t *testing.T) {
+	st := evidenceStore(t)
+	const remaining = `[{"kind":"dest","dest_id":"d1","name":"nas","type":"smb","delete_outcome":"locked"}]`
+	want := *evidenceRow(t, st)
+	want.Status, want.LocationsJSON = BackupStatusDeleting, remaining
+
+	if err := st.MarkBackupDeleting(evidenceBackupID, remaining); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := *evidenceRow(t, st); got != want {
+		t.Errorf("row:\n got %+v\nwant %+v", got, want)
+	}
+	if err := st.DeleteBackup(evidenceBackupID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkBackupDeleting(evidenceBackupID, remaining); !errors.Is(err, ErrBackupNotSaved) {
+		t.Fatalf("err = %v, want ErrBackupNotSaved for a backup that is gone", err)
+	}
+}
+
+// Many workers revising one row at once: every revision is handed the one before
+// it, so none of them is lost.
+func TestConcurrentLocationRevisionsAllLand(t *testing.T) {
+	const (
+		workers          = 8
+		revisionsPerEach = 10
+		oneMore          = "x"
+	)
+	st := evidenceStore(t)
+	if err := st.ReviseBackupLocations(evidenceBackupID, storeLocations("")); err != nil {
+		t.Fatal(err)
+	}
+	failures := make(chan error, workers*revisionsPerEach)
+	var finished sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		finished.Add(1)
+		go func() {
+			defer finished.Done()
+			for revision := 0; revision < revisionsPerEach; revision++ {
+				failures <- st.ReviseBackupLocations(evidenceBackupID, func(current BackupCopies) (string, error) {
+					return current.LocationsJSON + oneMore, nil
+				})
+			}
+		}()
+	}
+	finished.Wait()
+	close(failures)
+	for err := range failures {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(evidenceRow(t, st).LocationsJSON); got != workers*revisionsPerEach {
+		t.Errorf("%d revisions landed, want %d", got, workers*revisionsPerEach)
 	}
 }

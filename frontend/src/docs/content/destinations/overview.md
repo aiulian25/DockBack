@@ -16,7 +16,17 @@ Every pending destination is listed with a **checkbox** (all ticked by default) 
 
 "Send offsite now" is per-backup. When you **add a new destination** (or recover one with *Scan & adopt*), you usually want your **whole existing history** on it — clicking through every backup would be tedious. The destination card has a **Backfill** button that does it in one action.
 
-Backfill finds every successful backup that has **no healthy copy** on this destination and mirrors them **oldest-first**, **one upload at a time**, reusing the same stored-archive mirror path (no re-capture). It respects each node's policy — a node configured to **exclude** this destination is skipped — and it honors the destination's **upload window and bandwidth cap** (see *Per-destination bandwidth & upload window*). Outside the window, a copy is marked **Deferred** and sent automatically when the window opens. The card shows live progress (**Backfill · 34/120**), and you get a summary alert if any item fails.
+Backfill finds every successful backup that has **no healthy copy** on this destination and mirrors them **oldest-first**, **one upload at a time**, reusing the same stored-archive mirror path (no re-capture). It respects each node's policy — a node configured to **exclude** this destination is skipped — and it honors the destination's **upload window and bandwidth cap** (see *Per-destination bandwidth & upload window*). Outside the window, a copy is marked **Deferred** and sent automatically when the window opens.
+
+The card counts every backup once, under what actually happened to its copy, while the backfill runs (**Backfill · 34/120 · 30 mirrored · 4 deferred**) and afterwards (**Last backfill: …**, until DockBack restarts):
+
+- **mirrored**: the archive and its recovery envelope are on the destination. Nothing else counts as mirrored.
+- **already there**: a sound copy had arrived by the time its turn came, so nothing was sent.
+- **deferred**: put off, and sent by itself when the upload window opens or an earlier generation has arrived.
+- **not sent**: nothing will be sent until you act. The backup says why: its local archive is gone, an earlier generation needs repair, another send was using it, or the destination is disabled.
+- **failed**: the upload or the recovery envelope did not finish, or the send was stopped part-way. A copy its backup shows as failed or incomplete is retried by DockBack; for anything else, run the backfill again.
+
+You get a summary alert when any copy failed or was not sent, and the audit trail records the same counts.
 
 Notes:
 
@@ -32,9 +42,21 @@ Your backups live on the destination as self-describing, encrypted archives — 
 
 - It **never overwrites** an existing backup, and re-running it is safe — already-catalogued archives are simply counted as *skipped*.
 - An archive whose manifest was sealed/signed with a **different master key** (e.g. from another deployment) is **skipped**, never adopted — so you never get a row you couldn't actually decrypt.
-- Adopted backups are marked **unverified** (they were re-registered from the manifest, not test-restored); run a **scrub** or restore-drill to confirm them end-to-end.
+- Adopted backups start out **unverified** (they were re-registered from the manifest, not test-restored). Press **Verify now** on one, or let a **scrub** reach it: the check runs on the copy the destination holds, which is the only copy such a backup has, and the backup is then marked **verified** or **failed** by what it found, like a backup made here. A check that could not reach the destination found nothing, so the backup stays as it was and the alert says the copy could not be reached. A local folder that holds nothing at all, as when its drive is not mounted, counts as not reached. That state is about the archive. A copy whose recovery envelope is missing does not fail it, and shows as incomplete until **Send offsite now** writes the envelope again. A restore drill confirms that a backup restores.
+- On an S3 bucket that keeps versions, each adopted copy is recorded with the **version** the bucket holds its archive under, like a copy DockBack uploaded itself. Restores and checks read that exact version, so a newer object written under the same name cannot stand in for it, and deleting the backup removes the version itself. An archive stored before the bucket kept versions has none of its own, and is read and deleted by name.
 
 This turns "my DockBack DB is gone but my bucket is intact" from unrecoverable-through-the-app into one click.
+
+### Backups that were deleted from a versioned bucket
+
+An S3 bucket that keeps versions (versioning on, or Object Lock, which requires it) answers a delete by name with a **delete marker** and keeps every byte. Its listing then shows nothing, although every backup is still stored. Scan & adopt looks behind the delete markers:
+
+- A backup found there is adopted like any other, and the scan says how many it found this way. Its copy is recorded with the **version** the bucket holds it under, and is restored from that version.
+- If the backup's recovery envelope is behind a delete marker too, the copy is shown as **incomplete**. It restores, and **Send offsite now** (or the next offsite retry) writes the envelope again so the copy can be found by name. That reads the archive back from the bucket once, to check it, and does not upload it again.
+- This includes backups that **DockBack itself deleted by name** from such a bucket, which leaves the bytes stored: a copy uploaded or adopted before DockBack recorded its version, or adopted while the bucket's versions could not be listed. The bucket cannot tell that delete from anybody else's. They come back, and deleting them again removes the version itself.
+- If the bucket refuses to list its versions (the key lacks `s3:ListBucketVersions`), the scan adopts what it can read by name and tells you it **could not look** behind delete markers. Those copies are recorded without a version, so they are read and deleted by name.
+
+Nothing is written to the bucket by the scan itself.
 
 ### What it skipped, and why
 
@@ -64,9 +86,23 @@ Each destination has optional **advanced** settings (in the Add/Edit dialog) to 
 
 Outside its window, a backup still completes and is **verified locally**; the offsite copy is marked **Deferred** (not failed) and is sent automatically once the window opens, with no new backup needed, including after a restart. To push it immediately regardless of the window, use **Send offsite now** — a deliberate on-demand push overrides the window.
 
-The same background sender retries a copy that **failed** or is **incomplete**. It sends one at a time, oldest first, waiting 15 minutes after a first failure and doubling up to once a day. After 8 failures in a row you get one alert and it keeps trying daily. It stops only if the local archive itself is gone, since retrying can't help then, and the copy says so. **Send offsite now** always tries immediately and starts the count again.
+The same background sender retries a copy that **failed** or is **incomplete**. It sends one at a time, oldest first, waiting 15 minutes after a first failure and doubling up to once a day. After 8 failures in a row you get one alert and it keeps trying daily. It stops only when a copy can no longer be made, because the local archive is gone and the destination does not hold a sound one either, and the copy says so. **Send offsite now** always tries immediately and starts the count again.
 
-An incremental backup is useless without the generations under it, so its offsite copy stays **Deferred** until its parent's copy is there. DockBack sends any missing parents first.
+Nothing is sent into a **local folder destination that holds nothing at all** while backups are recorded in it. That is how a folder looks when its drive is not mounted, and a send would write beside the drive and not onto it. The copy shows as **failed** with that reason, and the background sender delivers it once the drive is back. An emptied folder looks the same, so if you emptied it on purpose, put any file in it and send again. A delete is held to the same: an archive that is not found in such a folder is not taken for removed, and the backup stays as **Deletion incomplete** until the drive is back.
+
+An **incomplete** copy already has its archive on the destination and lacks only its recovery envelope, so finishing it does not need the local archive. If the local archive is lost or fails verification first, DockBack reads the destination's archive back, checks it against the checksum the backup recorded, and only then publishes the envelope. Nothing is uploaded. If that archive does not match, the copy stays incomplete, says so, and is no longer retried. A local archive that failed verification is still never sent to a destination that needs it.
+
+An incremental backup is useless without the generations under it, so its offsite copy is **held back** until every one of them has a sound copy on the same destination. DockBack sends any missing generations first, and holding a copy back uses none of its retries.
+
+The backup's drawer says which generation is in the way and what to do:
+
+- **Still on its way.** The earlier generation is waiting for its window or being retried. Nothing to do: the copy follows it.
+- **Cannot be sent.** DockBack gave up on the earlier generation's copy, or that generation's archive failed verification. Open that backup to see why, then use **Send offsite now** there, or take a new full backup.
+- **Failed its last check.** The earlier generation's copy is on the destination, but verification found it damaged or could not read it. DockBack never replaces such a copy by itself. Open that backup and **verify the copy** again, or tick the destination under **Send offsite now** to replace it from the local archive. It is replaced only if the local archive has not itself failed verification; on a versioned or locked bucket the old version stays stored until its lock ends.
+- **No longer in the catalog.** The generation was deleted. Run **Scan & adopt** on a destination that still holds it, or take a new full backup.
+- **Chain cannot be followed.** The recorded chain loops back on itself or is longer than any chain can be. Take a new full backup.
+
+A copy that failed its check is not a healthy copy to **Backfill** either: backfill sends that backup again.
 
 ## Supported providers
 

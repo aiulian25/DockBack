@@ -27,8 +27,13 @@ import (
 // bound to the host DOCKBACK_PUBLIC_URL names, and every challenge works once,
 // within passkeyCeremonyTTL, for the purpose and user it was made for.
 const (
-	passkeyCeremonyTTL     = 5 * time.Minute
-	passkeyCeremonyLimit   = 1000
+	passkeyCeremonyTTL = 5 * time.Minute
+	// How many ceremonies of one purpose may be waiting for their answer: in all,
+	// and begun by one client, which is an address for a sign-in and an account
+	// for adding a passkey.
+	passkeyCeremonyLimit       = 1000
+	passkeyCeremoniesPerClient = 10
+
 	passkeysPerUser        = 20
 	passkeyNameMaxRunes    = 64
 	passkeyDefaultName     = "Passkey"
@@ -49,6 +54,13 @@ const (
 	passkeyReasonInvalid  = "DOCKBACK_PUBLIC_URL is not an http(s) address, so passkeys are off."
 	passkeyReasonAddress  = "Passkeys need DockBack at a name, not an IP address: browsers don't allow them at an IP address."
 	passkeyReasonInsecure = "Passkeys need DockBack over https (plain http works only for localhost)."
+)
+
+// Why a new ceremony is refused, each taking how long until there is room: the
+// client's own share is in use, or all the room its purpose has.
+const (
+	passkeyClientBusy = "too many passkey requests from here are waiting for an answer — try again in %s"
+	passkeyServerBusy = "too many passkey requests are waiting for an answer — try again in %s"
 )
 
 // What the passkey's own password manager calls itself, by the AAGUID it
@@ -72,9 +84,30 @@ var passkeyProviders = map[string]string{
 
 type passkeyCeremony struct {
 	purpose string
-	userID  int64 // 0 for a sign-in, which doesn't know whose passkey will answer
+	userID  int64  // 0 for a sign-in, which doesn't know whose passkey will answer
+	client  string // who began it: the address for a sign-in, the account for adding
 	session webauthn.SessionData
 	expires time.Time
+}
+
+// ceremonyRefusal is why a new ceremony has no room.
+type ceremonyRefusal struct {
+	message string        // one of the passkey…Busy formats
+	wait    time.Duration // until the first ceremony in its way expires
+}
+
+// ceremonyRoom is how much of one budget is in use, and when the first of the
+// ceremonies using it expires.
+type ceremonyRoom struct {
+	taken    int
+	nextFree time.Time
+}
+
+func (room *ceremonyRoom) count(ceremony passkeyCeremony) {
+	room.taken++
+	if room.nextFree.IsZero() || ceremony.expires.Before(room.nextFree) {
+		room.nextFree = ceremony.expires
+	}
 }
 
 // passkeyService holds the relying party and the ceremonies under way.
@@ -141,31 +174,54 @@ func newPasskeyService(publicURL string) *passkeyService {
 	return p
 }
 
-// remember keeps a ceremony and returns the id its answer must name. Expired
-// ones go first, and at the cap the one closest to expiry goes too, so a flood
-// can only end its own ceremonies, never grow memory.
-func (p *passkeyService) remember(purpose string, userID int64, session *webauthn.SessionData) string {
+// admit keeps a new ceremony and returns the id its answer must name, or why
+// there is no room for it (DBC-012). Sign-ins and additions are counted apart,
+// and within each a client has its own share: a sign-in, which anyone may ask
+// for, can't use up the room of a passkey being added, nor one client the room
+// of the others. A ceremony that was admitted is ended only by its answer or its
+// expiry, so with no room left the new one is refused. It used to be one count
+// for everything, and at the cap the ceremony closest to expiry was dropped,
+// whoever's it was.
+func (p *passkeyService) admit(purpose, client string, userID int64, session *webauthn.SessionData) (id string, refusal *ceremonyRefusal) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	for id, c := range p.ceremonies {
-		if !c.expires.After(now) {
+	p.dropExpired(now)
+	ofPurpose, ofClient := p.roomTaken(purpose, client)
+	if ofClient.taken >= passkeyCeremoniesPerClient {
+		return "", &ceremonyRefusal{message: passkeyClientBusy, wait: ofClient.nextFree.Sub(now)}
+	}
+	if ofPurpose.taken >= passkeyCeremonyLimit {
+		return "", &ceremonyRefusal{message: passkeyServerBusy, wait: ofPurpose.nextFree.Sub(now)}
+	}
+	id = randToken()
+	p.ceremonies[id] = passkeyCeremony{purpose: purpose, userID: userID, client: client, session: *session, expires: now.Add(passkeyCeremonyTTL)}
+	return id, nil
+}
+
+func (p *passkeyService) dropExpired(now time.Time) {
+	for id, ceremony := range p.ceremonies {
+		if !ceremony.expires.After(now) {
 			delete(p.ceremonies, id)
 		}
 	}
-	// ponytail: an O(n) scan for the eviction, bounded by passkeyCeremonyLimit.
-	if len(p.ceremonies) >= passkeyCeremonyLimit {
-		oldest := ""
-		for id, c := range p.ceremonies {
-			if oldest == "" || c.expires.Before(p.ceremonies[oldest].expires) {
-				oldest = id
-			}
+}
+
+// roomTaken counts the ceremonies of a purpose that are under way, and those of
+// them one client began.
+// ponytail: an O(n) scan per ceremony begun, bounded by passkeyCeremonyLimit for
+// each of the two purposes.
+func (p *passkeyService) roomTaken(purpose, client string) (ofPurpose, ofClient ceremonyRoom) {
+	for _, ceremony := range p.ceremonies {
+		if ceremony.purpose != purpose {
+			continue
 		}
-		delete(p.ceremonies, oldest)
+		ofPurpose.count(ceremony)
+		if ceremony.client == client {
+			ofClient.count(ceremony)
+		}
 	}
-	id := randToken()
-	p.ceremonies[id] = passkeyCeremony{purpose: purpose, userID: userID, session: *session, expires: now.Add(passkeyCeremonyTTL)}
-	return id
+	return ofPurpose, ofClient
 }
 
 // take ends a ceremony before anything else about its answer is checked, so a
@@ -286,10 +342,17 @@ func (s *Server) passkeyLockedOut(w http.ResponseWriter, ip string) bool {
 	return true
 }
 
+// passkeyNoRoom answers 429 with how long until there is room for the ceremony.
+func passkeyNoRoom(w http.ResponseWriter, refusal *ceremonyRefusal) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(refusal.wait.Seconds())+1))
+	errJSON(w, http.StatusTooManyRequests, fmt.Sprintf(refusal.message, humanShort(refusal.wait)))
+}
+
 // handlePasskeySignInBegin hands out a challenge any passkey made here may
 // answer, so no username is asked first.
 func (s *Server) handlePasskeySignInBegin(w http.ResponseWriter, r *http.Request) {
-	if s.passkeysOff(w) || s.passkeyLockedOut(w, s.clientIP(r)) {
+	ip := s.clientIP(r)
+	if s.passkeysOff(w) || s.passkeyLockedOut(w, ip) {
 		return
 	}
 	assertion, session, err := s.passkeys.webAuthn.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
@@ -297,7 +360,11 @@ func (s *Server) handlePasskeySignInBegin(w http.ResponseWriter, r *http.Request
 		errJSON(w, http.StatusInternalServerError, "could not start a passkey sign-in")
 		return
 	}
-	ceremony := s.passkeys.remember(passkeyPurposeSignIn, 0, session)
+	ceremony, refusal := s.passkeys.admit(passkeyPurposeSignIn, ip, 0, session)
+	if refusal != nil {
+		passkeyNoRoom(w, refusal)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ceremony": ceremony, "options": assertion.Response})
 }
 
@@ -458,7 +525,11 @@ func (s *Server) handleAddPasskeyBegin(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusInternalServerError, "could not start adding a passkey")
 		return
 	}
-	ceremony := s.passkeys.remember(passkeyPurposeAdd, u.ID, session)
+	ceremony, refusal := s.passkeys.admit(passkeyPurposeAdd, string(passkeyHandle(u.ID)), u.ID, session)
+	if refusal != nil {
+		passkeyNoRoom(w, refusal)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ceremony": ceremony, "options": creation.Response})
 }
 

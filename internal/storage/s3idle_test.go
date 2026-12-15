@@ -9,7 +9,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 // The S3 upload used to carry an ABSOLUTE two-hour deadline, so any archive
@@ -29,48 +33,98 @@ type fakeS3 struct {
 	parts     atomic.Int32
 }
 
+const (
+	fakeS3Bucket    = "backups"
+	fakeS3AccessKey = "a"
+	fakeS3SecretKey = "s"
+	fakeS3Region    = "us-east-1"
+	// inProcessS3Endpoint names the fake when it answers in process. It is never
+	// dialled.
+	inProcessS3Endpoint = "s3.invalid"
+)
+
 func newFakeS3(t *testing.T) *fakeS3 {
 	t.Helper()
 	f := &fakeS3{}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		switch {
-		case r.Method == http.MethodPost && q.Has("uploads"):
-			w.Header().Set("Content-Type", "application/xml")
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>backups</Bucket><Key>k</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>`)
-		case r.Method == http.MethodPut && q.Has("partNumber"):
-			_, _ = io.Copy(io.Discard, r.Body)
-			f.parts.Add(1)
-			if f.hangPart {
-				<-r.Context().Done() // the destination stopped answering
-				return
-			}
-			time.Sleep(f.partDelay)
-			w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && q.Has("uploadId"):
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.Header().Set("Content-Type", "application/xml")
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>backups</Bucket><Key>k</Key><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag></CompleteMultipartUploadResult>`)
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
+	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
 	return f
 }
 
+func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	switch {
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>backups</Bucket><Key>k</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>`)
+	case r.Method == http.MethodPut && q.Has("partNumber"):
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.parts.Add(1)
+		if f.hangPart {
+			<-r.Context().Done() // the destination stopped answering
+			return
+		}
+		time.Sleep(f.partDelay)
+		w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodPost && q.Has("uploadId"):
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>backups</Bucket><Key>k</Key><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag></CompleteMultipartUploadResult>`)
+	default:
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
 func (f *fakeS3) backend(t *testing.T, idle time.Duration) *S3 {
 	t.Helper()
-	be, err := NewS3(map[string]string{
-		"endpoint": strings.TrimPrefix(f.URL, "http://"), "bucket": "backups",
-		"access_key": "a", "secret_key": "s", "region": "us-east-1", "insecure": "true",
+	return fakeS3Backend(t, strings.TrimPrefix(f.URL, "http://"), idle)
+}
+
+func fakeS3Backend(t *testing.T, endpoint string, idle time.Duration) *S3 {
+	t.Helper()
+	backend, err := NewS3(map[string]string{
+		"endpoint": endpoint, "bucket": fakeS3Bucket,
+		"access_key": fakeS3AccessKey, "secret_key": fakeS3SecretKey, "region": fakeS3Region, "insecure": "true",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	be.idleTimeout = idle
-	return be
+	backend.idleTimeout = idle
+	return backend
+}
+
+// inProcessBackend is a backend whose requests the fake answers without a
+// socket, for an upload that runs on synctest's clock: that clock stands still
+// while anything in the test waits on the real network.
+func (f *fakeS3) inProcessBackend(t *testing.T, idle time.Duration) *S3 {
+	t.Helper()
+	backend := fakeS3Backend(t, inProcessS3Endpoint, idle)
+	client, err := minio.New(inProcessS3Endpoint, &minio.Options{
+		Creds:  credentials.NewStaticV4(fakeS3AccessKey, fakeS3SecretKey, ""),
+		Region: fakeS3Region, Transport: inProcessS3{fake: f},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.client = client
+	return backend
+}
+
+// inProcessS3 hands minio's requests straight to the fake's handler.
+type inProcessS3 struct{ fake *fakeS3 }
+
+func (transport inProcessS3) RoundTrip(request *http.Request) (*http.Response, error) {
+	served := request.Clone(request.Context())
+	if served.Body == nil {
+		served.Body = http.NoBody
+	}
+	defer served.Body.Close()
+	recorder := httptest.NewRecorder()
+	transport.fake.serve(recorder, served)
+	response := recorder.Result()
+	response.Request = request
+	return response, nil
 }
 
 // trickleReader delivers one byte at a time with a pause between each, the way a
@@ -93,19 +147,24 @@ func (t *trickleReader) Read(p []byte) (int, error) {
 // TestS3PutSurvivesSlowReader: an upload whose TOTAL time is several times the
 // inactivity window must still complete. Under the old absolute deadline this is
 // exactly the case that failed.
+//
+// It runs on synctest's clock, with the fake answering in process. On the
+// machine's clock a busy machine stretched a pause past the window, and the
+// watchdog ended an upload that had not stopped.
 func TestS3PutSurvivesSlowReader(t *testing.T) {
-	f := newFakeS3(t)
-	const idle = 300 * time.Millisecond
-	be := f.backend(t, idle)
+	synctest.Test(t, func(t *testing.T) {
+		const idle = 300 * time.Millisecond
+		be := (&fakeS3{}).inProcessBackend(t, idle)
 
-	slow := &trickleReader{left: 20, pause: 50 * time.Millisecond} // ~1s total
-	start := time.Now()
-	if _, err := be.Put(context.Background(), "node/app/x.dback", slow); err != nil {
-		t.Fatalf("a steady but slow upload must not be failed by the clock: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed < 3*idle {
-		t.Fatalf("the upload took %v, too short to prove it outlived the %v window", elapsed, idle)
-	}
+		slow := &trickleReader{left: 20, pause: 50 * time.Millisecond} // 1s in all
+		start := time.Now()
+		if _, err := be.Put(context.Background(), "node/app/x.dback", slow); err != nil {
+			t.Fatalf("a steady but slow upload must not be failed by the clock: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed < 3*idle {
+			t.Fatalf("the upload took %v, too short to prove it outlived the %v window", elapsed, idle)
+		}
+	})
 }
 
 // TestS3PutFailsWhenTheDestinationStalls: the other half of the contract. A
@@ -158,29 +217,32 @@ func TestS3PutReportsOperatorCancel(t *testing.T) {
 // source is silent for minutes — a watchdog watching only the source would abort
 // a healthy transfer on a slow link.
 func TestUploadActivityWatchdog(t *testing.T) {
+	// On synctest's clock, like TestS3PutSurvivesSlowReader and for its reason.
 	t.Run("progress on either side keeps the upload alive", func(t *testing.T) {
 		for _, side := range []string{"source", "wire"} {
-			activity := newUploadActivity()
-			var stalled atomic.Bool
-			ctx, cancel := context.WithCancel(context.Background())
-			stop := watchUploadIdle(activity, 200*time.Millisecond, cancel, &stalled)
+			synctest.Test(t, func(t *testing.T) {
+				activity := newUploadActivity()
+				var stalled atomic.Bool
+				ctx, cancel := context.WithCancel(context.Background())
+				stop := watchUploadIdle(activity, 200*time.Millisecond, cancel, &stalled)
 
-			source := &activityReader{r: strings.NewReader(strings.Repeat("x", 100)), activity: activity}
-			deadline := time.Now().Add(600 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
-				if side == "source" {
-					_, _ = source.Read(make([]byte, 1))
-					continue
+				source := &activityReader{r: strings.NewReader(strings.Repeat("x", 100)), activity: activity}
+				deadline := time.Now().Add(600 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					time.Sleep(50 * time.Millisecond)
+					if side == "source" {
+						_, _ = source.Read(make([]byte, 1))
+						continue
+					}
+					_, _ = activity.Read(make([]byte, 1)) // minio's progress hook
 				}
-				_, _ = activity.Read(make([]byte, 1)) // minio's progress hook
-			}
-			stop()
-			cancel()
-			if stalled.Load() {
-				t.Errorf("%s progress must keep the upload alive past the window", side)
-			}
-			_ = ctx
+				stop()
+				cancel()
+				if stalled.Load() {
+					t.Errorf("%s progress must keep the upload alive past the window", side)
+				}
+				_ = ctx
+			})
 		}
 	})
 

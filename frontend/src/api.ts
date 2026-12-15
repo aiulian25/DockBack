@@ -264,7 +264,27 @@ export interface BackupQuery { node_id?: string; q?: string; status?: string; ve
 // BackupSummary (perf Fix 8): the compact digest LIST rows carry instead of the
 // three raw JSON blobs. When `summary` is present the blob fields are empty —
 // fetch GET /api/backups/{id} for the full row (the detail drawer does).
-export interface BackupCopy { name: string; type?: string; status?: string; detail?: string; immutable?: boolean; }
+/**
+ * A destination's backfill: every candidate counted once, under what its send did.
+ * The five counters add up to `total` when the run has finished.
+ */
+export interface BackfillStatus {
+  total: number;
+  /** Finished copies this run put on the destination. Nothing else counts as mirrored. */
+  done: number;
+  /** Sends that were tried and did not finish. */
+  failed: number;
+  /** Put off, and sent without anyone asking: the upload window, or an earlier generation still on its way. */
+  deferred: number;
+  /** A sound copy was there by the time its turn came, so nothing was sent. */
+  already_healthy: number;
+  /** Not sent, and not sent until someone acts. */
+  refused: number;
+  running: boolean;
+  started_at?: number;
+}
+
+export interface BackupCopy { name: string; type?: string; status?: string; detail?: string; immutable?: boolean; blocked?: string; }
 export interface BackupSummary {
   partial: boolean; covered_skips?: number; covered_by?: string;
   incremental?: boolean; chain_depth?: number; image_bundled?: boolean;
@@ -369,13 +389,28 @@ export interface Schedule {
 // run times. id is "" for a draft not yet saved.
 export interface NamedSchedule extends Schedule {
   id: string; name: string; last_run?: number; next_run?: number;
+  // What the server held for this schedule when it was listed. A save sends it
+  // back, and is refused once the schedule has been changed since (SO-4).
+  revision?: string;
+  // The id a draft is to be saved under, chosen when the draft is added, so that
+  // the same draft saved twice is one schedule (SO-2). Only a draft has one.
+  draft_id?: string;
 }
-// scheduleBody strips the read-only, server-computed fields (last_run/next_run)
-// before writing a schedule back. The API rejects unknown fields, so sending the
-// object round-tripped from a GET verbatim would 400 ("invalid request").
-function scheduleBody(sc: Schedule): Schedule {
-  const { last_run: _lr, next_run: _nr, ...body } = sc as NamedSchedule;
-  void _lr; void _nr;
+// The API rejects unknown fields, so sending a schedule back the way a GET listed
+// it would 400 ("invalid request"): the read-only, server-computed run times are
+// left out of both bodies, and so is what belongs to the other kind of save.
+//
+// newScheduleBody is a draft as it is created: under the id the draft was given.
+function newScheduleBody(draft: NamedSchedule): Schedule & { id: string; name: string } {
+  const { last_run: _lr, next_run: _nr, revision: _revision, draft_id, ...body } = draft;
+  void _lr; void _nr; void _revision;
+  return { ...body, id: draft_id ?? "" };
+}
+// changedScheduleBody is a saved schedule as it is written back: with the revision
+// it was listed at.
+function changedScheduleBody(schedule: NamedSchedule): Omit<NamedSchedule, "last_run" | "next_run" | "draft_id"> {
+  const { last_run: _lr, next_run: _nr, draft_id: _draft, ...body } = schedule;
+  void _lr; void _nr; void _draft;
   return body;
 }
 export interface NotifyConfig {
@@ -511,6 +546,15 @@ export interface MigrateLayoutStatus { running: boolean; total: number; moved: n
 
 // F46: a persisted operational alert.
 export interface Alert { id: number; ts: number; kind: string; severity: string; title: string; message: string; dedup: string; acked: boolean; }
+// Cleanup DockBack still owes after a backup or restore: a container it could not
+// bring back, a hook window it could not close, a restore a restart cut short.
+// kind is pause | stop | hooks | restore. next_attempt_at is unix seconds, 0 when
+// no automatic attempt is planned.
+export interface UnfinishedCleanup {
+  id: string; node_id: string; container_id: string; name: string; kind: string; op_id: string;
+  created_at: number; attempts: number; outcome: string; next_attempt_at: number; needs_operator: boolean;
+}
+export interface CleanupRetryResult { settled: boolean; cleanup?: UnfinishedCleanup; }
 export interface OpsLogLine { ts: number; level: string; msg: string; }
 
 export interface RunbookLoc { name: string; type: string; status?: string; detail?: string; immutable?: boolean; }
@@ -605,8 +649,9 @@ export interface Finding {
 // mount point away, and a host aggregate would have called it roomy.
 export interface RestoreCapacity {
   path: string;
+  // The device as df names it. The check is given the one folder it measures,
+  // which does not show where the host mounts that device.
   filesystem?: string;
-  mount_point?: string;
   payload_bytes: number;
   free_bytes: number;
   total_bytes?: number;
@@ -747,6 +792,11 @@ export interface ArchiveEntry { name: string; size: number; dir: boolean; } // F
 // the master key the archive belongs to when that could be read — the whole point
 // being that the operator can tell a foreign-key skip from a harmless duplicate.
 export interface AdoptSkip { key: string; reason: string; key_fingerprint?: string; }
+// What a Scan & adopt did. `behind_delete_markers` counts the adopted backups a
+// bucket that keeps versions still held after they were deleted by name.
+// `versions_unread` is why the bucket's versions could not be listed, so such
+// backups were not looked for.
+export interface AdoptionResult { adopted: number; skipped: number; skips?: AdoptSkip[]; behind_delete_markers?: number; versions_unread?: string; }
 // F101: a named, reusable app-native export recipe. `match` is a lowercase
 // substring tested against the image ref; empty means library-only (applied by
 // hand, never claiming an image on its own). `builtin` entries ship with
@@ -761,6 +811,15 @@ export interface ExportPreset {
 // F100: one in-flight restore. `id` is the run id the log stream and the cancel
 // endpoint both key on: the backup id, "stack:<project>" or "node:<nodeId>".
 export interface RunningRestore { id: string; execution_id?: string; label: string; started_at: number; }
+// SO-5: one backup that is queued and has not started. `target` is its container,
+// or its volume. `schedule_id` is the schedule that queued it, when one did, and
+// `schedule_name` that schedule's name, when it still has one. `not_before` is the
+// earliest it may start, and `attempt` is 1 unless it is the try after a failure.
+export interface WaitingBackup {
+  id: string; node_id: string; node_name: string; target: string;
+  schedule_id?: string; schedule_name?: string;
+  queued_at: number; not_before: number; attempt: number;
+}
 // F70 universal file index: cross-backup file search + generation diff.
 export interface FileSearchHit { backup_id: string; created_at: number; target: string; path: string; size: number; mtime: number; }
 // One page of a file search. next_cursor carries on into older history; without one,
@@ -820,6 +879,17 @@ export class RestoreNeedsConfirmError extends Error {
     this.name = "RestoreNeedsConfirmError";
     this.devices = devices;
     this.networks = networks;
+  }
+}
+
+// The server would not save a schedule because it is no longer the one this page
+// listed: it was changed in another tab or by DockBack itself, or this page had
+// already saved its draft once without hearing so. Nothing was written. The
+// caller reloads its list and says so, rather than showing a failed save.
+export class ScheduleChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScheduleChangedError";
   }
 }
 
@@ -905,6 +975,7 @@ function httpError(res: Response, data: ResponseBody | null): Error {
   const devices = Array.isArray(data?.missing_devices) ? (data.missing_devices as string[]) : [];
   const networks = Array.isArray(data?.missing_networks) ? (data.missing_networks as string[]) : [];
   if (res.status === 409 && (devices.length > 0 || networks.length > 0)) return new RestoreNeedsConfirmError(message, devices, networks);
+  if (res.status === 409 && data?.schedule_changed === true) return new ScheduleChangedError(message);
   return new Error(message);
 }
 
@@ -1315,6 +1386,8 @@ export const api = {
   forgetBackup: (id: string) => req<DeleteBackupResult>("DELETE", `/api/backups/${id}`, { forget: true }),
   deleteBackups: (ids: string[]) => req<{ deleted: number; incomplete?: string[]; failed: { id: string; error: string }[] }>("POST", "/api/backups/delete", { ids }),
   cancelBackup: (id: string) => req<{ status: string }>("POST", `/api/backups/${id}/cancel`),
+  // SO-5: the backups that are queued and have not started, next to start first.
+  waitingBackups: () => req<{ waiting: WaitingBackup[] }>("GET", "/api/backups/queue"),
   // F44: re-verify (scrub) a backup. Pass a source ("local" or a destination ID) to
   // scrub a specific copy; omit to scrub the local copy (or, for an adopted
   // destination-only backup, its offsite copy).
@@ -1543,10 +1616,10 @@ export const api = {
     const scheds = await req<NamedSchedule[]>("GET", "/api/schedules");
     const sc = scheds.find((x) => x.id === id);
     if (!sc) throw new Error("schedule not found");
-    return req<NamedSchedule>("PUT", `/api/schedules/${id}`, scheduleBody({ ...sc, enabled: true }));
+    return req<NamedSchedule>("PUT", `/api/schedules/${id}`, changedScheduleBody({ ...sc, enabled: true }));
   },
-  addSchedule: (sc: Schedule) => req<NamedSchedule>("POST", "/api/schedules", scheduleBody(sc)),
-  updateSchedule: (id: string, sc: Schedule) => req<NamedSchedule>("PUT", `/api/schedules/${id}`, scheduleBody(sc)),
+  addSchedule: (draft: NamedSchedule) => req<NamedSchedule>("POST", "/api/schedules", newScheduleBody(draft)),
+  updateSchedule: (id: string, schedule: NamedSchedule) => req<NamedSchedule>("PUT", `/api/schedules/${id}`, changedScheduleBody(schedule)),
   deleteSchedule: (id: string) => req<{ status: string }>("DELETE", `/api/schedules/${id}`),
   runScheduleById: (id: string) => req<{ status: string }>("POST", `/api/schedules/${id}/run`, {}),
 
@@ -1566,10 +1639,10 @@ export const api = {
   // F20: scan a destination for orphaned .dback archives and re-import them into the catalog.
   // F102: the scan reports WHICH archives it skipped and why, so "42 adopted,
   // 7 skipped" stops being unactionable after a key rotation.
-  adoptDestination: (id: string) => req<{ adopted: number; skipped: number; skips?: AdoptSkip[] }>("POST", `/api/destinations/${id}/adopt`, {}),
+  adoptDestination: (id: string) => req<AdoptionResult>("POST", `/api/destinations/${id}/adopt`, {}),
   // F51: backfill existing history to a destination (start + poll progress).
   backfillDestination: (id: string) => req<{ status: string; candidates: number }>("POST", `/api/destinations/${id}/backfill`, {}),
-  backfillStatus: (id: string) => req<{ total: number; done: number; failed: number; running: boolean; started_at?: number }>("GET", `/api/destinations/${id}/backfill`),
+  backfillStatus: (id: string) => req<BackfillStatus>("GET", `/api/destinations/${id}/backfill`),
   getSettings: () => req<Record<string, string>>("GET", "/api/settings"),
   // Credentials for a protected setting ride in the same request under reserved
   // keys; the server strips them before validation and never stores them.
@@ -1591,6 +1664,9 @@ export const api = {
   },
   ackAlert: (id: number) => req<{ status: string }>("POST", `/api/alerts/${id}/ack`, {}),
   ackAllAlerts: () => req<{ status: string }>("POST", "/api/alerts/ack-all", {}),
+  unfinishedCleanup: () => req<{ cleanup: UnfinishedCleanup[] }>("GET", "/api/unfinished-cleanup"),
+  retryCleanup: (id: string) => req<CleanupRetryResult>("POST", `/api/unfinished-cleanup/${encodeURIComponent(id)}/retry`, {}),
+  dismissCleanup: (id: string) => req<{ status: string }>("DELETE", `/api/unfinished-cleanup/${encodeURIComponent(id)}`),
   opsLog: (source: string) => req<{ source: string; lines: OpsLogLine[] }>("GET", `/api/ops-log/${source}`),
   // F45: scoped API tokens for automation. createToken returns the plaintext ONCE.
   listTokens: () => req<ApiToken[]>("GET", "/api/security/tokens"),

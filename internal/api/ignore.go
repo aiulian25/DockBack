@@ -50,11 +50,11 @@ func (s *Server) ignoredOn(nodeID string) ignoreSet {
 
 // wholeServerTakes reports whether a whole-server backup — Full Server Backup
 // or a schedule's whole-node target — takes container c: running containers,
-// stopped ones too when asked, never DockBack's own test clones (F219) or an
-// ignored one. The one rule, so the runs and what the pages say about them
-// agree.
+// stopped ones too when asked, never a container DockBack made for its own use
+// (a test clone, F219, or a helper) or an ignored one. The one rule, so the
+// runs and what the pages say about them agree.
 func wholeServerTakes(c *dockercli.Container, includeStopped bool, ignored ignoreSet) bool {
-	if isTestClone(c) || ignored.has(c) {
+	if madeByDockBack(c) || ignored.has(c) {
 		return false
 	}
 	return c.State == "running" || includeStopped

@@ -13,6 +13,7 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	units "github.com/docker/go-units"
 
 	"dockback/internal/dockercli"
@@ -1295,13 +1296,36 @@ func portList(insp types.ContainerJSON) []string {
 	return out
 }
 
+// The keys of Compose's long syntax for a mount. Only it can say that a mount is
+// a part of a volume: the short one names the whole volume, and a service
+// brought up from it is given every part of the volume and its root.
+const (
+	composeMountType     = "type"
+	composeMountSource   = "source"
+	composeMountTarget   = "target"
+	composeMountReadOnly = "read_only"
+	composeMountVolume   = "volume"
+	composeVolumeSubpath = "subpath"
+	composeVolumeNoCopy  = "nocopy"
+)
+
+// writtenMount is one mount as the file writes it, with the short form it is
+// placed by.
+type writtenMount struct {
+	shortForm string
+	written   any
+}
+
 // volumeList renders mounts as "source:dest[:ro]" — named volume by name, bind
-// by host source path.
-func volumeList(insp types.ContainerJSON) []string {
+// by host source path — in the order those sort in. A part of a volume is
+// written as volumePartEntry has it, at the place its short form sorts at, so
+// it moves nothing else.
+func volumeList(insp types.ContainerJSON) []any {
 	if len(insp.Mounts) == 0 {
 		return nil
 	}
-	var out []string
+	parts := volumePartsByDestination(insp.HostConfig)
+	var mounts []writtenMount
 	for _, m := range insp.Mounts {
 		var src string
 		switch string(m.Type) {
@@ -1319,10 +1343,53 @@ func volumeList(insp types.ContainerJSON) []string {
 		if !m.RW {
 			entry += ":ro"
 		}
-		out = append(out, entry)
+		mounts = append(mounts, writtenMount{shortForm: entry, written: asWritten(entry, m, parts)})
 	}
-	sort.Strings(out)
+	sort.Slice(mounts, func(i, j int) bool { return mounts[i].shortForm < mounts[j].shortForm })
+	out := make([]any, len(mounts))
+	for i, m := range mounts {
+		out[i] = m.written
+	}
 	return out
+}
+
+// volumePartsByDestination returns the parts of volumes a container created
+// with these settings mounts, by where it mounts them.
+func volumePartsByDestination(hostConfig *container.HostConfig) map[string]dockercli.VolumePart {
+	parts := map[string]dockercli.VolumePart{}
+	for _, part := range dockercli.VolumePartsMountedBy(hostConfig) {
+		parts[path.Clean(part.Destination)] = part
+	}
+	return parts
+}
+
+// asWritten is a mount as the file writes it: its short form, or a part of a
+// volume in the long syntax.
+func asWritten(shortForm string, point types.MountPoint, parts map[string]dockercli.VolumePart) any {
+	part, isAPart := parts[path.Clean(point.Destination)]
+	if !isAPart {
+		return shortForm
+	}
+	return volumePartEntry(point, part)
+}
+
+// volumePartEntry is a part of a volume in Compose's long syntax, held as the
+// container holds it.
+func volumePartEntry(point types.MountPoint, part dockercli.VolumePart) map[string]any {
+	options := map[string]any{composeVolumeSubpath: part.Subpath}
+	if part.NoCopy {
+		options[composeVolumeNoCopy] = true
+	}
+	entry := map[string]any{
+		composeMountType:   string(mount.TypeVolume),
+		composeMountSource: point.Name,
+		composeMountTarget: point.Destination,
+		composeMountVolume: options,
+	}
+	if !point.RW {
+		entry[composeMountReadOnly] = true
+	}
+	return entry
 }
 
 // networkList returns the user-defined networks the container is attached to,

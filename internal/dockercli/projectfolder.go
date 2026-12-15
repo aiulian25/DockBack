@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +18,8 @@ import (
 
 // A compose project's own folder: its scripts, READMEs and config beside the
 // compose file (step 24). Captured through a sidecar that sees only that folder,
-// read-only, and restored through one that sees only its parent.
+// read-only, and restored through one that sees only that folder too (SP-4: it
+// used to see the folder's parent, and so every project beside this one).
 
 const (
 	projectFolderMount = "/dockback-project"
@@ -29,9 +31,10 @@ const (
 	// maxProjectIgnoreBytes bounds the ignore file read.
 	maxProjectIgnoreBytes  = 64 << 10
 	projectSidecarLifetime = "900"
-	// projectStagingSuffix names the hidden folder a restore extracts into
-	// before copying across what is missing; removed when it is done.
-	projectStagingSuffix  = ".dockback-staging"
+	// projectStagingDir is where a restore extracts to before copying across
+	// what is missing. It is in the sidecar's own filesystem, so nothing is left
+	// on the host and it goes when the sidecar does.
+	projectStagingDir     = "/tmp/dockback-project-staging"
 	projectSidecarTimeout = 15 * time.Minute
 )
 
@@ -73,6 +76,17 @@ func OpenProjectFolder(ctx context.Context, c *client.Client, dir string) (*Proj
 
 // Close removes the sidecar.
 func (p *ProjectFolder) Close() { removeContainer(p.c, p.id) }
+
+// Owner returns the folder's own "uid:gid", or "" when it cannot be read. A
+// restore that finds the folder gone gives it back to this owner.
+func (p *ProjectFolder) Owner(ctx context.Context) string {
+	out, err := ExecCapture(ctx, p.c, p.id, []string{"stat", "-c", "%u:%g", projectFolderMount})
+	owner := strings.TrimSpace(string(out))
+	if err != nil || !ownerRe.MatchString(owner) {
+		return ""
+	}
+	return owner
+}
 
 // Entries lists every path in the folder, relative, without walking into the
 // pruned paths (relative) or into any folder with one of the pruned names.
@@ -154,11 +168,11 @@ func (a *abortingWriter) Write(p []byte) (int, error) {
 	return a.w.Write(p)
 }
 
-// projectRestoreScript extracts into a staging folder beside the target, on the
-// same filesystem, then copies across only what the target lacks: cp -n never
-// overwrites, and -a keeps each entry's owner and mode. BusyBox tar's own -k
-// gives up at the first file that exists, so it cannot do this. It prints how
-// many files were already there and kept.
+// projectRestoreScript extracts into a staging folder of the sidecar's own, then
+// copies across only what the target lacks: cp -n never overwrites, and -a
+// keeps each entry's owner and mode. BusyBox tar's own -k gives up at the first
+// file that exists, so it cannot do this. It prints how many files were already
+// there and kept.
 const projectRestoreScript = `target="$1"; staging="$2"
 rm -rf "$staging" && mkdir -p "$staging" || exit 1
 tar -xf - -C "$staging" || { rm -rf "$staging"; exit 1; }
@@ -183,9 +197,10 @@ func RestoreProjectFolder(ctx context.Context, c *client.Client, dir string, arc
 	if err := ensureSidecar(ctx, c); err != nil {
 		return 0, err
 	}
+	// The folder itself, which Docker creates (mkdir -p) if missing.
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", projectSidecarLifetime}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{parent + ":" + hostReconstructMount}}),
+		confineHelper(&container.HostConfig{Binds: []string{path.Join(parent, base) + ":" + hostReconstructMount}}),
 		nil, nil, "")
 	if err != nil {
 		return 0, fmt.Errorf("project restore sidecar: %w", err)
@@ -194,12 +209,7 @@ func RestoreProjectFolder(ctx context.Context, c *client.Client, dir string, arc
 	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		return 0, fmt.Errorf("project restore sidecar start: %w", err)
 	}
-	target := hostReconstructMount + "/" + base
-	if _, err := ExecCapture(ctx, c, created.ID, []string{"mkdir", "-p", target}); err != nil {
-		return 0, fmt.Errorf("creating %s: %w", dir, err)
-	}
-	staging := hostReconstructMount + "/." + base + projectStagingSuffix
-	out, err := ExecStdinCapture(ctx, c, created.ID, []string{"sh", "-c", projectRestoreScript, "sh", target, staging}, archive)
+	out, err := ExecStdinCapture(ctx, c, created.ID, []string{"sh", "-c", projectRestoreScript, "sh", hostReconstructMount, projectStagingDir}, archive)
 	if err != nil {
 		return 0, fmt.Errorf("extracting the project folder into %s: %w", dir, err)
 	}

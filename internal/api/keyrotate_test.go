@@ -192,7 +192,7 @@ func TestConsistentStackBackupWaitsOutARotation(t *testing.T) {
 	s.engine.Reg = dockercli.NewRegistry()
 	release, _ := s.holdBackupsForRotation()
 
-	started := s.startConsistentStackBackup("n1", "shop", nil, "", func(cid, name string) backup.Options { return backup.Options{} })
+	started := s.startConsistentStackBackup("n1", "shop", nil, "", func(cid, name string) backup.Options { return backup.Options{} }, nil)
 	if !started {
 		t.Fatal("the stack backup must be accepted and wait, not refused")
 	}

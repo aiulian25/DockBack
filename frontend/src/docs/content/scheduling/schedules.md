@@ -45,6 +45,9 @@ A stack with several side-car services often needs its own timing — say, an ap
 - The scheduler fires when the next scheduled time has passed; it **does not backfill** missed windows when you first *enable* it (so turning it on doesn't trigger an immediate flood).
 - **Missed-run catch-up.** If DockBack was **down** when a scheduled window was due, it runs that backup **once** as soon as it's back up (each schedule's last-run time is persisted in its database). It catches up a single run per schedule, not every window you missed during a long outage — so a week of downtime won't unleash seven backups at once. A catch-up run is logged ("Missed scheduled window… running catch-up") naming the schedule.
 - A custom cron is validated when you save, so an invalid expression is rejected with a clear message.
+- **Clock changes.** A schedule's time is read on the server's clock. On the day the clocks go forward, a time inside the hour that is skipped runs at the first moment after the skip (a `02:30` schedule runs at `03:00` that day). On the day they go back, a time inside the hour that is shown twice runs the first time only. So a daily schedule runs once on every day of the year. A custom cron that runs in every hour (`0 * * * *`) is left on real time and keeps firing every 60 minutes straight through the change.
+- **One waiting backup per container.** If a schedule's backup of a container has not started by that schedule's next window — the queue is long, or the node is at its limit — the window does not queue a second one. The backup that is waiting still runs: the **Backups** page lists it as waiting to start (see *At fleet scale* below), and **Logs** (source **Scheduler**) names the container that was left out. **Backup Now** on a schedule follows the same rule: asking again while its backups are still waiting or running starts nothing new.
+- **Two pages, one schedule.** A schedule saved from a page that has not seen a later change — made in another tab, or by DockBack itself (Protect, a label, a removed target) — is not written. The page says which schedule was not saved and shows the list as it is saved, so you can make your change again. Saving the same thing a second time, after a dropped connection for example, is safe: a new schedule is created once, and a change that is already saved is confirmed instead of refused.
 
 ## At fleet scale (many nodes / thousands of containers)
 
@@ -55,15 +58,15 @@ A nightly window is drained through a **priority queue** so it scales without ov
 - **Interactive priority.** A manual **Backup Now** (or a stack action) jumps **ahead** of queued scheduled work and is never jittered, so you're never stuck behind a running nightly window.
 - **Node-aware dispatch.** If a node is already at its per-node cap, the queue skips it and starts an eligible backup on a different node instead of wasting a global slot.
 - **Bandwidth cap.** `DOCKBACK_MAX_UPLOAD_MBPS` limits the **total** offsite upload rate across all concurrent backups (megabits/sec, 0 = unlimited), so a nightly window can't saturate your uplink. Only offsite copies are throttled — the local archive write is always full-speed.
-- **Resumable on restart.** Queued backups are persisted, so if DockBack restarts mid-window the jobs that hadn't finished are re-queued and run when it comes back (you'll see a "Resumed N queued backup(s)" log line) — a restart no longer silently drops a nightly window.
+- **Resumable on restart.** Queued backups are persisted, so if DockBack restarts mid-window the jobs that hadn't finished are re-queued and run when it comes back (you'll see a "Resumed N queued backup(s)" log line) — a restart no longer silently drops a nightly window. The window itself is recorded as well: if DockBack stops or crashes after a window has fired but before every target's backup was queued, the next start queues the rest (a "Finishing the … window" log line) without repeating what was already queued. An **app-consistent** stack snapshot that a stop or a crash cut short is started again the same way. If the schedule's next window comes round first, that one run covers both.
 
-The number of backups currently waiting for a slot is exposed as `dockback_backups_queued` on the metrics endpoint.
+**What is waiting.** While any backup is queued and has not started, the **Backups** page lists them, the next to start first: the container or volume and its server, the schedule that queued it, how long it has waited, whether it is a retry, and — for one that is held back by the stagger or by the pause before a retry — how soon it can start. A long queue shows its first five; **Show all** lists the rest. Each row has **Cancel…**, which takes that backup off the queue once you confirm it (see *Cancel a running backup*). The list is gone again once nothing waits. The same list is served at `GET /api/backups/queue`, and its length is `dockback_backups_queued` on the metrics endpoint.
 
 ## Backup Now vs schedule
 
 Use **Backup Now** (manual multi-select, or a container's detail page) to get an **immediate** baseline. Use the schedule to keep everything current automatically afterward. The two work together.
 
-> A restart does **not** trigger a backup. Schedules fire only at their configured times.
+> A restart does **not** trigger a backup of its own. Schedules fire only at their configured times; a restart only finishes a window that had already fired, or catches up one that was missed while DockBack was down.
 
 ## Back up before changes (event-triggered)
 

@@ -289,12 +289,20 @@ func TestBackupableBindStillExcludesSystemPaths(t *testing.T) {
 		// Never a container's own data, and measuring it would spend the size
 		// probe's entire budget arriving at "too large".
 		"/",
+		// The Docker socket under its other name, and each folder one of them
+		// lies in: no helper is given a container's mount of one (SP-6), so
+		// nothing could read it.
+		"/run/docker.sock", "/var/run", "/run", "/var", "/var/run/", "/var/lib/../run",
 	} {
 		if backupableBind(src) {
 			t.Errorf("%q must never be a backup candidate", src)
 		}
 	}
-	for _, src := range []string{"/srv/data", "/volume1/docker/app", "/etc/myapp", "/devices", "/procession"} {
+	for _, src := range []string{
+		"/srv/data", "/volume1/docker/app", "/etc/myapp", "/devices", "/procession",
+		// Beside the socket, or inside a folder that holds it, is ordinary data.
+		"/var/lib/app", "/var/run/app", "/run/user/1000", "/var/runtime", "/var/run/docker.sock.old",
+	} {
 		if !backupableBind(src) {
 			t.Errorf("%q is ordinary application data and must stay a candidate", src)
 		}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,20 +68,18 @@ func VerifyRestoreDB(ctx context.Context, c *client.Client, image, engine string
 	var drillContainerID string
 	defer func() { ReleaseDrillImage(ctx, c, drillImage, drillContainerID) }()
 
+	name, drillOver := nameDrillUnderWay()
+	defer drillOver()
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: image, Env: dbInitEnv(engine, randPassword()), Labels: sidecarLabels()},
 		&container.HostConfig{NetworkMode: "none", AutoRemove: false, Resources: drillResources()},
-		nil, nil, "")
+		nil, nil, name)
 	if err != nil {
 		return "", fmt.Errorf("create throwaway db: %w", err)
 	}
 	id := created.ID
 	drillContainerID = id
-	defer func() {
-		rmCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		_ = c.ContainerRemove(rmCtx, id, container.RemoveOptions{Force: true, RemoveVolumes: true})
-	}()
+	defer endDrillContainer(c, id, name, drillOver)
 
 	if err := c.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
 		return "", fmt.Errorf("start throwaway db: %w", err)
@@ -167,16 +166,7 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 			cfg.WorkingDir = insp.Config.WorkingDir
 			cfg.User = insp.Config.User
 			cfg.Healthcheck = insp.Config.Healthcheck
-			// Keep the app's labels but always re-stamp the sidecar marker so leftover
-			// sweeps still recognize this as an ephemeral DockBack container.
-			if len(insp.Config.Labels) > 0 {
-				merged := make(map[string]string, len(insp.Config.Labels)+1)
-				for k, v := range insp.Config.Labels {
-					merged[k] = v
-				}
-				merged[sidecarLabelKey] = "1"
-				cfg.Labels = merged
-			}
+			cfg.Labels = drillLabels(insp.Config.Labels)
 		}
 	}
 	// Fresh ANONYMOUS volumes at each recorded destination — Docker materializes
@@ -191,7 +181,8 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 		}
 	}
 
-	name := "dockback-drill-" + randHex(6)
+	name, drillOver := nameDrillUnderWay()
+	defer drillOver()
 	hostCfg := &container.HostConfig{
 		NetworkMode:   "none", // fully isolated — no access to the real stack or the internet
 		AutoRemove:    false,
@@ -205,11 +196,7 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 	}
 	id := created.ID
 	drillContainerID = id
-	defer func() {
-		rmCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		_ = c.ContainerRemove(rmCtx, id, container.RemoveOptions{Force: true, RemoveVolumes: true})
-	}()
+	defer endDrillContainer(c, id, name, drillOver)
 
 	// Extract the captured volume payload into the throwaway's fresh volumes via the
 	// same --volumes-from tar path a real restore uses. A corrupt/short payload
@@ -232,6 +219,110 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 	}
 	summary, err := waitBootProof(ctx, c, id)
 	return summary, bootEnv, err
+}
+
+// drillLabels is what a drill's throwaway container carries: the recorded
+// container's labels, without the ones that make it somebody (claimsIdentity),
+// and always the sidecar marker, so leftover sweeps still recognize it as an
+// ephemeral DockBack container.
+//
+// With the compose labels the throwaway was listed as one more member of the
+// live stack for as long as it ran, and a stack backup begun then took it. With
+// the dockback.* labels it was given the owner's backup policy under its own
+// name.
+func drillLabels(recorded map[string]string) map[string]string {
+	labels := make(map[string]string, len(recorded)+1)
+	for key, value := range recorded {
+		if !claimsIdentity(key) {
+			labels[key] = value
+		}
+	}
+	for key, value := range sidecarLabels() {
+		labels[key] = value
+	}
+	return labels
+}
+
+// A drill's throwaway container is named with the prefix, and then this many
+// random bytes in lowercase hex.
+const (
+	drillNamePrefix      = "dockback-drill-"
+	drillNameRandomBytes = 6
+	lowercaseHexDigits   = "0123456789abcdef"
+)
+
+// IsDrillContainerName reports whether a container name is one a drill gave its
+// throwaway container. The name is random and is not given twice, so whatever
+// the catalog holds under one was not put there for a workload of the
+// operator's.
+func IsDrillContainerName(name string) bool {
+	random, hasPrefix := strings.CutPrefix(name, drillNamePrefix)
+	if !hasPrefix || len(random) != hex.EncodedLen(drillNameRandomBytes) {
+		return false
+	}
+	return strings.Trim(random, lowercaseHexDigits) == ""
+}
+
+// drillsUnderWay holds the names of the throwaway containers that the drills of
+// this process are using, so the sweep of leftovers (RemoveOrphanSidecars) can
+// tell them from one that a process that is gone left behind.
+var drillsUnderWay sync.Map
+
+// nameDrillUnderWay names a drill's throwaway container, and holds the name as
+// under way until over is called. The name is held before the container exists,
+// so no sweep can come between its creation and its being known.
+func nameDrillUnderWay() (name string, over func()) {
+	name = drillNamePrefix + randHex(drillNameRandomBytes)
+	drillsUnderWay.Store(name, struct{}{})
+	return name, func() { drillsUnderWay.Delete(name) }
+}
+
+func drillIsUnderWay(name string) bool {
+	_, underWay := drillsUnderWay.Load(name)
+	return underWay
+}
+
+const drillRemovalTimeout = 60 * time.Second
+
+// removeDrillContainer force-removes a drill's throwaway container, and the
+// anonymous volumes its copy of the data was restored into.
+func removeDrillContainer(c *client.Client, id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), drillRemovalTimeout)
+	defer cancel()
+	return c.ContainerRemove(ctx, id, container.RemoveOptions{Force: true, RemoveVolumes: true})
+}
+
+// drillsLeftBehind holds the names of the throwaway containers that a drill of
+// this process could not remove, each until a refresh of its node has seen it
+// (TakeDrillsLeftBehindAmong).
+var drillsLeftBehind sync.Map
+
+// endDrillContainer removes a drill's throwaway container once the drill is
+// done with it. One that could not be removed is a leftover from then on, and
+// its name is kept so that its node is swept for it.
+//
+// The drill is over before the name is kept, and not only when the drill
+// returns: a sweep that the kept name starts must not find the container still
+// under way and pass over it.
+func endDrillContainer(c *client.Client, id, name string, drillOver func()) {
+	if removeDrillContainer(c, id) == nil {
+		return
+	}
+	drillOver()
+	drillsLeftBehind.Store(name, struct{}{})
+}
+
+// TakeDrillsLeftBehindAmong reports whether any of the listed containers is one
+// that a drill of this process could not remove, and forgets each one it
+// finds: the caller sweeps the node once for it.
+func TakeDrillsLeftBehindAmong(listed []*Container) bool {
+	found := false
+	for _, listedContainer := range listed {
+		if _, leftBehind := drillsLeftBehind.LoadAndDelete(listedContainer.Name); leftBehind {
+			found = true
+		}
+	}
+	return found
 }
 
 // waitBootProof polls a throwaway app until a terminal verdict (see bootVerdict)

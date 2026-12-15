@@ -82,12 +82,19 @@ type Server struct {
 	// createMu serializes the manual-backup dedup check with its enqueue, so a
 	// double-click can't slip two identical jobs past activeBackup (the queue is
 	// otherwise only consulted, not reserved, between check and enqueue).
+	// A schedule's look for a backup it has waiting, and the queuing that follows,
+	// are serialized by it as well (SO-3, SO-5).
 	createMu sync.Mutex
 
 	// drillMu runs one restore drill at a time, and drillsInFlight refuses a second
 	// request to drill a backup that is already waiting for or holding it.
 	drillMu        sync.Mutex
 	drillsInFlight sync.Map // backupID -> struct{}
+
+	// drillLeftoversSwept holds the nodes that have been swept for what restore
+	// drills left (removeDrillLeftoversWhenOwed) since this process started, or
+	// since they last dropped out (sweepDrillLeftoversOnNextAnswer).
+	drillLeftoversSwept sync.Map // nodeID -> struct{}
 
 	// appBackupMu runs one application-backup creator at a time (manual, scheduled
 	// or key rotation), so the covered-config mark only moves forward and no
@@ -131,6 +138,11 @@ type Server struct {
 	queueMu  sync.Mutex
 	queue    []*queuedJob
 	queueSig chan struct{} // buffered(1) wake for the dispatcher (enqueue/completion)
+
+	// owedSnapshots marks the app-consistent snapshots this start is running for a
+	// fired schedule window. The window owes the target until the run is over
+	// (DBC-011), and the mark keeps a later tick from starting it a second time.
+	owedSnapshots sync.Map // store.ScheduleIntent -> struct{}
 
 	// rotating holds the dispatcher while the master key is being rotated (F16),
 	// so no backup can be written with the outgoing key after the re-wrap has
@@ -401,32 +413,36 @@ func (s *Server) migrateNodeSecrets() {
 	}
 }
 
-// reconcileHolds settles the hold journal left by the previous process. Rows on a
-// node that cannot answer yet are retried until it can, or until shutdown; only
-// those rows, so a hold taken since is never touched.
+// reconcileHolds settles the hold journal: once now, for what the previous process
+// left, and then for as long as this one runs, for rows whose node could not answer
+// and for cleanup this process could not finish at the time (DBC-003). The engine
+// keeps the loop off anything a running operation still owns, and decides per row
+// whether another attempt is due.
 func (s *Server) reconcileHolds() {
-	rows, err := s.store.ListWorkloadHolds()
-	if err != nil {
-		log.Printf("startup: could not read the hold journal: %v", err)
-		return
-	}
-	remaining := s.engine.ReconcileWorkloadHolds(s.rootContext(), rows)
-	if len(remaining) == 0 {
-		return
-	}
-	log.Printf("startup: %d held container(s) on unreachable nodes — retrying", len(remaining))
+	s.engine.ReconcileWorkloadHoldsAtStart(s.rootContext())
 	go func() {
 		t := time.NewTicker(holdRetryInterval)
 		defer t.Stop()
-		for len(remaining) > 0 {
+		for {
 			select {
 			case <-s.rootContext().Done():
 				return
-			case <-t.C:
-				remaining = s.engine.ReconcileWorkloadHolds(s.rootContext(), remaining)
+			case now := <-t.C:
+				s.retryHoldsOnce(now)
 			}
 		}
 	}()
+}
+
+// retryHoldsOnce is one pass of the loop, counted like any work that can touch a
+// container: shutdown waits for a release in flight, and no pass starts after it.
+func (s *Server) retryHoldsOnce(now time.Time) {
+	end, admitted := s.admitWork()
+	if !admitted {
+		return
+	}
+	defer end()
+	s.engine.ReconcileWorkloadHolds(s.rootContext(), now)
 }
 
 // Engine exposes the backup engine (used by main for bootstrap tasks).
@@ -452,6 +468,7 @@ const (
 func (s *Server) StartBackground() {
 	s.reconcileHolds()             // before anything can claim work: settle what the last process held
 	s.interruptAbandonedRestores() // likewise: no restore survives a restart, whatever its row says
+	s.undoPolicyLeftByDrills()     // before the first refresh: what a drill's container was given under its own name
 	s.loadInventoryCache()         // instant dashboard + survives restart
 	go func() {
 		s.refreshAll()
@@ -749,6 +766,7 @@ func (s *Server) refreshNodeImpl(id string, withStats bool) {
 	cli, err := s.reg.Get(id)
 	if err != nil {
 		s.reg.RecordHealth(id, err)
+		s.sweepDrillLeftoversOnNextAnswer(id)
 		_ = s.store.SetNodeStatus(id, "offline")
 		off := withOffline(prev, err.Error())
 		// F67: a pin mismatch is refused deep in the transport — surface it as a
@@ -771,6 +789,7 @@ func (s *Server) refreshNodeImpl(id string, withStats bool) {
 	if ierr != nil {
 		s.reg.Drop(id)
 		s.reg.RecordHealth(id, ierr)
+		s.sweepDrillLeftoversOnNextAnswer(id)
 		_ = s.store.SetNodeStatus(id, "offline")
 		s.setStatPersist(id, withOffline(prev, ierr.Error()))
 		return
@@ -794,6 +813,11 @@ func (s *Server) refreshNodeImpl(id string, withStats bool) {
 	// F19: reconcile declarative dockback.* labels into policy/schedule state.
 	// Idempotent (writes only on a real change), so it's cheap on every refresh.
 	s.applyLabelPolicies(id, cs)
+	// What a restore drill left running on the node. Once when the node first
+	// answers, once more each time it is back after dropping out, once for each
+	// container that a drill of this process could not remove, and not waited
+	// for.
+	s.removeDrillLeftoversWhenOwed(id, cli, cs)
 }
 
 // withOffline returns a stat that keeps prev's last-known inventory but marks the
@@ -1451,6 +1475,9 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 
 	mux.Handle("GET /api/backups", s.auth(http.HandlerFunc(s.handleListBackups)))
 	mux.Handle("POST /api/backups", s.auth(s.csrf(http.HandlerFunc(s.handleCreateBackup))))
+	// The backups that have not started (SO-5). No backup's id is "queue", and the
+	// mux prefers this path to the {id} one below.
+	mux.Handle("GET /api/backups/queue", s.auth(http.HandlerFunc(s.handleListWaitingBackups)))
 	mux.Handle("GET /api/backups/{id}", s.auth(http.HandlerFunc(s.handleGetBackup)))
 	mux.Handle("GET /api/backups/{id}/restore-readiness", s.auth(http.HandlerFunc(s.handleRestoreReadiness)))
 	mux.Handle("DELETE /api/backups/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDeleteBackup))))
@@ -1590,6 +1617,11 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	mux.Handle("GET /api/alerts/count", s.auth(http.HandlerFunc(s.handleAlertsCount)))
 	mux.Handle("POST /api/alerts/{id}/ack", s.auth(s.csrf(http.HandlerFunc(s.handleAckAlert))))
 	mux.Handle("POST /api/alerts/ack-all", s.auth(s.csrf(http.HandlerFunc(s.handleAckAllAlerts))))
+	// DBC-003: cleanup the hold journal still owes. An alert can be acknowledged
+	// and gone; these stay until the cleanup is done or somebody dismisses it.
+	mux.Handle("GET /api/unfinished-cleanup", s.auth(http.HandlerFunc(s.handleListUnfinishedCleanup)))
+	mux.Handle("POST /api/unfinished-cleanup/{id}/retry", s.auth(s.csrf(http.HandlerFunc(s.handleRetryCleanup))))
+	mux.Handle("DELETE /api/unfinished-cleanup/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDismissCleanup))))
 	mux.Handle("GET /api/ops-log/{source}", s.auth(http.HandlerFunc(s.handleOpsLog)))
 
 	// --- Static UI (SPA fallback) ---
@@ -1608,6 +1640,7 @@ type backupJob struct {
 	nodeID      string // source node, so log lines for this backup can be node-keyed
 	nodeName    string
 	containerID string // source container, so a per-container console shows only its own run
+	scheduleID  string // the schedule the backup was queued for; empty when no schedule queued it
 }
 
 // cancelBackup signals a queued or running backup to stop. Returns false if no

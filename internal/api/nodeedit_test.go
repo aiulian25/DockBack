@@ -129,7 +129,7 @@ func TestPurgeNodePagesLargeCatalog(t *testing.T) {
 		store:    st,
 		locks:    newOpLocks(),
 		reg:      dockercli.NewRegistry(),
-		engine:   &backup.Engine{Store: st, Storage: sb, Log: func(string, string, string) {}},
+		engine:   &backup.Engine{Store: st, Storage: holdingAnotherBackup(t, sb), Log: func(string, string, string) {}},
 		machines: newMachineCache(),
 	}
 	if err := st.UpsertNode(&store.Node{ID: "n1", Name: "big", Transport: "ssh", Address: "x"}); err != nil {

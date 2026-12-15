@@ -21,7 +21,7 @@ func TestRestoreMountsAreWritableCopiesOfTheContainersOwn(t *testing.T) {
 		{Type: mount.TypeBind, Source: "/srv/odd:name", Destination: "/odd", RW: false},
 		{Type: mount.TypeBind, Source: "/srv/x", Destination: ""},
 	}
-	binds, mounts := restoreMountsFor(points)
+	binds, mounts := heldWritable.mountsGiven(points, nil)
 
 	want := []string{
 		"/srv/app/secrets:/secrets:rw",

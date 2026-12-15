@@ -197,7 +197,7 @@ func purgeTestServer(t *testing.T) *Server {
 		store:    st,
 		locks:    newOpLocks(),
 		reg:      dockercli.NewRegistry(),
-		engine:   &backup.Engine{Store: st, Storage: blobs, Log: func(string, string, string) {}},
+		engine:   &backup.Engine{Store: st, Storage: holdingAnotherBackup(t, blobs), Log: func(string, string, string) {}},
 		machines: newMachineCache(),
 	}
 	if err := st.UpsertNode(&store.Node{ID: deletionNode, Name: "gone", Transport: "ssh", Address: "x"}); err != nil {
@@ -260,9 +260,9 @@ func TestDeleteOfARunningOrBusyBackupIsRefusedWithAReason(t *testing.T) {
 		t.Fatal("the running backup must be left alone")
 	}
 
-	// The engine refuses a delete during an upload or another delete (tested there);
+	// The engine refuses a delete under a reader or another delete (tested there);
 	// here, that every such refusal reaches the client as a conflict, not an error.
-	for _, refusal := range []error{backup.ErrBackupBusy, backup.ErrBackupRunning, backup.ErrTargetHeld} {
+	for _, refusal := range []error{backup.ErrBackupBusy, backup.ErrBackupRunning, backup.ErrTargetHeld, &backup.BackupInUseError{Reader: "a restore"}} {
 		if status, refused := deleteRefusal(refusal); !refused || status != http.StatusConflict {
 			t.Errorf("%v must answer 409, got %d (refusal=%v)", refusal, status, refused)
 		}

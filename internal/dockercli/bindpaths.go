@@ -12,8 +12,8 @@
 //     where the container expects a FILE. That is how a mounted secret becomes a
 //     directory and the application starts up broken rather than not at all.
 //
-// So DockBack looks before it leaps: stat every source on the target first, in
-// one read-only pass, and let the caller report all of them together.
+// So DockBack looks before it leaps: learn which sources the target has first,
+// creating nothing, and let the caller report all of them together.
 package dockercli
 
 import (
@@ -32,12 +32,6 @@ import (
 	"github.com/docker/docker/client"
 )
 
-// The whole target filesystem, mounted read-only, so one short-lived sidecar can
-// stat every bind source instead of one sidecar per path. Same shape and same
-// reasoning as the Machine page's host probe (machine.go): read-only,
-// unprivileged, short-lived, and used for nothing but stat.
-const hostProbeMount = "/dockback-hostfs"
-
 const hostProbeTimeout = 90 * time.Second
 
 // HostPathKind is what the target host has at a probed path.
@@ -47,6 +41,9 @@ const (
 	HostPathMissing HostPathKind = "missing"
 	HostPathDir     HostPathKind = "directory"
 	HostPathFile    HostPathKind = "file"
+	// HostPathPresent is a path the host has and no helper looked at
+	// (daemonalone.go): whether it is a folder or a file is not known.
+	HostPathPresent HostPathKind = "present"
 )
 
 // BindMount is one host-path bind a recreated container would need, as recorded
@@ -118,48 +115,76 @@ func ContainerBindMounts(inspectJSON []byte) []BindMount {
 // caller's own reading of the returned map — an absent key means the probe
 // produced no verdict for it, which is deliberately distinct from "missing".
 //
-// Read-only throughout: the sidecar mounts / with ReadOnly set and runs nothing
-// but `[ -d ]` / `[ -e ]`. It cannot create the paths it is asked about, which
-// is the point — the daemon's willingness to invent them is the hazard this
-// exists to get ahead of.
+// The helper is given the paths asked about and nothing else of the host, each
+// read-only and by itself, and runs as nobody with nothing but `[ -d ]` and
+// `[ -e ]`. Which of them the host has is the daemon's word (hostlook.go): it
+// refuses a missing bind source through the mount API and creates nothing,
+// which is the point — the daemon's willingness to invent them is the hazard
+// this exists to get ahead of.
+//
+// The daemon's own socket, and a folder it lies in, are given to no helper. The
+// daemon alone is asked whether the host has those (daemonalone.go), and one
+// that is there comes back as HostPathPresent.
 func ProbeHostPaths(ctx context.Context, c *client.Client, paths []string) (map[string]HostPathKind, error) {
-	if len(paths) == 0 {
-		return map[string]HostPathKind{}, nil
-	}
+	kinds := map[string]HostPathKind{}
+	looks, withheld := splitWithheld(hostLooksFor(paths))
 	ctx, cancel := context.WithTimeout(ctx, hostProbeTimeout)
 	defer cancel()
 
+	if err := askDaemonAlone(ctx, refusedCreator(c), withheld, kinds); err != nil {
+		return nil, err
+	}
+	if len(looks) == 0 {
+		return kinds, nil
+	}
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
-		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "60"}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{"/:" + hostProbeMount + ":ro"}}),
-		nil, nil, "")
-	if err != nil {
-		return nil, fmt.Errorf("host-path probe sidecar create: %w", err)
+	for start := 0; start < len(looks); start += maxHostLooks {
+		batch := looks[start:min(start+maxHostLooks, len(looks))]
+		if err := probeHostLooks(ctx, c, batch, kinds); err != nil {
+			return nil, err
+		}
 	}
-	defer removeContainer(c, created.ID)
-	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
-		return nil, fmt.Errorf("host-path probe sidecar start: %w", err)
-	}
+	return kinds, nil
+}
 
-	out, err := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", hostProbeScript(paths)})
+// probeHostLooks adds one batch's verdicts to kinds.
+func probeHostLooks(ctx context.Context, c *client.Client, looks []hostLook, kinds map[string]HostPathKind) error {
+	id, there, missing, err := createGivenOnly(ctx, lookerCreator(c), looks)
 	if err != nil {
-		return nil, fmt.Errorf("host-path probe: %w", err)
+		return fmt.Errorf("host-path probe sidecar create: %w", err)
 	}
-	return parseHostProbe(string(out)), nil
+	for _, look := range missing {
+		kinds[look.asked] = HostPathMissing
+	}
+	if id == "" {
+		return nil
+	}
+	defer removeContainer(c, id)
+	if err := c.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
+		return fmt.Errorf("host-path probe sidecar start: %w", err)
+	}
+	out, err := ExecCapture(ctx, c, id, []string{"sh", "-c", hostLookScript(there)})
+	if err != nil {
+		return fmt.Errorf("host-path probe: %w", err)
+	}
+	for asked, kind := range parseHostLook(string(out), there) {
+		kinds[asked] = kind
+	}
+	return nil
 }
 
 // Creating the bind sources a target does not have.
 //
-// The mount points are numbered under one prefix, one per distinct PARENT
-// directory, and each parent is bound individually rather than binding / and
-// walking to them. That costs a little grouping and buys the property the rest
-// of the host-write code already has: a mistake in path construction can only
-// reach a directory this container already binds, instead of the whole
-// filesystem. The socket-proxy would permit the wider bind — that is not the
-// point; the point is what a bug in here could do with it.
+// The mount points are numbered under one prefix, and each is the narrowest
+// thing that can do the work rather than a bind of / to walk in. A directory to
+// create is bound itself: the daemon makes it, and the helper only gives it its
+// owner and mode, so it can reach nothing beside it (SP-4). A file to create is
+// reached through the folder it belongs in, because a file can only be made by
+// way of its folder; that folder is bound once however many files it gets. The
+// socket-proxy would permit a wider bind — that is not the point; the point is
+// what a bug in here could do with it.
 const (
 	hostEnsureMountPrefix = "/dockback-ensure"
 	hostEnsureTimeout     = 3 * time.Minute
@@ -181,11 +206,13 @@ type HostPathSpec struct {
 	Mode  string // octal bits; applied only when they parse
 }
 
-// hostPathGroup is the specs that share one parent directory, so the parent is
-// bound once however many of its children have to be created.
-type hostPathGroup struct {
-	parent string
-	specs  []HostPathSpec
+// hostEnsureBind is one writable bind a helper is given to create bind sources.
+type hostEnsureBind struct {
+	source string // the host path bound
+	// directory is set when source is itself the directory to bring into existence.
+	directory *HostPathSpec
+	// files are the placeholders to create in source.
+	files []HostPathSpec
 }
 
 // EnsureHostPaths creates each missing bind source on the node's host
@@ -199,8 +226,8 @@ type hostPathGroup struct {
 // stops at the first. The caller re-probes afterwards, and that probe, not this
 // function's return, is what decides whether the restore may continue.
 func EnsureHostPaths(ctx context.Context, c *client.Client, specs []HostPathSpec) error {
-	groups := groupHostPaths(specs)
-	if len(groups) == 0 {
+	binds := hostEnsureBinds(specs)
+	if len(binds) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostEnsureTimeout)
@@ -209,84 +236,94 @@ func EnsureHostPaths(ctx context.Context, c *client.Client, specs []HostPathSpec
 	if err := ensureSidecar(ctx, c); err != nil {
 		return err
 	}
-	for start := 0; start < len(groups); start += maxHostEnsureBinds {
-		end := start + maxHostEnsureBinds
-		if end > len(groups) {
-			end = len(groups)
-		}
-		if err := ensureHostPathBatch(ctx, c, groups[start:end]); err != nil {
+	for start := 0; start < len(binds); start += maxHostEnsureBinds {
+		batch := binds[start:min(start+maxHostEnsureBinds, len(binds))]
+		if err := ensureHostPathBatch(ctx, c, batch); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// groupHostPaths validates every spec and folds those sharing a parent together.
+// hostEnsureBinds validates every spec and works out what to bind for it: each
+// directory by itself, and each folder that gets file placeholders once.
 //
 // Validation happens here as well as in the caller's planning, deliberately: the
 // planner decides what to TELL the operator, this decides what actually reaches
 // a command. A path that fails is dropped silently because the caller's re-probe
 // will report it as still missing, which is the honest outcome either way.
-func groupHostPaths(specs []HostPathSpec) []hostPathGroup {
-	var groups []hostPathGroup
-	at := map[string]int{}
-	for _, s := range specs {
-		if s.Kind != MountKindDir && s.Kind != MountKindFile {
-			continue
-		}
-		parent, _, err := validateHostPath(s.Path, "bind mount source")
+func hostEnsureBinds(specs []HostPathSpec) []hostEnsureBind {
+	var binds []hostEnsureBind
+	folderAt := map[string]int{}
+	for _, spec := range specs {
+		parent, base, err := validateHostPath(spec.Path, "bind mount source")
 		if err != nil {
 			continue
 		}
-		i, seen := at[parent]
-		if !seen {
-			i = len(groups)
-			at[parent] = i
-			groups = append(groups, hostPathGroup{parent: parent})
+		if spec.Kind == MountKindDir {
+			binds = append(binds, hostEnsureBind{source: path.Join(parent, base), directory: &spec})
+			continue
 		}
-		groups[i].specs = append(groups[i].specs, s)
+		if spec.Kind != MountKindFile {
+			continue
+		}
+		index, bound := folderAt[parent]
+		if !bound {
+			index = len(binds)
+			folderAt[parent] = index
+			binds = append(binds, hostEnsureBind{source: parent})
+		}
+		binds[index].files = append(binds[index].files, spec)
 	}
-	return groups
+	return binds
 }
 
 // hostEnsureScript builds the fixed script one batch runs. Pure, so the quoting
 // and the file-vs-directory distinction are testable without a daemon.
 //
-// No `set -e`: each path is independent, and one that cannot be created must not
-// take the rest of them down with it.
-func hostEnsureScript(groups []hostPathGroup) string {
+// A directory needs no command to exist: it is the bind's own source, which the
+// daemon makes when the helper starts. No `set -e`: each path is independent,
+// and one that cannot be created must not take the rest of them down with it.
+func hostEnsureScript(binds []hostEnsureBind) string {
 	var script strings.Builder
-	for i, g := range groups {
+	for i, bind := range binds {
 		mount := hostEnsureMountPrefix + strconv.Itoa(i)
-		for _, spec := range g.specs {
-			target := mount + "/" + path.Base(path.Clean(spec.Path))
-			if spec.Kind == MountKindFile {
-				// Never truncate: a file that turned up between the probe and now is
-				// the real one, and an empty placeholder over it would be data loss.
-				// umask 077 so a placeholder for a secret is not born world-readable.
-				script.WriteString("[ -e " + shQuote(target) + " ] || (umask 077; : > " + shQuote(target) + "); ")
-			} else {
-				script.WriteString("mkdir -p " + shQuote(target) + "; ")
-			}
-			if ownerRe.MatchString(spec.Owner) {
-				script.WriteString("chown " + spec.Owner + " " + shQuote(target) + "; ")
-			}
-			if modeRe.MatchString(spec.Mode) {
-				script.WriteString("chmod " + spec.Mode + " " + shQuote(target) + "; ")
-			}
+		if bind.directory != nil {
+			script.WriteString(ownerAndModeCommands(*bind.directory, mount))
+		}
+		for _, file := range bind.files {
+			target := mount + "/" + path.Base(path.Clean(file.Path))
+			// Never truncate: a file that turned up between the probe and now is
+			// the real one, and an empty placeholder over it would be data loss.
+			// umask 077 so a placeholder for a secret is not born world-readable.
+			script.WriteString("[ -e " + shQuote(target) + " ] || (umask 077; : > " + shQuote(target) + "); ")
+			script.WriteString(ownerAndModeCommands(file, target))
 		}
 	}
 	return script.String()
 }
 
-// ensureHostPathBatch runs one sidecar with one bind per parent in the batch.
-func ensureHostPathBatch(ctx context.Context, c *client.Client, groups []hostPathGroup) error {
-	binds := make([]string, 0, len(groups))
-	for i, g := range groups {
-		// Docker creates the parent with mkdir -p when it is missing, which on a
-		// fresh host it usually is — the same behaviour the stack reconstruction
-		// already relies on.
-		binds = append(binds, g.parent+":"+hostEnsureMountPrefix+strconv.Itoa(i))
+// ownerAndModeCommands gives target the owner and mode the backup recorded. One
+// that does not parse produces no command at all rather than a guess.
+func ownerAndModeCommands(spec HostPathSpec, target string) string {
+	commands := ""
+	if ownerRe.MatchString(spec.Owner) {
+		commands += "chown " + spec.Owner + " " + shQuote(target) + "; "
+	}
+	if modeRe.MatchString(spec.Mode) {
+		commands += "chmod " + spec.Mode + " " + shQuote(target) + "; "
+	}
+	return commands
+}
+
+// ensureHostPathBatch runs one sidecar that is given the batch's binds.
+func ensureHostPathBatch(ctx context.Context, c *client.Client, batch []hostEnsureBind) error {
+	binds := make([]string, 0, len(batch))
+	for i, bind := range batch {
+		// Docker creates a missing source with mkdir -p when the helper starts:
+		// that is what makes a directory, and on a fresh host the folder a file
+		// goes in — the same behaviour the stack reconstruction already relies on.
+		binds = append(binds, bind.source+":"+hostEnsureMountPrefix+strconv.Itoa(i))
 	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "180"}, Labels: sidecarLabels()},
@@ -298,42 +335,12 @@ func ensureHostPathBatch(ctx context.Context, c *client.Client, groups []hostPat
 	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("bind-source sidecar start: %w", err)
 	}
-	if _, err := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", hostEnsureScript(groups)}); err != nil {
+	script := hostEnsureScript(batch)
+	if script == "" {
+		return nil
+	}
+	if _, err := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", script}); err != nil {
 		return fmt.Errorf("creating bind mount sources: %w", err)
 	}
 	return nil
-}
-
-// hostProbeScript emits one "<kind> <path>" line per path. Split out so the
-// quoting is unit-testable without a daemon.
-func hostProbeScript(paths []string) string {
-	var script strings.Builder
-	script.WriteString("for p in")
-	for _, p := range paths {
-		script.WriteString(" " + shQuote(p))
-	}
-	script.WriteString("; do t=missing; ")
-	script.WriteString(`if [ -d "` + hostProbeMount + `$p" ]; then t=directory; `)
-	script.WriteString(`elif [ -e "` + hostProbeMount + `$p" ]; then t=file; fi; `)
-	script.WriteString(`printf '%s %s\n' "$t" "$p"; done`)
-	return script.String()
-}
-
-// parseHostProbe reads the script's output back. A line it cannot understand is
-// dropped rather than guessed at: no verdict is safer than a wrong one, because
-// the caller treats a verdict of "missing" as grounds to stop the restore.
-func parseHostProbe(out string) map[string]HostPathKind {
-	kinds := map[string]HostPathKind{}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		kind, path, found := strings.Cut(line, " ")
-		if !found || path == "" {
-			continue
-		}
-		switch HostPathKind(kind) {
-		case HostPathMissing, HostPathDir, HostPathFile:
-			kinds[path] = HostPathKind(kind)
-		}
-	}
-	return kinds
 }

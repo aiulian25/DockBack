@@ -16,6 +16,8 @@ The guide **remembers where you are across the restart** that step 1 causes — 
 
 It appears only on an instance that holds nothing. Connecting a node or taking a backup ends it, and the **×** dismisses it for good if you are simply setting up something new rather than rebuilding something old. Nothing in it runs on its own: every step opens an existing screen and waits for you.
 
+**New backups on the rebuilt machine wait for one step from you.** The restored catalog records the old backups' archives in DockBack's backups folder, and on a new machine that folder holds none of them. A backups drive that is not mounted looks exactly the same, so DockBack writes no new backup there: each one fails with that reason, before anything is captured. Until then, a check of an old backup's local archive says it could not be reached and leaves the backup as it was. A delete or a prune of an old backup removes its copies on the destinations and then stays as **Deletion incomplete**, because the local archive it lists could not be seen. Once the folder is the one you mean to keep, put any file in it and backups run again. From then on the folder is taken at its word: a check of an old backup finds its local archive gone and fails it, although the copy on your destination is whole. So restore what you need from the destinations first.
+
 ## Sharing the runbook
 
 In a real incident you often need to hand the restore plan to a helper — a colleague, a family member, or future-you on a phone — who has **no DockBack login**. The **Share link** button on the Recovery page mints a link that opens a **redacted, read-only** copy of the runbook without any credentials.
@@ -92,9 +94,11 @@ Tick **Reconstruct stack folder on host** in the restore panel to fix that. When
 
 - **creates the stack directory** on the target host,
 - **writes your own compose file and `.env` from the backup** into it — or, when the backup holds no original compose file, the one DockBack rebuilds from the container's configuration — and
-- owns them to **match the parent directory**, so they sit alongside your other stacks.
+- owns what it writes to **match the stack directory**, so a folder that is yours stays yours.
 
-**When the parent is brand new, it doesn't match root.** On a fresh host there is no `/opt/stacks` yet, so Docker creates it a moment before DockBack writes — as root, because that is what Docker does. Matching that parent would hand you a stack folder you need `sudo` to edit, on the one machine where you are most likely to be editing it. So when the parent reads as root, DockBack instead uses **the ids this restore is running the container as** — your pinned `uid:gid` if you set one, otherwise the ids the image declares. The parent Docker made is left exactly as it is; only what DockBack itself writes is owned this way. If neither is known, it falls back to matching the parent as before.
+**When the folder is brand new, it isn't left to root.** A folder that is gone is created by Docker a moment before DockBack writes into it — as root, because that is what Docker does. That would hand you a stack folder you need `sudo` to edit, on the one machine where you are most likely to be editing it. So when the folder reads as root, DockBack gives it, and what it writes into it, to the first of these it knows: your pinned `uid:gid` for the container if you set one, then **the owner the folder had when the backup was made**, then the ids the image declares. A whole stack has one folder for all its services, so a restore of a whole stack asks every service for the first two before it reads the ids any of them declares, and the first service in its restore order that has an answer gives it. A backup made by a release up to v2.37.0 does not record the folder's owner. If none of the three is known, the folder stays root's and the restore log says so.
+
+The helper that does this is given the stack directory and nothing else, so it cannot write to the stacks beside it. It used to be given the folder that holds them all, and matched the new folder to that folder's owner; it no longer can see who that is.
 
 It's **opt-in** and deliberately safe:
 
@@ -208,6 +212,8 @@ Network: could not reattach stack_backend at 172.20.0.5 (…) — connected with
 ```
 
 A container that is *reachable but at the wrong address* is recoverable; one that never came back is not. The warning is there so you know to correct it.
+
+**A network the container cannot be put back on stops the restore, and nothing is replaced.** That address fallback is the only one. Before the existing container is removed, DockBack asks Docker which networks the new one is on and whether each of them exists. If one is missing, because Docker refused the attachment or the network is not there and could not be created, the new container is removed again, the existing one keeps its name and keeps running, and the restore fails naming the network and Docker's reason. Fix the network (create it by hand if DockBack is not allowed to) and restore again.
 
 **Only pinned addresses are restored.** A container that took whatever address Docker handed it stays dynamic — recording the lease it happened to hold would make it fail to restore the moment that address was in use.
 

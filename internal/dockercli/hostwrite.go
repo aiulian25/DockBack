@@ -16,11 +16,15 @@ import (
 	"github.com/docker/docker/client"
 )
 
-// hostReconstructMount is the fixed in-sidecar mountpoint for the PARENT of the
-// stack directory. We bind-mount the parent (not the stack dir itself) so the
-// sidecar can read the parent's ownership and stamp the newly-created stack
-// directory + compose file with the same uid:gid — keeping the restored layout
-// consistent with how the user already organizes that folder.
+// hostReconstructMount is the fixed in-sidecar mountpoint of what a host write
+// is given: the stack directory itself for a reconstruction and for a project
+// folder's files, and the folder a single file belongs in for WriteHostFile.
+//
+// The stack directory's PARENT used to be bound, so the sidecar could read that
+// folder's owner and stamp the new stack directory to match. It could then
+// write to every other stack beside the one it was rebuilding (SP-4). The
+// directory keeps its own owner now, and one the daemon had to make gets the
+// owner the restore is made for.
 const hostReconstructMount = "/dockback-host"
 
 // standardComposeNames are the filenames Docker Compose looks for, in the order
@@ -157,7 +161,7 @@ type HostReconstructResult struct {
 	// to the reconstruction, so nothing was written or renamed. Re-running a
 	// restore has to converge, not accumulate a .bak per attempt.
 	Unchanged bool
-	Owner     string // uid:gid stamped on the created dir/file (matched to the parent), "" if unknown
+	Owner     string // uid:gid stamped on the dir and the files written (the dir's own, or the one the restore is made for), "" if unknown
 	// Kept are the files a KeepExisting write found already there and left
 	// exactly as they were.
 	Kept []string
@@ -270,7 +274,9 @@ const hostFileTempSuffix = ".dockback-partial"
 //
 //   - the path goes through validateHostPath, so it is absolute, deep enough,
 //     not a system location, and its leaf is an ordinary filename;
-//   - only the file's PARENT is bound, so the sidecar can reach nothing else;
+//   - only the file's PARENT is bound, so the sidecar can reach nothing else.
+//     That folder is the least this can be given: a file is replaced by a
+//     rename, and a rename is done in the folder the file is in;
 //   - the bytes land in a staging file created under umask 077 and are renamed
 //     into place, so an interrupted restore never leaves a truncated secret and
 //     the content is never briefly world-readable;
@@ -351,13 +357,13 @@ func safeComposeName(name string) string {
 
 // ReconstructStackDir recreates the on-host compose project directory and writes
 // the reconstructed compose file into it, through a short-lived sidecar that
-// bind-mounts the directory's PARENT (Docker auto-creates a missing parent). It
-// NEVER overwrites an existing compose file: if one is already present at the
-// target name, the reconstruction is written alongside as SiblingComposeName and
-// the result is flagged accordingly. The created directory and file are chowned
-// to match the parent's owner so the layout stays consistent with the user's
-// other stacks. Errors here are the caller's to treat as non-fatal — the
-// container has already been recreated; this only rebuilds the host-side folder.
+// bind-mounts that directory and nothing else (Docker creates it when it is
+// missing). It NEVER overwrites an existing compose file: if one is already
+// present at the target name, the reconstruction is written alongside as
+// SiblingComposeName and the result is flagged accordingly. The files written
+// are chowned to the directory's owner. Errors here are the caller's to treat
+// as non-fatal — the container has already been recreated; this only rebuilds
+// the host-side folder.
 func ReconstructStackDir(ctx context.Context, c *client.Client, stackDir, composeName string, compose []byte) (*HostReconstructResult, error) {
 	return ReconstructStackDirWithEnv(ctx, c, stackDir, composeName, compose, nil, "", ReplaceExisting)
 }
@@ -371,8 +377,8 @@ func ReconstructStackDir(ctx context.Context, c *client.Client, stackDir, compos
 // it holds the secrets the compose file no longer does, so it is readable by
 // its owner and nobody else.
 // preferOwner (F230) is the "uid:gid" the restore is being performed FOR, used
-// only when the parent reads as root — which is what a parent Docker created a
-// moment ago always reads as. Empty keeps the original behaviour exactly.
+// only when the directory reads as root — which is what one Docker created a
+// moment ago always reads as. Empty leaves such a directory root's.
 //
 // An empty compose writes no file under the canonical name: only the folder,
 // the .env and the beside files.
@@ -391,6 +397,7 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	if err != nil {
 		return nil, err
 	}
+	hostDir := path.Join(parent, base)
 	cname := safeComposeName(composeName)
 
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -399,12 +406,12 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	// Bind the PARENT read-write. Docker creates it (mkdir -p) if missing; the
-	// sidecar then creates the leaf stack dir under it. The parent path was
-	// validated above and contains no ':' so the bind spec is unambiguous.
+	// Bind the stack directory itself read-write, and nothing beside it. Docker
+	// creates it (mkdir -p) if missing. The path was validated above and
+	// contains no ':' so the bind spec is unambiguous.
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "180"}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{parent + ":" + hostReconstructMount}}),
+		confineHelper(&container.HostConfig{Binds: []string{hostDir + ":" + hostReconstructMount}}),
 		nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("host-write sidecar create: %w", err)
@@ -414,33 +421,27 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 		return nil, fmt.Errorf("host-write sidecar start: %w", err)
 	}
 
-	dir := hostReconstructMount + "/" + base // e.g. /dockback-host/<stack>
-	// Read the parent's ownership so we can stamp the created items to match.
+	dir := hostReconstructMount
+	// Read the directory's own ownership so what is written into it matches.
 	owner := ""
-	if out, oerr := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "stat -c '%u:%g' " + shQuote(hostReconstructMount) + " 2>/dev/null || true"}); oerr == nil {
+	if out, oerr := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "stat -c '%u:%g' " + shQuote(dir) + " 2>/dev/null || true"}); oerr == nil {
 		if o := strings.TrimSpace(string(out)); ownerRe.MatchString(o) {
 			owner = o
 		}
 	}
-	// F230: a parent DOCKER just made is owned by root, and matching it hands the
-	// operator a stack folder they need sudo to touch.
+	// F230: a directory DOCKER just made is owned by root, and leaving it so
+	// hands the operator a stack folder they need sudo to touch.
 	//
-	// The bind above creates the parent with `mkdir -p` if it is missing — as the
-	// daemon, so root:root. On a cross-host restore the target's base folder
-	// usually IS missing, so the rule "match the parent" resolved to root for the
-	// whole layout: the folder, the compose file and the .env. That is not the
-	// rule's intent; it is the rule meeting a directory that did not exist a
-	// moment ago.
+	// The bind above creates the directory with `mkdir -p` if it is missing — as
+	// the daemon, so root:root. On a cross-host restore it usually IS missing, so
+	// the whole layout came back root's: the folder, the compose file and the
+	// .env.
 	//
-	// So when the parent reads as root and the restore knows who the data is
-	// being restored FOR, the created items get that owner instead. The parent
-	// itself is deliberately left alone — /opt or /srv being root-owned is
-	// normal and not ours to change; only what DockBack creates under it is.
+	// So when the directory reads as root and the restore knows who the data is
+	// being restored FOR, it and what is written into it get that owner instead.
+	// A directory that was there under an owner of its own keeps that owner.
 	if preferOwner != "" && ownerRe.MatchString(preferOwner) && (owner == "" || owner == "0:0") {
 		owner = preferOwner
-	}
-	if _, err := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "mkdir -p " + shQuote(dir)}); err != nil {
-		return nil, fmt.Errorf("creating stack directory: %w", err)
 	}
 
 	// Step 15: no compose file to place under the canonical name — a
@@ -450,7 +451,7 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 		if owner != "" {
 			_, _ = ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "chown " + owner + " " + shQuote(dir) + " 2>/dev/null || true"})
 		}
-		res := &HostReconstructResult{Dir: path.Join(path.Dir(stackDir), base), Owner: owner}
+		res := &HostReconstructResult{Dir: hostDir, Owner: owner}
 		err := writeEnvBeside(ctx, c, created.ID, dir, owner, envFile, policy, res)
 		writeFilesBeside(ctx, c, created.ID, dir, owner, beside, policy, res)
 		return res, err
@@ -479,8 +480,8 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	// secrets beside it are (F194).
 	if present[target] && sameContent(ctx, c, created.ID, dir+"/"+target, compose) {
 		res := &HostReconstructResult{
-			Path:      path.Join(path.Dir(stackDir), base, target),
-			Dir:       path.Join(path.Dir(stackDir), base),
+			Path:      path.Join(hostDir, target),
+			Dir:       hostDir,
 			Unchanged: true,
 			Owner:     owner,
 		}
@@ -491,8 +492,8 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 
 	if policy == KeepExisting && present[target] {
 		res := &HostReconstructResult{
-			Path:  path.Join(path.Dir(stackDir), base, target),
-			Dir:   path.Join(path.Dir(stackDir), base),
+			Path:  path.Join(hostDir, target),
+			Dir:   hostDir,
 			Owner: owner,
 		}
 		res.Kept = append(res.Kept, res.Path)
@@ -516,12 +517,12 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 			"[ -e " + shQuote(dir+"/"+target) + " ] && echo yes || echo no"}); terr != nil || strings.TrimSpace(string(out)) != "no" {
 			return nil, fmt.Errorf("the existing compose file could not be moved aside — nothing was overwritten")
 		}
-		displaced = path.Join(path.Dir(stackDir), base, aside)
+		displaced = path.Join(hostDir, aside)
 	}
 
 	res := &HostReconstructResult{
-		Path:      path.Join(path.Dir(stackDir), base, target),
-		Dir:       path.Join(path.Dir(stackDir), base),
+		Path:      path.Join(hostDir, target),
+		Dir:       hostDir,
 		Displaced: displaced,
 		Owner:     owner,
 	}
@@ -536,8 +537,8 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 		res.Kept = append(res.Kept, res.Path)
 	}
 
-	// Stamp ownership to match the parent (best-effort — a root-owned parent on a
-	// fresh host just leaves it root-owned, which the caller surfaces).
+	// Stamp ownership (best-effort — a directory Docker made for a restore that
+	// knows no owner just stays root-owned, which the caller surfaces).
 	if owner != "" && !composeKept {
 		_, _ = ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "chown " + owner + " " + shQuote(dir) + " " + shQuote(dir+"/"+target) + " 2>/dev/null || true"})
 	}

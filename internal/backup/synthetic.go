@@ -225,6 +225,12 @@ func (e *Engine) captureSyntheticFull(ctx context.Context, cli *client.Client, o
 		return fmt.Errorf("delta spool: %w", terr)
 	}
 
+	// Held across the walk and the merge that reads each generation (DBC-005).
+	release, lerr := e.leaseChain(readerCapture, tip)
+	if lerr != nil {
+		return fmt.Errorf("chain in use: %w", lerr)
+	}
+	defer release()
 	chain, cerr := e.resolveRestoreChain(tip, tipMan) // pin-checked, fail-closed
 	if cerr != nil {
 		return fmt.Errorf("chain resolve: %w", cerr)

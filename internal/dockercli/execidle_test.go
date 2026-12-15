@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -28,27 +29,34 @@ func TestIdleContextEndsOnSilence(t *testing.T) {
 	}
 }
 
-func TestIdleContextSurvivesFarBeyondTheWindowWhileMoving(t *testing.T) {
-	const idle = 100 * time.Millisecond
-	ctx, keepAlive, stop := idleContext(context.Background(), idle)
-	defer stop()
+// The two tests of a stream that keeps moving run on synctest's clock. On the
+// machine's clock a pause is as long as the scheduler makes it, and on a busy
+// machine one stretched past the window and ended a stream that had not stopped.
+// Here every pause is exactly as long as written.
 
-	// Report progress for five times the window — the case the fixed deadline got
-	// wrong.
-	deadline := time.Now().Add(5 * idle)
-	for time.Now().Before(deadline) {
-		time.Sleep(idle / 4)
-		keepAlive()
-		if ctx.Err() != nil {
-			t.Fatalf("a stream still moving was cut off after %v", time.Since(deadline.Add(-5*idle)))
+func TestIdleContextSurvivesFarBeyondTheWindowWhileMoving(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const idle = 100 * time.Millisecond
+		ctx, keepAlive, stop := idleContext(context.Background(), idle)
+		defer stop()
+
+		// Report progress for five times the window — the case the fixed deadline got
+		// wrong.
+		deadline := time.Now().Add(5 * idle)
+		for time.Now().Before(deadline) {
+			time.Sleep(idle / 4)
+			keepAlive()
+			if ctx.Err() != nil {
+				t.Fatalf("a stream still moving was cut off after %v", time.Since(deadline.Add(-5*idle)))
+			}
 		}
-	}
-	// …and once it really stops, it ends.
-	select {
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("a stream that stopped must eventually be ended")
-	}
+		// …and once it really stops, it ends.
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("a stream that stopped must eventually be ended")
+		}
+	})
 }
 
 func TestIdleContextStopReleasesEverything(t *testing.T) {
@@ -113,34 +121,36 @@ func TestKeepAliveReaderReportsOnlyRealProgress(t *testing.T) {
 // End to end over the two pieces: a trickle far longer than the window keeps the
 // exec alive, and the silence after it ends the exec.
 func TestSlowStreamOutlivesTheIdleWindow(t *testing.T) {
-	const idle = 150 * time.Millisecond
-	ctx, keepAlive, stop := idleContext(context.Background(), idle)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		const idle = 150 * time.Millisecond
+		ctx, keepAlive, stop := idleContext(context.Background(), idle)
+		defer stop()
 
-	// One byte every 30ms for a second: seven times the window, always moving.
-	sent := 0
-	trickle := readerFunc(func(p []byte) (int, error) {
-		if sent >= 33 {
-			return 0, io.EOF
+		// One byte every 30ms for a second: seven times the window, always moving.
+		sent := 0
+		trickle := readerFunc(func(p []byte) (int, error) {
+			if sent >= 33 {
+				return 0, io.EOF
+			}
+			time.Sleep(30 * time.Millisecond)
+			sent++
+			p[0] = 'x'
+			return 1, nil
+		})
+
+		start := time.Now()
+		n, err := io.Copy(io.Discard, keepAliveReader{r: trickle, keepAlive: keepAlive})
+		if err != nil {
+			t.Fatalf("a trickling dump must complete: %v", err)
 		}
-		time.Sleep(30 * time.Millisecond)
-		sent++
-		p[0] = 'x'
-		return 1, nil
+		if elapsed := time.Since(start); elapsed < 3*idle {
+			t.Fatalf("the transfer took %v, too short to prove it outlived the %v window", elapsed, idle)
+		}
+		if n != 33 {
+			t.Errorf("every byte must arrive, got %d", n)
+		}
+		if ctx.Err() != nil {
+			t.Fatal("a stream that never paused was cut off — this is the bug being fixed")
+		}
 	})
-
-	start := time.Now()
-	n, err := io.Copy(io.Discard, keepAliveReader{r: trickle, keepAlive: keepAlive})
-	if err != nil {
-		t.Fatalf("a trickling dump must complete: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed < 3*idle {
-		t.Fatalf("the transfer took %v, too short to prove it outlived the %v window", elapsed, idle)
-	}
-	if n != 33 {
-		t.Errorf("every byte must arrive, got %d", n)
-	}
-	if ctx.Err() != nil {
-		t.Fatal("a stream that never paused was cut off — this is the bug being fixed")
-	}
 }

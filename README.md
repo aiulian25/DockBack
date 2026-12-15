@@ -5,9 +5,11 @@
 </p>
 
 A single-container, GUI-driven Docker backup tool that **discovers**, **backs up**,
-**verifies**, and **restores** your containers. Every backup is read back end to end
-before it is marked verified, and test restores (databases into a throwaway
-container, or whole containers into a sandbox) can run on top of that.
+**verifies**, and **restores** your containers. Every backup is integrity-checked
+before it is marked verified: read back end to end, or from its stored bytes alone
+when it is write-only and DockBack cannot open it. Test restores (databases into a
+throwaway container, or whole containers into a sandbox) can run on top of that.
+See [what `Verified` proves](#what-verified-proves).
 
 Shipped as a single, hardened, distroless image — **just pull and run**.
 
@@ -80,15 +82,22 @@ Shipped as a single, hardened, distroless image — **just pull and run**.
   integrity-check backups but **cannot read them** — so a break-in that owns the
   container still cannot exfiltrate your backup history. Restoring pastes the
   offline key once, in memory. Trade-off stated plainly: what DockBack can't read
-  it can't test, so deep verification, restore drills and incrementals are off for
-  those backups. Fully recoverable offline with the bundled Python tool.
-- **Always-on verification** — every backup is integrity-checked (ciphertext
-  SHA-256, full decrypt + decompress + archive walk, DB-dump sanity) and marked
-  `Verified` / `Unverified` / `Failed`. Never downgraded to sampling. `Verified`
-  proves the archive is intact and readable; it is **not** a test restore. Two
-  deeper checks are opt-in and off by default: **deep verification** imports each
-  database dump into a throwaway container, and **restore drills** bring a whole
-  container up from its backup in a sandbox on a schedule.
+  it can't test. `Verified` on these backups covers the stored copy and not its
+  contents, and deep verification, restore drills and incrementals are off for
+  them, so prove one yourself with the offline key before you rely on it
+  ([what `Verified` proves](#what-verified-proves)). Fully recoverable offline with
+  the bundled Python tool.
+- **Always-on verification** — every backup is integrity-checked and marked
+  `Verified` / `Unverified` / `Failed`. Never downgraded to sampling. A backup
+  DockBack holds the key for is read back end to end (ciphertext SHA-256, full
+  decrypt + decompress + archive walk, DB-dump sanity), so `Verified` proves the
+  archive is intact and readable. A **write-only** backup is checked from its
+  stored bytes alone (ciphertext SHA-256, signed manifest), so there `Verified`
+  proves the stored copy is the one DockBack wrote, and **not** that it can be
+  read. Neither is a test restore. Two deeper checks are opt-in and off by
+  default: **deep verification** imports each database dump into a throwaway
+  container, and **restore drills** bring a whole container up from its backup in
+  a sandbox on a schedule. See [what `Verified` proves](#what-verified-proves).
 - **Restore** — re-import volumes + databases into a target container, recreate a
   container from its manifest, one-click whole-stack restore, or download a
   decrypted archive for manual/granular recovery. Backups **and** restores can be
@@ -234,14 +243,40 @@ Shipped as a single, hardened, distroless image — **just pull and run**.
   backups, failures and unprotected containers, read by its Custom API widget
   from `/api/widget` with a token that can read nothing else.
 
+### What `Verified` proves
+
+Four different things can be known about a backup. `Verified` is about the middle
+two, and how far it reaches depends on whether DockBack can open the backup.
+
+| What is known | How | Ordinary backup | Write-only backup |
+|---|---|---|---|
+| **What it holds** (recorded scope) | The manifest lists the volumes, the databases and anything that was left out. A backup that left a mount out is flagged **Partial** | Recorded | Recorded |
+| **The stored copy is intact** (encrypted integrity) | The stored ciphertext is hashed again and compared with what was recorded, and the manifest's signature is checked | Always | Always |
+| **The archive opens and reads** (plaintext validation) | Full decrypt and decompress, a walk of every archive member, a sanity check of each database dump | Always | **Not checked.** DockBack holds no key for it |
+| **A restore works** (recovery proof) | Deep verification, a restore drill, or a test restore | Opt-in | **Only by hand, with the offline key** |
+
+So `Verified` means *intact and readable* on an ordinary backup, and *intact as
+stored* on a write-only one. On a write-only backup it does not show that the
+archive decrypts, that the key on your recovery sheet is the right one, or that a
+restore works: nothing has tried. The badge and the API use the same word for
+both. The **write-only** chip beside the badge, the badge's tooltip and the
+backup's verification report say which it was.
+
+**Before you rely on write-only backups**, and before you retire the host they
+came from or delete the last ordinary backup of the same data, prove one with the
+offline key: check the key against a backup, decrypt a whole archive offline with
+`dockback-recover.py`, and restore one as a copy. The in-app guide *Security &
+Operations → Write-only backups* has the steps. DockBack cannot do this for you,
+and the badge does not change when you have done it, so keep your own note of what
+you proved and when.
+
 ---
 
 ## Get started (pull & run — no build)
 
-DockBack is published as a **ready-to-run multi-arch image** (`linux/amd64` +
-`linux/arm64`) on GitHub Container Registry, so any host — PC, mini-PC, server,
-Synology, or Raspberry Pi — just pulls it. The only variable on your side is
-amd64-vs-arm64, and that's handled automatically by the image manifest.
+DockBack is published as a **ready-to-run image** for `linux/amd64` (x86-64) on
+GitHub Container Registry, so any x86-64 host — PC, mini-PC, server, or a Synology
+with an Intel or AMD CPU — just pulls it.
 
 ```bash
 # 1. Clone the repo and run from inside it — this is the reliable way, because
@@ -269,6 +304,61 @@ docker compose logs dockback | grep -i generated
 > `opening seccomp profile (./deploy/seccomp.json) failed: ... no such file or directory`.
 > Cloning (or keeping `docker-compose.yml`, `.env` and `deploy/seccomp.json`
 > together in one folder) avoids this.
+
+### Verify a release, pin it, and roll back
+
+`docker compose up -d` runs `ghcr.io/aiulian25/dockback:latest`, a tag that moves
+with every release. To know exactly which release you run, and to be able to go
+back to it, name the image by its **digest**: the one name an image has that
+cannot be pointed at something else.
+
+**1. Get the digest of the release you want.** Every release has a version tag:
+
+```bash
+docker pull ghcr.io/aiulian25/dockback:vX.Y.Z
+docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/aiulian25/dockback:vX.Y.Z
+# ghcr.io/aiulian25/dockback@sha256:<64 hex characters>
+```
+
+**2. Check that DockBack's release workflow signed it.** This needs
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and this
+repo, on any machine that can reach the registry:
+
+```bash
+make verify-image RELEASE_TAG=vX.Y.Z IMAGE_DIGEST=sha256:<the digest from step 1>
+```
+
+Without `make`, `RELEASE_TAG=… IMAGE_DIGEST=… sh scripts/verify-image.sh` is the
+same check. It passes only if that exact image was signed by
+[`.github/workflows/release.yml`](.github/workflows/release.yml) of this
+repository, run for that exact version tag. A release workflow in another
+repository or a fork, another workflow in this one, a build of a branch and the
+signature of a different version are all refused, and so is a tag given in place
+of the digest. That workflow releases only a version tag whose commit is on
+`main`, after the tests and security scans have passed, and attaches the image's
+SBOM as a signed attestation.
+
+> Releases up to **v2.37.0** were published before that workflow existed. They
+> carry no signature, so this check fails for them.
+
+**3. Pin it.** In `.env`:
+
+```bash
+DOCKBACK_IMAGE=ghcr.io/aiulian25/dockback@sha256:<the digest you verified>
+```
+
+then `docker compose up -d`. DockBack now stays on that image until you change
+that line: neither `docker compose pull` nor a new `latest` replaces it.
+
+**To upgrade,** do the three steps for the new version, and keep the digest you
+are leaving. Take a backup of DockBack itself first (**Settings → Advanced →
+Application Backup & Restore**).
+
+**To roll back,** put the previous digest back in `DOCKBACK_IMAGE` and run
+`docker compose up -d`. This changes the program and not your data: backups, the
+catalog and settings stay as the newer version left them. If the older version
+does not start on them, restore the backup of DockBack you took before the
+upgrade.
 
 ### Hardening: the seccomp profile is optional
 
@@ -360,8 +450,14 @@ docker build -t dockback:local .
 
 Then point `image:` in your compose at `dockback:local` and `docker compose up -d`
 as above. The published image comes from the same Dockerfile, built for
-`linux/amd64` and `linux/arm64`. For development, `make test` runs the frontend
-tests and build, then the Go tests (Go 1.26, Node 22).
+`linux/amd64`. For development, `make test` runs the frontend
+tests and build, then the Go tests (Go 1.26, Node 22). `make e2e` runs a backup,
+verify and restore drill on a throwaway stack, against whatever Docker daemon you
+are connected to. `make failure-matrix` runs the drill's failure cases (a crash
+mid-restore, a refused stop or create, a full disk, a cancel, two hosts, a locked
+bucket) on Docker daemons that exist only for the run: it starts privileged
+docker-in-docker containers, removes exactly what it started, and checks that it
+is gone.
 
 ---
 
@@ -459,11 +555,11 @@ default — a defense-in-depth complement to the private-network access above.
 
 ---
 
-## Lightweight by design — runs on a Raspberry Pi
+## Lightweight by design — runs on the smallest VPS
 
 DockBack is a single distroless binary (about **26 MB**, in a **45 MB** image). It
 barely registers when idle and stays bounded under load, so it happily lives on a
-spare Pi or the smallest VPS without stealing resources from the containers it
+mini-PC or the smallest VPS without stealing resources from the containers it
 protects.
 
 | State | CPU | RAM |
@@ -588,8 +684,9 @@ encryption details needed to reconstruct the stack.
 ## Security
 
 Found a vulnerability? Please report it **privately** — see [SECURITY.md](SECURITY.md).
-Releases are built for amd64 + arm64, hardened at runtime by default, and scanned
-before publication.
+Releases are built for amd64, hardened at runtime by default, and scanned
+before publication. A release built by the release workflow is signed, and you can
+check that yourself: see [Verify a release, pin it, and roll back](#verify-a-release-pin-it-and-roll-back).
 
 ---
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,7 +223,7 @@ func TestAMissingSourceStopsRetryingAndSaysWhy(t *testing.T) {
 	if _, err := e.Storage.Put(ctx, lockArchiveKey, strings.NewReader("ciphertext")); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, true); err != nil {
+	if _, err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, true); err != nil {
 		t.Fatal(err)
 	}
 	if l := copyOn(t, e, st, "bk1", "d1"); l.Status != "" || l.GaveUp {
@@ -282,10 +283,13 @@ func TestADeltaWaitsWhileItsParentCannotGetThere(t *testing.T) {
 	if onDisk(dir, drainDeltaKey) {
 		t.Fatal("the delta must not be sent before its parent is complete")
 	}
+	if state, generation := heldBackBy(copyOn(t, e, st, "delta", "d1")); state != BlockedParentWaiting || generation != "parent" {
+		t.Fatalf("a parent still being retried is a wait, and the delta says for what: %q by %q", state, generation)
+	}
 
 	// The same rule holds at capture and for a deliberate send, since it lives in mirror.
 	manBytes, _ := json.Marshal(Manifest{BackupID: "delta", Parent: "parent", Incremental: true})
-	l := onlyDest(t, e.mirror(ctx, "delta", drainDeltaKey, manBytes, nil, false, true, nil))
+	l := onlyDest(t, e.mirror(ctx, "delta", drainDeltaKey, manBytes, nil, false, true, repairPlan{}))
 	if l.Status != "deferred" || !strings.Contains(l.Detail, "parent") {
 		t.Fatalf("mirror itself must refuse to call this good: %+v", l)
 	}
@@ -300,7 +304,7 @@ func TestAMirrorAlreadyRunningIsNotAFailure(t *testing.T) {
 	addGeneration(t, e, st, drainGeneration{id: "bk1", archiveKey: lockArchiveKey, locations: deferredOn("d1")})
 	e.mirrorClaims.Store("bk1", struct{}{})
 
-	if err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, true); !errors.Is(err, ErrMirrorBusy) {
+	if _, err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, true); !errors.Is(err, ErrMirrorBusy) {
 		t.Fatalf("got %v", err)
 	}
 	e.DrainOffsite(ctx, time.Now())
@@ -323,13 +327,13 @@ func TestOnlyADeliberateSendOverridesTheWindow(t *testing.T) {
 	windowDest(t, st, key, "d1", dir, start, end)
 	addGeneration(t, e, st, drainGeneration{id: "bk1", archiveKey: lockArchiveKey, locations: []Location{{Kind: "local", Name: "local", Type: "local"}}})
 
-	if err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, false); err != nil {
+	if _, err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if l := copyOn(t, e, st, "bk1", "d1"); l.Status != "deferred" || onDisk(dir, lockArchiveKey) {
 		t.Fatalf("the backfill path must leave it deferred: %+v", l)
 	}
-	if err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, true); err != nil {
+	if _, err := e.MirrorExisting(ctx, "bk1", []string{"d1"}, true); err != nil {
 		t.Fatal(err)
 	}
 	if !onDisk(dir, lockArchiveKey) {
@@ -380,4 +384,392 @@ func TestTheDrainLeavesAloneWhatItShould(t *testing.T) {
 			}
 		})
 	}
+}
+
+// DBC-007: what holds a delta's copy back is recorded on the copy, by kind, and a
+// copy that failed its check is nobody's good copy.
+
+const (
+	chainBaseKey = "node1/web/2026-01-01_00-00-00_base.dback"
+	chainMidKey  = "node1/web/2026-01-02_00-00-00_mid.dback"
+	chainTipKey  = "node1/web/2026-01-03_00-00-00_tip.dback"
+	// rottenBytes is what a destination holds of a copy that failed its check.
+	rottenBytes = "not the bytes this backup wrote"
+)
+
+func localOnly() Location { return Location{Kind: "local", Name: "local", Type: "local"} }
+
+func healthyOn(destID string) []Location {
+	return []Location{localOnly(), {Kind: "dest", DestID: destID, Name: destID, Type: "local"}}
+}
+
+// failedCheckOn is a finished copy that a scrub read back and found wrong.
+func failedCheckOn(destID string) []Location {
+	passed := false
+	return []Location{localOnly(), {Kind: "dest", DestID: destID, Name: destID, Type: "local", VerifiedAt: 1, VerifyOK: &passed}}
+}
+
+// recordVerdict gives a backup's local archive the verdict of its last verification.
+func recordVerdict(t *testing.T, st *store.Store, backupID, verdict string) {
+	t.Helper()
+	b, err := st.GetBackup(backupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Verified = verdict
+	if err := st.UpdateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordCopies replaces what the catalog says of where a backup's copies are.
+func recordCopies(t *testing.T, st *store.Store, backupID string, copies []Location) {
+	t.Helper()
+	b, err := st.GetBackup(backupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.LocationsJSON = mustJSON(copies)
+	if err := st.UpdateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// heldBackBy reads what a copy says holds it back, from the record as it is stored.
+func heldBackBy(l Location) (state, generation string) {
+	var stored struct {
+		Blocked   string `json:"blocked"`
+		BlockedBy string `json:"blocked_by"`
+	}
+	_ = unmarshal(mustJSON(l), &stored)
+	return stored.Blocked, stored.BlockedBy
+}
+
+// mustWaitUntouched fails unless a held-back copy is still unsent and has been
+// charged nothing for the wait.
+func mustWaitUntouched(t *testing.T, l Location, dir, archiveKey string) {
+	t.Helper()
+	if l.Status != "deferred" || l.Attempts != 0 || l.NextAttemptAt != 0 || l.GaveUp {
+		t.Errorf("being held back is not an attempt and not a failure: %+v", l)
+	}
+	if onDisk(dir, archiveKey) {
+		t.Error("a held-back delta must not be on the destination")
+	}
+}
+
+// The finding: a delta whose parent had left the catalog sat deferred for ever,
+// with no reason on it.
+func TestADeltaWhoseParentIsGoneSaysSoAndUsesNoAttempt(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	sealDest(t, st, key, "d1", dir, "false")
+	addGeneration(t, e, st, drainGeneration{id: "delta", parent: "gone", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+
+	for sweep := range 2 {
+		if ran := e.DrainOffsite(ctx, time.Now().Add(time.Duration(sweep)*offsiteRetryMax)); ran != 0 {
+			t.Fatalf("nothing can be sent for it: ran %d", ran)
+		}
+	}
+
+	l := copyOn(t, e, st, "delta", "d1")
+	mustWaitUntouched(t, l, dir, drainDeltaKey)
+	if state, generation := heldBackBy(l); state != BlockedParentMissing || generation != "gone" {
+		t.Fatalf("the copy must say its parent is missing: %q by %q", state, generation)
+	}
+	for _, said := range []string{"no longer in the catalog", "Scan & adopt", "new full backup"} {
+		if !strings.Contains(l.Detail, said) {
+			t.Errorf("the reason must say what happened and what to do, missing %q: %q", said, l.Detail)
+		}
+	}
+}
+
+func TestADeltaIsNotSentOverAParentCopyThatFailedItsCheck(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	sealDest(t, st, key, "d1", dir, "false")
+	addGeneration(t, e, st, drainGeneration{id: "parent", archiveKey: drainParentKey, createdAt: 1, locations: failedCheckOn("d1")})
+	addGeneration(t, e, st, drainGeneration{id: "delta", parent: "parent", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+
+	if ran := e.DrainOffsite(ctx, time.Now()); ran != 0 {
+		t.Fatalf("a delta is not sent on top of a parent copy known to be bad: ran %d", ran)
+	}
+
+	l := copyOn(t, e, st, "delta", "d1")
+	mustWaitUntouched(t, l, dir, drainDeltaKey)
+	if state, generation := heldBackBy(l); state != BlockedParentDamaged || generation != "parent" {
+		t.Fatalf("the copy must name the generation whose copy failed its check: %q by %q", state, generation)
+	}
+	if !strings.Contains(l.Detail, "Send offsite now") {
+		t.Errorf("the reason must say how the parent's copy is replaced: %q", l.Detail)
+	}
+}
+
+// A bad generation further down is as fatal to a restore as a bad parent.
+func TestEveryGenerationUnderADeltaIsLookedAt(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	dir := t.TempDir()
+	sealDest(t, st, key, "d1", dir, "false")
+	addGeneration(t, e, st, drainGeneration{id: "base", archiveKey: chainBaseKey, createdAt: 1, locations: failedCheckOn("d1")})
+	addGeneration(t, e, st, drainGeneration{id: "mid", parent: "base", archiveKey: chainMidKey, createdAt: 2, locations: healthyOn("d1")})
+	addGeneration(t, e, st, drainGeneration{id: "tip", parent: "mid", archiveKey: chainTipKey, createdAt: 3, locations: deferredOn("d1")})
+
+	if ran := e.DrainOffsite(context.Background(), time.Now()); ran != 0 {
+		t.Fatalf("ran %d", ran)
+	}
+
+	l := copyOn(t, e, st, "tip", "d1")
+	mustWaitUntouched(t, l, dir, chainTipKey)
+	if state, generation := heldBackBy(l); state != BlockedParentDamaged || generation != "base" {
+		t.Fatalf("the baseline's bad copy must hold the tip back: %q by %q", state, generation)
+	}
+}
+
+// What a parent's unfinished copy means for its delta depends on whether anything
+// is still going to happen to it.
+func TestAParentThatCannotBeSentIsToldApartFromOneStillOnItsWay(t *testing.T) {
+	const whyGivenUp = "the local archive for this backup is missing"
+	soon := time.Now().Add(time.Hour).Unix()
+	cases := []struct {
+		name          string
+		parentCopy    Location
+		parentVerdict string
+		wantState     string
+		wantInDetail  string
+	}{
+		{"given up", Location{Status: "failed", GaveUp: true, Detail: whyGivenUp}, "", BlockedParentFailed, whyGivenUp},
+		{"its archive failed verification", Location{Status: "deferred"}, verifiedFailed, BlockedParentFailed, "failed verification"},
+		{"being retried", Location{Status: "failed", Attempts: 2, NextAttemptAt: soon}, "", BlockedParentWaiting, "waiting for parent generation"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e, st, key, _ := lockTestEngine(t)
+			dir := t.TempDir()
+			sealDest(t, st, key, "d1", dir, "false")
+			parentCopy := c.parentCopy
+			parentCopy.Kind, parentCopy.DestID, parentCopy.Name, parentCopy.Type = "dest", "d1", "d1", "local"
+			addGeneration(t, e, st, drainGeneration{id: "parent", archiveKey: drainParentKey, createdAt: 1, locations: []Location{localOnly(), parentCopy}})
+			addGeneration(t, e, st, drainGeneration{id: "delta", parent: "parent", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+			recordVerdict(t, st, "parent", c.parentVerdict)
+
+			if ran := e.DrainOffsite(context.Background(), time.Now()); ran != 0 {
+				t.Fatalf("neither generation can go now: ran %d", ran)
+			}
+
+			l := copyOn(t, e, st, "delta", "d1")
+			mustWaitUntouched(t, l, dir, drainDeltaKey)
+			if state, generation := heldBackBy(l); state != c.wantState || generation != "parent" {
+				t.Fatalf("got %q by %q, want %q by the parent", state, generation, c.wantState)
+			}
+			if !strings.Contains(l.Detail, c.wantInDetail) {
+				t.Errorf("the reason must carry %q: %q", c.wantInDetail, l.Detail)
+			}
+		})
+	}
+}
+
+// Manifests are data. A chain that leads back into itself, or runs longer than
+// any chain can, is reported and not followed.
+func TestAChainThatCannotBeFollowedIsReported(t *testing.T) {
+	t.Run("a loop", func(t *testing.T) {
+		e, st, key, _ := lockTestEngine(t)
+		dir := t.TempDir()
+		sealDest(t, st, key, "d1", dir, "false")
+		addGeneration(t, e, st, drainGeneration{id: "delta", parent: "parent", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+		addGeneration(t, e, st, drainGeneration{id: "parent", parent: "delta", archiveKey: drainParentKey, createdAt: 1, locations: healthyOn("d1")})
+
+		if ran := e.DrainOffsite(context.Background(), time.Now()); ran != 0 {
+			t.Fatalf("ran %d", ran)
+		}
+		l := copyOn(t, e, st, "delta", "d1")
+		mustWaitUntouched(t, l, dir, drainDeltaKey)
+		if state, _ := heldBackBy(l); state != BlockedChainLoop {
+			t.Fatalf("got %q, want a loop", state)
+		}
+	})
+	t.Run("too many generations", func(t *testing.T) {
+		e, st, key, _ := lockTestEngine(t)
+		dir := t.TempDir()
+		sealDest(t, st, key, "d1", dir, "false")
+		parent := ""
+		for generation := range maxGenerationsUnder + 1 {
+			id := fmt.Sprintf("generation-%02d", generation)
+			addGeneration(t, e, st, drainGeneration{id: id, parent: parent, archiveKey: "node1/web/" + id + ".dback", createdAt: int64(generation), locations: healthyOn("d1")})
+			parent = id
+		}
+		addGeneration(t, e, st, drainGeneration{id: "tip", parent: parent, archiveKey: chainTipKey, createdAt: int64(maxGenerationsUnder + 1), locations: deferredOn("d1")})
+
+		if ran := e.DrainOffsite(context.Background(), time.Now()); ran != 0 {
+			t.Fatalf("ran %d", ran)
+		}
+		l := copyOn(t, e, st, "tip", "d1")
+		mustWaitUntouched(t, l, dir, chainTipKey)
+		if state, _ := heldBackBy(l); state != BlockedChainTooDeep {
+			t.Fatalf("got %q, want a chain that is too deep", state)
+		}
+	})
+}
+
+// The repair is a deliberate send of the generation whose copy is bad. It puts the
+// archive there again, the failed check goes with the bytes it was about, and the
+// delta follows by itself.
+func TestADeliberateSendReplacesACopyThatFailedItsCheck(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	sealDest(t, st, key, "d1", dir, "false")
+	addGeneration(t, e, st, drainGeneration{id: "parent", archiveKey: drainParentKey, createdAt: 1, locations: failedCheckOn("d1")})
+	addGeneration(t, e, st, drainGeneration{id: "delta", parent: "parent", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, drainParentKey)), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, drainParentKey), []byte(rottenBytes), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	e.DrainOffsite(ctx, time.Now())
+
+	if _, err := e.MirrorExisting(ctx, "parent", []string{"d1"}, true); err != nil {
+		t.Fatalf("a copy that failed its check must be replaceable on request: %v", err)
+	}
+
+	replaced := copyOn(t, e, st, "parent", "d1")
+	if replaced.Status != "" || replaced.VerifyOK != nil || replaced.Generation != 1 {
+		t.Fatalf("the new copy is another copy, unfinished by nothing and checked by nobody yet: %+v", replaced)
+	}
+	if body, _ := os.ReadFile(filepath.Join(dir, drainParentKey)); string(body) != "ciphertext of parent" {
+		t.Fatalf("the destination must hold the archive again, got %q", body)
+	}
+	if ran := e.DrainOffsite(ctx, time.Now()); ran != 1 {
+		t.Fatalf("with its parent sound again the delta goes: ran %d", ran)
+	}
+	l := copyOn(t, e, st, "delta", "d1")
+	if state, _ := heldBackBy(l); l.Status != "" || l.Detail != "" || state != "" {
+		t.Fatalf("the delta is an ordinary good copy now: %+v", l)
+	}
+}
+
+// Sending a delta on request sends the generations under it first, but it does not
+// overwrite one of them on the way: that copy is somebody's to look at.
+func TestSendingADeltaDoesNotReplaceItsParentsBadCopy(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	sealDest(t, st, key, "d1", dir, "false")
+	addGeneration(t, e, st, drainGeneration{id: "parent", archiveKey: drainParentKey, createdAt: 1, locations: failedCheckOn("d1")})
+	addGeneration(t, e, st, drainGeneration{id: "delta", parent: "parent", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+
+	if _, err := e.MirrorExisting(ctx, "delta", []string{"d1"}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if onDisk(dir, drainParentKey) {
+		t.Error("the parent's copy must not be sent again as a side effect")
+	}
+	if parent := copyOn(t, e, st, "parent", "d1"); parent.VerifyOK == nil || *parent.VerifyOK {
+		t.Errorf("the parent's copy still failed its check: %+v", parent)
+	}
+	l := copyOn(t, e, st, "delta", "d1")
+	mustWaitUntouched(t, l, dir, drainDeltaKey)
+	if state, generation := heldBackBy(l); state != BlockedParentDamaged || generation != "parent" {
+		t.Fatalf("the delta must say what to repair first: %q by %q", state, generation)
+	}
+}
+
+// A replacement that does not get there leaves the bad copy on record as what it
+// is: bytes on the destination, under the lock they have. Called failed, it would
+// read as nothing there and be left behind by a delete.
+func TestAReplacementThatDoesNotArriveKeepsTheRecordOfWhatIsThere(t *testing.T) {
+	lockedUntil := time.Now().Add(30 * 24 * time.Hour).Unix()
+	cases := map[string]func(t *testing.T, st *store.Store, dir string){
+		"the upload fails": func(t *testing.T, _ *store.Store, dir string) {
+			if err := os.MkdirAll(filepath.Join(dir, lockArchiveKey), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the local archive failed verification too": func(t *testing.T, st *store.Store, _ string) {
+			recordVerdict(t, st, "bk1", verifiedFailed)
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, st, key, _ := lockTestEngine(t)
+			fastMirrorRetries(t)
+			dir := t.TempDir()
+			sealDest(t, st, key, "d1", dir, "false")
+			held := failedCheckOn("d1")
+			held[1].Immutable, held[1].LockUntil = true, lockedUntil
+			addGeneration(t, e, st, drainGeneration{id: "bk1", archiveKey: lockArchiveKey, locations: held})
+			arrange(t, st, dir)
+
+			if _, err := e.MirrorExisting(context.Background(), "bk1", []string{"d1"}, true); err != nil {
+				t.Fatalf("the send was allowed to try: %v", err)
+			}
+
+			l := copyOn(t, e, st, "bk1", "d1")
+			if l.Status != "" || l.VerifyOK == nil || *l.VerifyOK {
+				t.Fatalf("it is still a finished copy that failed its check: %+v", l)
+			}
+			if !l.Immutable || l.LockUntil != lockedUntil {
+				t.Errorf("its lock must stay on record: %+v", l)
+			}
+			if !strings.Contains(l.Detail, "was not replaced") {
+				t.Errorf("it must say the replacement did not happen: %q", l.Detail)
+			}
+		})
+	}
+}
+
+// A copy that needs someone says so once where the run log is read, and is not
+// written again on every sweep that finds it the same.
+func TestAStuckCopyIsReportedOnce(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	sealDest(t, st, key, "d1", t.TempDir(), "false")
+	addGeneration(t, e, st, drainGeneration{id: "delta", parent: "gone", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+	var reported []string
+	e.Log = func(backupID, level, message string) {
+		if backupID == "delta" && level == "WARN" {
+			reported = append(reported, message)
+		}
+	}
+
+	e.DrainOffsite(ctx, time.Now())
+	afterFirstSweep := copyOn(t, e, st, "delta", "d1")
+	for sweep := range 2 {
+		e.DrainOffsite(ctx, time.Now().Add(time.Duration(sweep+1)*offsiteRetryMax))
+	}
+
+	if len(reported) != 1 || !strings.Contains(reported[0], "not being sent") {
+		t.Fatalf("a stuck copy is reported once, when it becomes stuck: %q", reported)
+	}
+	if later := copyOn(t, e, st, "delta", "d1"); mustJSON(later) != mustJSON(afterFirstSweep) {
+		t.Errorf("a sweep that finds nothing new must change nothing:\n first %s\n later %s", mustJSON(afterFirstSweep), mustJSON(later))
+	}
+}
+
+// A reason that no longer holds does not stay on the copy. The window is shut, so
+// nothing is sent either way: only what the copy says of itself can change.
+func TestAHeldBackCopyStopsSayingSoOnceNothingHoldsIt(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	start, end := closedWindow()
+	windowDest(t, st, key, "d1", dir, start, end)
+	addGeneration(t, e, st, drainGeneration{id: "parent", archiveKey: drainParentKey, createdAt: 1, locations: failedCheckOn("d1")})
+	addGeneration(t, e, st, drainGeneration{id: "delta", parent: "parent", archiveKey: drainDeltaKey, createdAt: 2, locations: deferredOn("d1")})
+
+	e.DrainOffsite(ctx, time.Now())
+	if state, generation := heldBackBy(copyOn(t, e, st, "delta", "d1")); state != BlockedParentDamaged || generation != "parent" {
+		t.Fatalf("a copy is held back whether or not its window is open: %q by %q", state, generation)
+	}
+
+	recordCopies(t, st, "parent", healthyOn("d1"))
+	e.DrainOffsite(ctx, time.Now())
+
+	l := copyOn(t, e, st, "delta", "d1")
+	if state, generation := heldBackBy(l); state != "" || generation != "" || l.Detail != "" {
+		t.Fatalf("nothing holds the copy back any more, and it must stop saying so: %q by %q (%q)", state, generation, l.Detail)
+	}
+	mustWaitUntouched(t, l, dir, drainDeltaKey)
 }

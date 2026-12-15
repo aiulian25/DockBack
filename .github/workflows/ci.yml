@@ -1,0 +1,63 @@
+# CI: the tests and the security gate (Security.md §2/§5, PLAN §10.2), on every
+# push to main and every pull request.
+#
+# release.yml calls this same file before it builds anything, so a release is
+# gated by exactly what gates main (DBC-014). Actions are pinned to a commit, with
+# the version it is in a comment: a tag on an action can be moved, and the release
+# is only as trustworthy as what ran before it was signed.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      # `make test` builds the UI before the Go tests, which do not compile
+      # without it in a fresh clone.
+      - name: Frontend tests and build, script contracts, Go tests
+        run: make test
+
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build image
+        run: make build
+      - name: Security scan (Trivy, Grype, Hadolint, govulncheck, npm audit, SBOM)
+        run: make scan
+      - name: Upload the scanned image's SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-scan
+          path: dist/sbom.spdx.json
+          if-no-files-found: ignore

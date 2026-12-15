@@ -176,10 +176,23 @@ type RestoreOptions struct {
 // . Image re-pull-by-digest and full stack recreation are driven by
 // the manifest; v1 restores the irreplaceable state (volumes + databases).
 func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
+	// DBC-005: the backup is held before it is read from the catalog, and every
+	// generation under it before anything else happens, so none of them can be
+	// deleted from here until this restore returns.
+	releaseBackup, err := e.leases.read(readerRestore, opts.BackupID)
+	if err != nil {
+		return err
+	}
+	defer releaseBackup()
 	b, err := e.Store.GetBackup(opts.BackupID)
 	if err != nil {
 		return err
 	}
+	releaseChain, err := e.leaseChain(readerRestore, b)
+	if err != nil {
+		return err
+	}
+	defer releaseChain()
 	man := &Manifest{}
 	if b.ManifestJSON != "" {
 		_ = unmarshal(b.ManifestJSON, man)
@@ -259,6 +272,16 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	if strings.HasPrefix(b.TargetName, volumeTargetPrefix) {
 		return e.restoreVolumeOnly(ctx, b, opts)
 	}
+	// DBC-005: a restore that lays volume generations down needs every one of
+	// them. The chain is walked here, with all of it held, so one that is missing
+	// or fails its pin check refuses the restore before the safety snapshot, the
+	// stop or a recreate, not after the container is already down.
+	if laysVolumeGenerations(man, opts) {
+		if _, cerr := e.resolveRestoreChain(b, man); cerr != nil {
+			e.logf(b.ID, "ERROR", "Restore refused: %v", cerr)
+			return fmt.Errorf("restore: %w", cerr)
+		}
+	}
 	e.logf(b.ID, "INFO", "Restore starting into container %s (volumes=%v db=%v)", short(opts.TargetID), opts.Volumes, opts.Database)
 	// Cross-host portability: the backup may be restored onto a
 	// different node than it came from. Networks/volumes are recreated by their
@@ -319,8 +342,26 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 		}
 	}
 
+	var restoreRowID string
 	if !clone && !opts.rollback {
-		defer e.journalRestore(b, opts.NodeID)()
+		var jerr error
+		restoreRowID, jerr = e.journalRestore(b, opts.NodeID, opts.TargetID)
+		if jerr != nil {
+			return fmt.Errorf("the restore was not started, because nothing would remember it if DockBack stopped part-way: %w", jerr)
+		}
+		defer e.clearRestore(restoreRowID)
+		defer e.useContainer(opts.NodeID, opts.TargetID)()
+	}
+
+	// A container that is there may mount a part of a volume that the volume
+	// does not hold: the volume was made anew, or the folder taken out of it.
+	// The daemon then starts nothing that mounts that part, which takes in the
+	// helper of the safety snapshot below and every helper that writes. A clone
+	// has no part to make: each of its mounts is a volume of its own.
+	if !clone {
+		if perr := e.materializeVolumePartsOf(ctx, cli, b, opts.TargetID); perr != nil {
+			return perr
+		}
 	}
 
 	// Safety snapshot before an in-place overwrite: back up the target's
@@ -353,7 +394,14 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 				return fmt.Errorf("pre-restore safety snapshot failed; aborting to avoid an unreversible overwrite: %w", serr)
 			}
 			snapID = sid
-			e.noteRestoreSnapshot(b, snapID)
+			// The only way back from this restore, so it is held like the backup
+			// being restored (DBC-005).
+			releaseSnapshot, lerr := e.leases.read(readerRestore, snapID)
+			if lerr != nil {
+				return fmt.Errorf("the pre-restore safety snapshot cannot be kept for this restore; aborting to avoid an unreversible overwrite: %w", lerr)
+			}
+			defer releaseSnapshot()
+			e.noteRestoreSnapshot(restoreRowID, snapID)
 			e.logf(b.ID, "INFO", "Safety snapshot created (%s) — restore it to roll back this restore", short(snapID))
 			if opts.SnapshotLogID != "" {
 				e.logf(opts.SnapshotLogID, "INFO", "Safety snapshot of %q created (%s) — restore it to roll %q back", b.TargetName, short(snapID), b.TargetName)
@@ -547,6 +595,14 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 			if err := e.materializeBindSources(ctx, cli, b, man, inspectBytes); err != nil {
 				return e.failBeforeReplace(ctx, cli, b, opts, snapID, wasRunning, hostTouched, err)
 			}
+			// A part of a volume has to be there before the create as well: the
+			// daemon makes a container that mounts a part its volume does not
+			// hold, and then starts neither it nor the helper that writes its data.
+			// The parts are those of the configuration being created, which may
+			// not be the ones the container that is there now mounts.
+			if err := e.materializeVolumeParts(ctx, cli, b, inspectBytes); err != nil {
+				return e.failBeforeReplace(ctx, cli, b, opts, snapID, wasRunning, hostTouched, err)
+			}
 		}
 
 		// F89: hand the recorded topology to the recreate so networks come back with
@@ -558,6 +614,12 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 			netSpecs = networkSpecsFrom(man.Networks)
 		}
 		newID, name, netWarnings, err := dockercli.RecreateContainer(ctx, cli, inspectBytes, man.ImageDigest, cloneOpts, netSpecs, opts.AllowDifferentImage)
+		// Anything that could not be honored is stated plainly — a silently
+		// different network is exactly the failure this feature exists to end.
+		// A recreate refused for a network says here why that network is not there.
+		for _, w := range netWarnings {
+			e.logf(b.ID, "WARN", "Network: %s", w)
+		}
 		if err != nil {
 			err = fmt.Errorf("recreate container: %w", err)
 			// Not replaced, so there is nothing to recover from unless the host was
@@ -574,11 +636,6 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 		replaced = !missing
 		if opts.OnCloneCreated != nil {
 			opts.OnCloneCreated(newID)
-		}
-		// Anything that could not be honored is stated plainly — a silently
-		// different network is exactly the failure this feature exists to end.
-		for _, w := range netWarnings {
-			e.logf(b.ID, "WARN", "Network: %s", w)
 		}
 		// #38: prove the environment came back — what was captured, plus exactly
 		// the deviations this restore performed. Before the start, because a
@@ -2511,7 +2568,7 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 	e.warnDuplicateEnvKeys(b.ID, envFile)
 
 	e.logf(b.ID, "INFO", "Reconstructing on-host stack layout at %s", stackDir)
-	// F230: who the folder belongs to when DockBack just created its parent.
+	// F230: who the folder belongs to when Docker has just created it.
 	uid, gid, pinned := e.RestoreOwnership(opts.NodeID, b.TargetName)
 	originals := e.originalsForHost(ctx, b, opts.Source, b.ID,
 		opts.RemapFromIP, opts.RemapToIP, opts.RemapFromDomain, opts.RemapToDomain,
@@ -2524,7 +2581,7 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 	project := firstNonEmpty(b.Stack, composeProjectName(name))
 	layout = e.guardReconstruction(ctx, checker, layout, envFile, project, b.ID)
 	res, rerr := dockercli.ReconstructStackDirWithEnv(ctx, cli, stackDir, composeFile, layout.Primary, envFile,
-		HostFileOwner(uid, gid, pinned, dockercli.ContainerEnv(inspectBytes)), hostWritePolicy(opts.FilesOnly), layout.Beside...)
+		HostFileOwner(uid, gid, pinned, recordedFolderOwner(man), dockercli.ContainerEnv(inspectBytes)), hostWritePolicy(opts.FilesOnly), layout.Beside...)
 	if rerr != nil {
 		e.logf(b.ID, "WARN", "Host stack reconstruction skipped: %v", rerr)
 		return fmt.Errorf("the stack folder %s was not written: %w", stackDir, rerr)
@@ -2532,12 +2589,18 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 	e.logStackFolder(b.ID, res, layout, movedSecrets)
 	folderErr := e.restoreProjectFolder(ctx, cli, b, man, opts.Source, b.ID, res.Dir)
 	e.reportComposeCheck(ctx, cli, checker, res, layout, project, b.Stack != "", b.ID)
-	if res.Owner != "" && res.Owner != "0:0" {
-		e.logf(b.ID, "INFO", "Reconstructed folder ownership set to %s (matched to its parent directory)", res.Owner)
-	} else {
-		e.logf(b.ID, "INFO", "Reconstructed folder is root-owned (its parent was absent or root-owned) — chown it to your user if needed")
-	}
+	e.logFolderOwner(b.ID, res)
 	return errors.Join(unwrittenFiles(res), folderErr)
+}
+
+// logFolderOwner says whose the rebuilt stack folder is. One that came back
+// root's is then read in the log, and not found out by a refused edit later.
+func (e *Engine) logFolderOwner(logID string, res *dockercli.HostReconstructResult) {
+	if res.Owner != "" && res.Owner != rootOwner {
+		e.logf(logID, "INFO", "Reconstructed folder ownership is %s (the folder's own, or the owner this restore is made for)", res.Owner)
+		return
+	}
+	e.logf(logID, "INFO", "Reconstructed folder is root-owned (it was root's, or it was gone and this restore knows no other owner for it) — chown it to your user if needed")
 }
 
 // hostWritePolicy is how a restore treats the stack folder's files that are
@@ -2658,33 +2721,48 @@ func (e *Engine) restoreAppExport(ctx context.Context, cli *client.Client, b *st
 	return nil
 }
 
+// laysVolumeGenerations says whether a restore goes through restoreFiles with
+// volumes selected, the one step that needs every generation under a delta. It
+// follows the choice of restore path at the end of Restore: an app-native export
+// and a database restored from its dump alone read only the chosen backup. Pure.
+func laysVolumeGenerations(man *Manifest, opts RestoreOptions) bool {
+	if !opts.Volumes || man.AppExport != nil {
+		return false
+	}
+	fromDumpAlone := opts.Database && len(man.Databases) > 0 && embeddedDumpFor(man) == nil
+	return !fromDumpAlone
+}
+
 // resolveRestoreChain returns the ordered list of backups a restore must apply to
 // reproduce backup b's volume state (F61): a single-element list for a
 // self-contained full, or the full baseline followed by each delta up to b for an
-// incremental backup. It gathers every successful backup of the same (node,target)
-// and their manifests, then walks the parent chain with cryptographic pin checks
-// (resolveChain), failing closed if any link is missing, unverified, or tampered.
+// incremental backup. It reads the generations b stands on, each by its exact id,
+// then walks them with cryptographic pin checks (resolveChain), failing closed if
+// any link is missing, unverified, or tampered.
+//
+// It used to load every backup of the container, manifests and all, to pick out
+// the few that are the chain (DBC-013): on a long history that was hundreds of
+// megabytes read to find thirty rows, and past 100,000 backups the oldest chains
+// fell outside what was loaded and read as broken.
 func (e *Engine) resolveRestoreChain(b *store.Backup, man *Manifest) ([]*store.Backup, error) {
 	if man == nil || (!man.Incremental && man.Parent == "") {
 		return []*store.Backup{b}, nil // self-contained full — no chain to walk
 	}
-	list, err := e.Store.ListBackupsForTarget(b.NodeID, b.TargetName, 100000)
-	if err != nil {
-		return nil, err
-	}
-	byID := map[string]*Manifest{}
-	backupByID := map[string]*store.Backup{}
-	for _, x := range list {
-		if x.Status != "success" || x.ManifestJSON == "" {
-			continue
+	byID := map[string]*Manifest{b.ID: man}
+	backupByID := map[string]*store.Backup{b.ID: b}
+	// A generation already gathered ends the walk: the chain leads back into
+	// itself, and resolveChain says so.
+	for parentID := man.Parent; parentID != "" && byID[parentID] == nil; {
+		generation, generationManifest, err := e.restorableGeneration(b, parentID)
+		if err != nil {
+			return nil, err
 		}
-		m := &Manifest{}
-		if unmarshal(x.ManifestJSON, m) == nil {
-			byID[x.ID] = m
-			backupByID[x.ID] = x
+		if generation == nil {
+			break
 		}
+		byID[parentID], backupByID[parentID] = generationManifest, generation
+		parentID = generationManifest.Parent
 	}
-	byID[b.ID], backupByID[b.ID] = man, b // ensure the chosen backup is present
 	chainMans, err := resolveChain(b.ID, byID)
 	if err != nil {
 		return nil, err
@@ -2698,6 +2776,29 @@ func (e *Engine) resolveRestoreChain(b *store.Backup, man *Manifest) ([]*store.B
 		out = append(out, bk)
 	}
 	return out, nil
+}
+
+// restorableGeneration fetches one generation a restore of tip would apply. A
+// backup that is gone, belongs to another container, did not succeed or has no
+// readable manifest is not one: it comes back nil, and resolveChain names the gap.
+// Only a catalog that could not be asked is an error.
+func (e *Engine) restorableGeneration(tip *store.Backup, id string) (*store.Backup, *Manifest, error) {
+	generation, err := e.Store.GetBackup(id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	ofThisContainer := generation.NodeID == tip.NodeID && generation.TargetName == tip.TargetName
+	if !ofThisContainer || generation.Status != "success" || generation.ManifestJSON == "" {
+		return nil, nil, nil
+	}
+	generationManifest := &Manifest{}
+	if unmarshal(generation.ManifestJSON, generationManifest) != nil {
+		return nil, nil, nil
+	}
+	return generation, generationManifest, nil
 }
 
 // proveBeforeClearing checks the backup end to end — the stored ciphertext's
@@ -2744,6 +2845,36 @@ func alreadyStopped(err error) bool {
 	return strings.Contains(msg, "is not running") || strings.Contains(msg, "already stopped")
 }
 
+// deltaChangedNoFiles reports whether a generation's volume payload is the
+// zero-byte member a delta carries when no file changed since its parent. An
+// empty payload is ordinary only for a delta: a full backup that holds no bytes
+// is damaged, and is left for tar to refuse.
+func deltaChangedNoFiles(manifest *Manifest, payload *tar.Header) bool {
+	return manifest.Incremental && payload.Size == 0
+}
+
+// layGenerationPayload hands one generation's volume payload to extract, which
+// lays it over the target's mounts. A delta that changed no files is reported
+// and not extracted: tar reads its empty payload as a damaged archive, which
+// failed the restore of that delta and of every later one in its chain.
+func (e *Engine) layGenerationPayload(ctx context.Context, generation *store.Backup, manifest *Manifest, source string, extract func(payload io.Reader) error) (changedNothing bool, err error) {
+	member := volPayloadMember(manifest)
+	err = e.streamArchive(ctx, generation, source, func(archive *tar.Reader, header *tar.Header) (bool, error) {
+		if header.Name != member {
+			return true, nil
+		}
+		if deltaChangedNoFiles(manifest, header) {
+			changedNothing = true
+			return false, nil
+		}
+		if extractErr := extract(archive); extractErr != nil {
+			return false, fmt.Errorf("volume restore: %w", extractErr)
+		}
+		return false, nil // stop after the payload
+	})
+	return changedNothing, err
+}
+
 // restoreFiles restores volume/bind data into an app container: quiesce for a
 // consistent write, untar the data, then bring it back up. For an incremental
 // backup (F61) it first resolves the parent chain and applies the full baseline
@@ -2753,6 +2884,9 @@ func alreadyStopped(err error) bool {
 func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions) error {
 	insp, ierr := cli.ContainerInspect(ctx, opts.TargetID)
 	wasRunning := ierr == nil && insp.State != nil && insp.State.Running
+	// What the backup holds where this container mounts something no helper is
+	// given is not restored, and no check below looks for it (withheldmounts.go).
+	left, man := e.leavingOut(b, man, insp.Mounts)
 	if opts.Volumes && wasRunning {
 		e.logf(b.ID, "INFO", "Stopping container for a consistent restore")
 		// Nothing has been written yet, so refusing here changes nothing on disk.
@@ -2760,6 +2894,10 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 			return serr
 		}
 	}
+	// With the container stopped, nothing this restore is responsible for has
+	// written a file yet. The content check below reads a file changed from here
+	// on, by a container that is still running, as that container's change.
+	writeBegan := time.Now()
 	if opts.Volumes {
 		chain, cerr := e.resolveRestoreChain(b, man)
 		if cerr != nil {
@@ -2769,17 +2907,12 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 			e.logf(b.ID, "INFO", "Incremental restore: applying %d generations (full baseline → deltas)", len(chain))
 		}
 		for i, gen := range chain {
-			gman := &Manifest{}
-			_ = unmarshal(gen.ManifestJSON, gman)
+			gman := left.generationManifest(gen)
 			// Only the CHOSEN backup honors opts.Source; ancestors are opened from any
 			// integrity-checked copy they have.
 			src := ""
 			if gen.ID == b.ID {
 				src = opts.Source
-			}
-			member := "volumes.tar"
-			if gman.Incremental {
-				member = volumeDeltaMember
 			}
 			// Before extracting, while the tree is still the parent's: a directory
 			// this delta turns into a link would otherwise carry a removal through
@@ -2790,21 +2923,19 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 					return fmt.Errorf("applying removals: %w", derr)
 				}
 			}
-			if rerr := e.streamArchive(ctx, gen, src, func(tr *tar.Reader, hdr *tar.Header) (bool, error) {
-				if hdr.Name != member {
-					return true, nil
-				}
+			changedNothing, rerr := e.layGenerationPayload(ctx, gen, gman, src, func(payload io.Reader) error {
 				if len(chain) > 1 {
-					e.logf(b.ID, "INFO", "Applying generation %d/%d (%s)", i+1, len(chain), member)
+					e.logf(b.ID, "INFO", "Applying generation %d/%d (%s)", i+1, len(chain), volPayloadMember(gman))
 				} else {
 					e.logf(b.ID, "INFO", "Restoring volume/bind data via sidecar")
 				}
-				if err := dockercli.UntarToVolumes(ctx, cli, opts.TargetID, tr); err != nil {
-					return false, fmt.Errorf("volume restore: %w", err)
-				}
-				return false, nil // stop after the payload
-			}); rerr != nil {
+				return dockercli.UntarToVolumes(ctx, cli, opts.TargetID, payload)
+			})
+			if rerr != nil {
 				return rerr
+			}
+			if changedNothing {
+				e.logf(b.ID, "INFO", "Generation %d/%d changed no files since the one before, so there is nothing to extract", i+1, len(chain))
 			}
 			// F22: lay this generation's consistent SQLite snapshot(s) over the raw
 			// file(s) it just restored. Applied per generation in chain order so the
@@ -2862,7 +2993,7 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 	// #41/#26: and prove the FILES came back byte-for-byte, not merely the same
 	// size. Beside the empty-data guard and for the same reason: this is the last
 	// moment before anything is running that could write more.
-	if ferr := e.verifyRestoredFiles(ctx, cli, b, man, opts, restoredScanRoots(man)); ferr != nil {
+	if ferr := e.verifyRestoredFiles(ctx, cli, b, man, opts, restoredScanRoots(man), left, writeBegan); ferr != nil {
 		return ferr
 	}
 	// F160: point the application at a dependency that has moved. Before the
@@ -3896,6 +4027,13 @@ func (e *Engine) ExtractOne(ctx context.Context, b *store.Backup, source, name s
 	if want == "" {
 		return ErrEntryNotFound
 	}
+	// A file in a delta may live in any generation under it, so the whole chain
+	// is held for the read, not each archive as it is reached (DBC-005).
+	release, lerr := e.leaseChain(readerFileRead, b)
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
 	man := &Manifest{}
 	if b.ManifestJSON != "" {
 		_ = unmarshal(b.ManifestJSON, man)

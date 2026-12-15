@@ -45,7 +45,7 @@ func runSidecar(ctx context.Context, c *client.Client, targetID, cmd string, tim
 		return err
 	}
 	created, err := c.ContainerCreate(ctx,
-		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", cmd}},
+		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", cmd}, Labels: sidecarLabels()},
 		hostConfig,
 		nil, nil, "")
 	if err != nil {

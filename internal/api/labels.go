@@ -132,10 +132,39 @@ func parseRetentionSpec(v string) (store.PolicyOverride, bool) {
 	return ov, true
 }
 
+const (
+	labelMarkerPrefix    = "labelpolicy:"
+	labelMarkerSeparator = "\x00"
+)
+
 // labelMarkerKey stores the last-applied label policy JSON for a container, so the
 // refresh loop can (a) apply only on a real change — no churn on every 30s tick —
 // and (b) revert exactly the fields the labels set when they're removed.
-func labelMarkerKey(nodeID, name string) string { return "labelpolicy:" + nodeID + "\x00" + name }
+func labelMarkerKey(nodeID, name string) string {
+	return labelMarkerPrefix + nodeID + labelMarkerSeparator + name
+}
+
+// labelMarkerOwner is labelMarkerKey read backwards: the node and the container
+// name a marker was written for.
+func labelMarkerOwner(key string) (nodeID, name string, isMarker bool) {
+	owner, hasPrefix := strings.CutPrefix(key, labelMarkerPrefix)
+	if !hasPrefix {
+		return "", "", false
+	}
+	return strings.Cut(owner, labelMarkerSeparator)
+}
+
+// declaredPolicy is the policy a container's labels declare. A container
+// DockBack made for its own use declares none, whatever it was created with. A
+// restore drill's throwaway container used to be created with every label of the
+// container it stands for, and one that an earlier build left running still
+// carries them.
+func declaredPolicy(c *dockercli.Container) (dockbackPolicy, bool) {
+	if madeByDockBack(c) {
+		return dockbackPolicy{}, false
+	}
+	return parseDockbackLabels(c.Labels)
+}
 
 // applyLabelPolicies reconciles every container's dockback.* labels into stored
 // policy/schedule state after an inventory refresh (F19). Idempotent: it writes
@@ -147,7 +176,7 @@ func (s *Server) applyLabelPolicies(nodeID string, cs []*dockercli.Container) {
 		if c == nil || c.Name == "" {
 			continue
 		}
-		parsed, ok := parseDockbackLabels(c.Labels)
+		parsed, ok := declaredPolicy(c)
 		key := labelMarkerKey(nodeID, c.Name)
 		stored, _ := s.store.GetSetting(key, "")
 		if ok {
@@ -168,6 +197,40 @@ func (s *Server) applyLabelPolicies(nodeID string, cs []*dockercli.Container) {
 			_ = s.store.DeleteSetting(key)
 			s.logSink("labels", "INFO", fmt.Sprintf("Cleared label-managed policy for %q on node %s (dockback.* labels removed)", c.Name, nodeID))
 		}
+	}
+}
+
+const drillPolicyUndoneLine = "Took back the backup policy that the restore drill container %q was given on node %s"
+
+// undoPolicyLeftByDrills takes back the label policy that is held under the name
+// of a restore drill's throwaway container.
+//
+// Until a drill's container stopped carrying the dockback.* labels of the
+// container it stands for, a refresh that listed one gave it that policy under
+// its own name: a place in a schedule, a retention override, a pause mode, a
+// mount selection. The container was removed seconds later, and labels are only
+// taken back from a container that is listed without them. So the policy stayed,
+// and its schedule reported a missing target at every run.
+//
+// The marker says what the labels set, so no node has to answer. It runs once at
+// start, before the first refresh.
+func (s *Server) undoPolicyLeftByDrills() {
+	markers, err := s.store.SettingKeysWithPrefix(labelMarkerPrefix)
+	if err != nil {
+		return
+	}
+	for _, marker := range markers {
+		nodeID, name, isMarker := labelMarkerOwner(marker)
+		if !isMarker || !dockercli.IsDrillContainerName(name) {
+			continue
+		}
+		recorded, _ := s.store.GetSetting(marker, "")
+		var given dockbackPolicy
+		_ = json.Unmarshal([]byte(recorded), &given)
+		s.revertLabelPolicy(nodeID, name, given)
+		s.forgetMissingTarget(nodeID, name)
+		_ = s.store.DeleteSetting(marker)
+		s.logSink("labels", "INFO", fmt.Sprintf(drillPolicyUndoneLine, name, nodeID))
 	}
 }
 

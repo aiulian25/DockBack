@@ -20,7 +20,7 @@ func chainTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Server{store: st, locks: newOpLocks(), engine: &backup.Engine{Store: st, Storage: be, Log: func(string, string, string) {}}}
+	return &Server{store: st, locks: newOpLocks(), engine: &backup.Engine{Store: st, Storage: holdingAnotherBackup(t, be), Log: func(string, string, string) {}}}
 }
 
 // mkChainRow persists a backup row whose manifest records a chain parent.

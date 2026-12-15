@@ -37,6 +37,11 @@ type Container struct {
 	CreatedAt int64             `json:"created_at"`
 	Mounts    []Mount           `json:"mounts"`
 	Labels    map[string]string `json:"-"`
+	// Helper marks one of DockBack's own short-lived helpers. Most of them borrow
+	// another container's mounts, and Docker lists those mounts as the helper's
+	// own, so a helper must not be taken for a container that shares a folder.
+	// Kept as a field because the inventory is cached without its labels.
+	Helper bool `json:"helper,omitempty"`
 }
 
 // Mount is a volume/bind attached to a container (drives volume backup, PLAN §4).
@@ -116,6 +121,7 @@ func ListContainers(ctx context.Context, c *client.Client) ([]*Container, error)
 			Service:   rc.Labels[labelService],
 			CreatedAt: rc.Created,
 			Labels:    rc.Labels,
+			Helper:    carriesSidecarLabel(rc.Labels),
 		}
 		for _, m := range rc.Mounts {
 			cc.Mounts = append(cc.Mounts, Mount{

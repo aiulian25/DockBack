@@ -81,18 +81,35 @@ func (e *Engine) RewrapAll(ctx context.Context, oldKey, newKey []byte) RewrapRes
 			res.Failed++
 			continue
 		}
-		// Authoritative first: the manifest-of-record (SQLite) is what restore reads
-		// to unwrap the DEK, so a rotation is durable the moment this succeeds.
-		if err := e.Store.UpdateBackupManifest(b.ID, string(manBytes)); err != nil {
+		if !e.saveRewrapped(ctx, b, manBytes, newKey) {
 			res.Failed++
 			continue
 		}
-		// Then rewrite the sidecars on every location so verification + hand-restore
-		// work under the new key. Best-effort — never fails the rotation.
-		e.rewrapSidecars(ctx, b, manBytes, newKey)
 		res.Rewrapped++
 	}
 	return res
+}
+
+// saveRewrapped records a backup's re-wrapped key and rewrites its sidecars, with
+// the backup held so that a delete cannot run between the two and leave sidecars
+// of a backup that is gone (DBC-005). A backup that is being deleted or moved is
+// not touched, and counts as one the rotation could not update.
+func (e *Engine) saveRewrapped(ctx context.Context, b *store.Backup, manBytes, newKey []byte) bool {
+	release, err := e.leases.read(readerRewrap, b.ID)
+	if err != nil {
+		e.logf(b.ID, "WARN", "Key rotation: %s was not re-wrapped: %v", b.TargetName, err)
+		return false
+	}
+	defer release()
+	// Authoritative first: the manifest-of-record (SQLite) is what restore reads
+	// to unwrap the DEK, so a rotation is durable the moment this succeeds.
+	if err := e.Store.UpdateBackupManifest(b.ID, string(manBytes)); err != nil {
+		return false
+	}
+	// Then rewrite the sidecars on every location so verification + hand-restore
+	// work under the new key. Best-effort — never fails the rotation.
+	e.rewrapSidecars(ctx, b, manBytes, newKey)
+	return true
 }
 
 // RewrapAppBackups re-wraps every stored application-backup's DEK from oldKey to

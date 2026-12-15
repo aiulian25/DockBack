@@ -144,7 +144,6 @@ func (s *Server) restoreVolumeBackup(w http.ResponseWriter, r *http.Request, b *
 		// reaches the part the operator was waiting for.
 		ctx, finish, ok := s.beginRestoreRun(context.Background(), id, "volume "+vol, req.NodeID, 2*time.Hour, "")
 		if !ok {
-			s.logSink(id, "ERR", "Restore failed: another restore of this backup is already running")
 			return
 		}
 		defer finish()

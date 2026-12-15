@@ -39,12 +39,6 @@ func synthEngine(t *testing.T) *Engine {
 // streamArchive reads it back exactly like production.
 func mkChainGen(t *testing.T, e *Engine, id, parentID, parentPin string, depth int, files map[string][]byte, dirs []string, idx VolIndex, deleted []string) *store.Backup {
 	t.Helper()
-	work := t.TempDir()
-	incremental := parentID != ""
-	member := "volumes.tar"
-	if incremental {
-		member = volumeDeltaMember
-	}
 	var vbuf bytes.Buffer
 	vtw := tar.NewWriter(&vbuf)
 	for _, d := range dirs {
@@ -70,7 +64,20 @@ func mkChainGen(t *testing.T, e *Engine, id, parentID, parentPin string, depth i
 	if err := vtw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(work, member), vbuf.Bytes(), 0o600); err != nil {
+	return storeChainGen(t, e, id, parentID, parentPin, depth, vbuf.Bytes(), idx, deleted)
+}
+
+// storeChainGen archives one chain generation whose payload member holds
+// exactly the bytes given, which need not be a well-formed tar.
+func storeChainGen(t *testing.T, e *Engine, id, parentID, parentPin string, depth int, payload []byte, idx VolIndex, deleted []string) *store.Backup {
+	t.Helper()
+	work := t.TempDir()
+	incremental := parentID != ""
+	member := "volumes.tar"
+	if incremental {
+		member = volumeDeltaMember
+	}
+	if err := os.WriteFile(filepath.Join(work, member), payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeVolIndex(work, idx); err != nil {

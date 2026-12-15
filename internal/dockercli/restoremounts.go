@@ -3,16 +3,16 @@ package dockercli
 import (
 	"context"
 	"fmt"
-	"strings"
+	"path"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/client"
 )
 
-// restoreMountsFor gives a restore sidecar the target container's own mounts —
-// the same sources at the same destinations — with every one of them writable.
+// A restore sidecar is given the target container's own mounts — the same
+// sources at the same destinations — with every one of them writable
+// (heldWritable), and without the ones no helper is given (helpermounts.go).
 //
 // A restore has to write where the container itself only reads: a secrets file
 // or a script bound :ro is part of what is being restored. `--volumes-from`
@@ -21,46 +21,44 @@ import (
 // secrets file failed half-way. The container is untouched and keeps its own
 // read-only mounts.
 //
-// Mounts are expressed in the classic `-v` form where possible, because that
-// form recreates a missing bind source the way --volumes-from did — and a
-// missing source is exactly the disaster-recovery case. A path containing a
-// colon cannot be written in that form, so it goes through the mount API
-// instead. tmpfs and other mount kinds hold nothing a restore writes and are
-// left out, as --volumes-from leaves them out.
-func restoreMountsFor(points []types.MountPoint) (binds []string, mounts []mount.Mount) {
+// A volume the container mounts a part of is given as that part. The members of
+// a restore's archive, and every path a helper that writes is asked about, are
+// named as the container has them. With the whole volume at that place they
+// landed at the volume's root, where the container does not look, and a helper
+// that removes a path or changes an owner reached what other containers keep in
+// the same volume.
+
+// restoreMountRoots lists where the mounts a restore sidecar is given sit
+// inside it: the paths a restore's archive is written under.
+func restoreMountRoots(points []types.MountPoint) []string {
+	var roots []string
 	for _, point := range points {
-		destination := point.Destination
-		if destination == "" {
+		if helperSource(point) == "" {
 			continue
 		}
-		var source string
-		switch point.Type {
-		case mount.TypeBind:
-			source = point.Source
-		case mount.TypeVolume:
-			source = point.Name
-		default:
-			continue
-		}
-		if source == "" {
-			continue
-		}
-		if strings.Contains(source, ":") || strings.Contains(destination, ":") {
-			mounts = append(mounts, mount.Mount{Type: point.Type, Source: source, Target: destination})
-			continue
-		}
-		binds = append(binds, source+":"+destination+":rw")
+		roots = append(roots, path.Clean(point.Destination))
 	}
-	return binds, mounts
+	return roots
 }
 
 // restoreHostConfig returns the HostConfig for a sidecar that WRITES into the
-// target's mounts. Sidecars that only read keep `VolumesFrom: [id:ro]`.
+// target's mounts. Sidecars that only read go through readerHostConfig.
 func restoreHostConfig(ctx context.Context, c *client.Client, targetID string) (*container.HostConfig, error) {
+	hostConfig, _, err := restoreHostConfigAndRoots(ctx, c, targetID)
+	return hostConfig, err
+}
+
+// restoreHostConfigAndRoots is restoreHostConfig together with the roots of the
+// mounts it attaches, for the one sidecar that has to know where they are.
+func restoreHostConfigAndRoots(ctx context.Context, c *client.Client, targetID string) (*container.HostConfig, []string, error) {
 	info, err := c.ContainerInspect(ctx, targetID)
 	if err != nil {
-		return nil, fmt.Errorf("reading the target's mounts for the restore sidecar: %w", err)
+		return nil, nil, fmt.Errorf("reading the target's mounts for the restore sidecar: %w", err)
 	}
-	binds, mounts := restoreMountsFor(info.Mounts)
-	return confineHelper(&container.HostConfig{Binds: binds, Mounts: mounts}), nil
+	if info.ContainerJSONBase == nil {
+		return nil, nil, errTargetNotDescribed
+	}
+	binds, mounts := heldWritable.mountsGiven(info.Mounts, volumeSubpaths(info.HostConfig))
+	hostConfig := confineHelper(&container.HostConfig{Binds: binds, Mounts: mounts})
+	return hostConfig, restoreMountRoots(info.Mounts), nil
 }

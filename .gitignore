@@ -30,6 +30,16 @@
 !/deploy/
 !/.env.example
 
+# ...the two workflows that test it and release it, and no other. A release is
+# checked against the workflow that signed it (scripts/verify-image.sh), so that
+# workflow has to be public to be checked at all.
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
+!/.github/workflows/release.yml
+
 # ...and the project's front page.
 !/.gitignore
 !/README.md

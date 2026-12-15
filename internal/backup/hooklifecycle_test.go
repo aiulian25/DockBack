@@ -181,3 +181,115 @@ func TestTheWindowClosesBeforeTheUploadTail(t *testing.T) {
 		t.Error("the release must follow the resume, since a paused container cannot exec")
 	}
 }
+
+// DBC-003. A window nobody wrote down cannot be closed by the next start, so it is
+// not opened.
+func TestNoPreHookRunsUnlessTheWindowIsJournaled(t *testing.T) {
+	b, ran, _ := hookFixture(t, []Hook{hook("pre")}, []Hook{hook("post")})
+	if err := b.e.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	err := b.runPre(context.Background())
+	b.release()
+
+	if !errors.Is(err, ErrHoldNotJournaled) {
+		t.Errorf("a window that could not be journaled must fail the backup: %v", err)
+	}
+	if len(*ran) != 0 {
+		t.Errorf("ran %v with nothing on record to undo it", *ran)
+	}
+}
+
+// The audit's case: the alert went out and the row went with it, so nothing was
+// left to say the application may still be in maintenance.
+func TestAFailedPostHookKeepsItsWindowOnRecord(t *testing.T) {
+	b, ran, alerts := hookFixture(t, []Hook{hook("pre")}, []Hook{ignoredHook("post-one"), ignoredHook("post-two")}, "post-two")
+
+	_ = b.runPre(context.Background())
+	b.release()
+
+	if !slices.Equal(*ran, []string{"pre", "post-one", "post-two"}) {
+		t.Errorf("ran %v: the hooks after a failed one still have to run", *ran)
+	}
+	if len(*alerts) != 1 {
+		t.Errorf("alerts = %v", *alerts)
+	}
+	rows, err := b.e.Store.ListWorkloadHolds()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("the window must stay on record until it is closed: rows %+v, err %v", rows, err)
+	}
+	kept := rows[0]
+	if kept.Attempts != 1 || !strings.Contains(kept.Outcome, "post-two: exit 1") || strings.Contains(kept.Outcome, "post-one") {
+		t.Errorf("the row must name the hook that failed, and only that one: %+v", kept)
+	}
+	// These are the operator's own commands, so nobody runs them again unasked.
+	if !kept.NeedsOperator || kept.NextAttemptAt != 0 || kept.State != holdStateReleasing {
+		t.Errorf("row = %+v", kept)
+	}
+	if kept.NodeID != "n1" || kept.ContainerID != "cid" || kept.OpID != "op" {
+		t.Errorf("the row must name its node, container and operation: %+v", kept)
+	}
+}
+
+// DockBack's own post-hooks are safe to repeat, so a failed one is left to the
+// retry loop.
+func TestAFailedBuiltInPostHookWaitsForTheRetryLoop(t *testing.T) {
+	b, _, _ := hookFixture(t, []Hook{presetHook("maintenance-on")}, []Hook{presetHook("maintenance-off")}, "maintenance-off")
+
+	_ = b.runPre(context.Background())
+	b.release()
+
+	rows, err := b.e.Store.ListWorkloadHolds()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows %+v, err %v", rows, err)
+	}
+	if kept := rows[0]; kept.NeedsOperator || kept.NextAttemptAt == 0 || kept.Attempts != 1 {
+		t.Errorf("row = %+v", kept)
+	}
+}
+
+// A later window on the same container runs the same post-hooks after whatever an
+// earlier one left, so only the newest stays on record. Without this a post-hook
+// that fails every night would add a row every night.
+func TestANewerWindowReplacesAnOlderUnfinishedOne(t *testing.T) {
+	first, _, _ := hookFixture(t, []Hook{hook("pre")}, []Hook{ignoredHook("post")}, "post")
+	_ = first.runPre(context.Background())
+	first.release()
+
+	second := first.e.newHookBracket(nil, "n1", "cid", "app", "image:1", "later-op", first.pre, first.post)
+	second.exec = first.exec
+	_ = second.runPre(context.Background())
+	second.release()
+
+	rows, err := first.e.Store.ListWorkloadHolds()
+	if err != nil || len(rows) != 1 || rows[0].OpID != "later-op" {
+		t.Fatalf("rows %+v, err %v: want only the newest window", rows, err)
+	}
+
+	third := first.e.newHookBracket(nil, "n1", "cid", "app", "image:1", "last-op", first.pre, first.post)
+	third.exec = func(context.Context, Hook) error { return nil }
+	_ = third.runPre(context.Background())
+	third.release()
+
+	if rows, _ := first.e.Store.ListWorkloadHolds(); len(rows) != 0 {
+		t.Errorf("a window that closed cleanly leaves nothing behind: %+v", rows)
+	}
+}
+
+// A window on another container is not this one's to replace.
+func TestAWindowOnAnotherContainerIsLeftAlone(t *testing.T) {
+	b, _, _ := hookFixture(t, []Hook{hook("pre")}, []Hook{ignoredHook("post")})
+	other := store.WorkloadHold{ID: "op:hooks:other", NodeID: "n1", ContainerID: "other", Name: "other", Kind: holdKindHooks, State: holdStateReleasing}
+	if err := b.e.Store.AddWorkloadHold(other); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = b.runPre(context.Background())
+	b.release()
+
+	rows, err := b.e.Store.ListWorkloadHolds()
+	if err != nil || len(rows) != 1 || rows[0].ContainerID != "other" {
+		t.Errorf("rows %+v, err %v", rows, err)
+	}
+}

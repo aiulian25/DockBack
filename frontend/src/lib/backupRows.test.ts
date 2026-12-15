@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import type { Backup } from "../api";
-import { locations, failedCopies, goodCopies, rowSummary, parseBlob } from "./backupRows";
+import {
+  locations, failedCopies, goodCopies, rowSummary, parseBlob,
+  heldBackCopies, windowDeferredCopies, needsSomeone, failedItsCheck, soundOffsiteCopy,
+} from "./backupRows";
 
 // The list rows and the restore timeline each had their own copy of these and
 // had diverged: the timeline's returned copies with no name or type, so a row
@@ -113,5 +116,75 @@ describe("rowSummary", () => {
     expect(rowSummary(backup({}))).toEqual({
       partial: false, incremental: false, chain_depth: 0, write_only: false, db_fallback: false,
     });
+  });
+});
+
+// A delta's copy that waits for a generation under it is not waiting for an upload
+// window, and a copy that failed its check is not a copy to count on. Both used to
+// read as the nearest thing they resembled.
+describe("copies held back by an earlier generation", () => {
+  const heldBack = backup({
+    locations: JSON.stringify([
+      { kind: "dest", dest_id: "a", name: "a", type: "s3", status: "deferred", blocked: "parent-damaged", blocked_by: "gen-1", detail: "why" },
+      { kind: "dest", dest_id: "b", name: "b", type: "s3", status: "deferred", blocked: "parent-waiting", blocked_by: "gen-1" },
+      { kind: "dest", dest_id: "c", name: "c", type: "s3", status: "deferred", detail: "outside upload window" },
+      { kind: "dest", dest_id: "d", name: "d", type: "s3", status: "failed", blocked: "parent-missing", blocked_by: "gen-0" },
+      { kind: "local", name: "local", type: "local" },
+    ]),
+  });
+
+  it("lists every copy a generation holds back, whatever its status", () => {
+    expect(heldBackCopies(heldBack).map((l) => l.name)).toEqual(["a", "b", "d"]);
+  });
+
+  it("keeps a held-back copy out of the upload-window list", () => {
+    expect(windowDeferredCopies(heldBack).map((l) => l.name)).toEqual(["c"]);
+  });
+
+  it("tells a wait that passes by itself from one that needs someone", () => {
+    expect(heldBackCopies(heldBack).filter(needsSomeone).map((l) => l.name)).toEqual(["a", "d"]);
+  });
+
+  it("carries the reason through the slim row", () => {
+    const slim = backup({
+      summary: { copies: [{ name: "a", type: "s3", status: "deferred", blocked: "parent-missing" }] } as Backup["summary"],
+    });
+    expect(heldBackCopies(slim).map((l) => l.blocked)).toEqual(["parent-missing"]);
+    expect(windowDeferredCopies(slim)).toHaveLength(0);
+  });
+
+  it("holds nothing back on a backup with no such record", () => {
+    expect(heldBackCopies(backup({}))).toHaveLength(0);
+  });
+});
+
+describe("failedItsCheck / soundOffsiteCopy", () => {
+  const finished = { kind: "dest", name: "a", type: "s3" };
+
+  it("does not count a finished copy that failed its check as sound", () => {
+    const rotten = { ...finished, verify_ok: false };
+    expect(failedItsCheck(rotten)).toBe(true);
+    expect(soundOffsiteCopy(rotten)).toBe(false);
+  });
+
+  it("counts a verified copy, and one not checked yet, as sound", () => {
+    for (const copy of [{ ...finished, verify_ok: true }, finished, { ...finished, status: "ok" }]) {
+      expect(soundOffsiteCopy(copy)).toBe(true);
+      expect(failedItsCheck(copy)).toBe(false);
+    }
+  });
+
+  it("calls an unfinished copy neither, whatever an old check said", () => {
+    for (const status of ["failed", "deferred", "incomplete"]) {
+      const unfinished = { ...finished, status, verify_ok: false };
+      expect(soundOffsiteCopy(unfinished)).toBe(false);
+      expect(failedItsCheck(unfinished)).toBe(false);
+    }
+  });
+
+  it("leaves the local copy out of both", () => {
+    const local = { kind: "local", name: "local", type: "local", verify_ok: false };
+    expect(soundOffsiteCopy(local)).toBe(false);
+    expect(failedItsCheck(local)).toBe(false);
   });
 });

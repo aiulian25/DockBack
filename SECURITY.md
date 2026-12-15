@@ -63,14 +63,20 @@ when a code fix needs longer — the target above is about closing the exposure.
 
 ## How releases are hardened
 
-- Released images are **built for `linux/amd64` and `linux/arm64`** and published
-  to GitHub Container Registry, so any host pulls a ready-to-run build.
+- Released images are **built for `linux/amd64`** and published to GitHub
+  Container Registry, so any x86-64 host pulls a ready-to-run build.
 - The runtime is hardened by default: non-root, read-only root filesystem, all
   Linux capabilities dropped, `no-new-privileges`, a custom seccomp allow-list,
   and no host Docker socket (the app reaches Docker only through a filtered
   socket-proxy sidecar).
 - Base images are **pinned by digest** and refreshed regularly, and releases are
   scanned for known vulnerabilities before publication.
+- A release is **built, signed and attested by one public workflow**,
+  `.github/workflows/release.yml`: only for a version tag whose commit is on
+  `main`, and only after the tests and scans have passed. The signature is over
+  the image's digest, and `make verify-image` accepts that workflow at that tag as
+  the only signer (README, *Verify a release, pin it, and roll back*). Releases up
+  to v2.37.0 were published before it existed and are unsigned.
 
 For the runtime hardening details you can verify yourself, see the shipped
 in-app **Docs → Security & Operations**.

@@ -33,8 +33,10 @@ DockBack takes **protective snapshots automatically** before a risky change — 
 ## How retention chooses what to keep
 
 - A backup that **failed verification** doesn't count toward the kept set, so a failed or corrupt run never displaces a good one. The newest backup always stays, even if it failed, as evidence of what happened; older failed ones are pruned. If every backup of a container failed, none is pruned, because one of them may be all that's left.
-- The **last healthy backup is always kept**: if your rules would keep nothing verified, the newest backup whose whole chain verified stays too, on top of your count. That can keep more than the number you set, and the preview says so.
-- A backup with **no verdict yet** (still being verified, or adopted from existing archives) counts like any other, but can't displace the last healthy one. If a container has nothing verified at all, the preview tells you.
+- The **last healthy backup is always kept**: if your rules would keep nothing verified, the newest backup whose whole chain verified stays too, on top of your count. That can keep more than the number you set, and the preview says so. A chain counts only if a restore would accept it: every backup in it verified, each parent still the exact archive its delta was taken against, and a full backup at the bottom.
+- A backup only replaces an older one if it **holds at least as much**. When a newer verified backup left a mount out (a *partial* backup), the newest verified backup that still holds that data stays as well, until a later backup captures everything, or at least everything the older one held. A mount recorded as captured by another container counts as held only while that container has a verified backup of the same path.
+- A **write-only** backup verified without its offline key has had its stored bytes checked but its contents never read, so it can't retire the last backup that was read back. Verifying it with the offline key loaded lifts that.
+- A backup with **no verdict yet** (still being verified, or adopted from existing archives and not checked since) counts like any other, but can't displace the last healthy one. If a container has nothing verified at all, the preview tells you.
 - Pruning is **per container** (node + container name), so each app keeps its own N most-recent copies.
 - Each backup shows its retention state in the UI: **Keep (N gen)** for copies within the limit, **Prunable** for ones that will be removed.
 
@@ -46,7 +48,9 @@ Automatic pruning aside, you can remove specific backups yourself from **Backups
 
 **A backup is only forgotten once no copy of it is left.** If a copy cannot be removed (it is locked, or its destination did not answer), DockBack removes everything else and keeps the backup listed as **Deletion incomplete**. Open the row to see which copy is left and why. DockBack finishes the delete by itself when the lock ends or the destination answers again; you can also **Try again now**, or **Stop tracking** the backup, which leaves that copy where it is for you to remove by hand. A backup that is being deleted can no longer be restored, and it is left out of coverage, retention and success rates. It stays in the list, and in the list's totals, until its last copy is gone.
 
+**A folder whose drive is not mounted cannot say that an archive is gone.** This is a local folder destination that holds nothing at all, or DockBack's own backups folder while it holds nothing but DockBack's own folders. An archive DockBack does not find in such a folder is not taken for removed: the backup stays as **Deletion incomplete** with that reason, and the delete finishes by itself once the drive is back. Automatic pruning follows the same rule. If the folder is empty on purpose, put any file in it and the delete goes through, or use **Stop tracking**.
+
 Two deletes are refused, with the reason:
 
-- a backup that a restore, a restore drill or an offsite copy is reading right now. Try again when it has finished.
+- a backup that something is reading right now: a restore, a restore drill, a verification, a download or file read, an offsite copy or a key rotation. A restore or file read of an incremental backup also holds every generation under it. Try again when it has finished. Automatic pruning follows the same rule: it leaves such a backup alone and takes it on a later sweep.
 - any backup of a container that is **on hold** after a suspected mass-change event (see **Ransomware tripwire**). Clear the hold on the container's page first.

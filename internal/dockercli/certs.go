@@ -94,9 +94,13 @@ func ReadCertificates(ctx context.Context, c *client.Client, targetID string, ro
 		`printf '%s\t%s\t%s\n' "$i" "$f" "$k" >> /out/index.txt; ` +
 		`done < /tmp/certlist; tar -cf - -C /out .`)
 
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}}), nil, nil, "")
+		hostConfig, nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("certificate scan sidecar create: %w", err)
 	}

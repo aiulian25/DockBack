@@ -12,6 +12,9 @@ export interface BackupLocation {
   lock_until?: number;
   verified_at?: number;
   verify_ok?: boolean;
+  /** What holds a delta's copy back: a state of the generations under it, and which one. */
+  blocked?: string;
+  blocked_by?: string;
   /** Set on a copy that outlived its backup's deletion: "locked" or "failed", and why. */
   delete_outcome?: string;
   delete_detail?: string;
@@ -64,6 +67,7 @@ export function locations(b: Backup): BackupLocation[] {
       status: copy.status,
       detail: copy.detail,
       immutable: copy.immutable,
+      blocked: copy.blocked,
     }));
     return copies.length ? copies : LOCAL_ONLY;
   }
@@ -78,6 +82,40 @@ export const LOCATION_INCOMPLETE = "incomplete";
 /** A backup is degraded when an intended offsite copy did not fully upload. */
 export function failedCopies(b: Backup): BackupLocation[] {
   return locations(b).filter((l) => l.status === "failed" || l.status === LOCATION_INCOMPLETE);
+}
+
+/** A copy held back only until an earlier generation's own copy arrives: nothing to do. */
+export const BLOCKED_PARENT_WAITING = "parent-waiting";
+
+/** Copies not being sent because of a generation the backup is built on. */
+export function heldBackCopies(b: Backup): BackupLocation[] {
+  return locations(b).filter((l) => !!l.blocked);
+}
+
+/** A held-back copy whose wait ends only when someone acts. */
+export function needsSomeone(l: BackupLocation): boolean {
+  return !!l.blocked && l.blocked !== BLOCKED_PARENT_WAITING;
+}
+
+/** Copies deferred for their destination's upload window and nothing else. */
+export function windowDeferredCopies(b: Backup): BackupLocation[] {
+  return locations(b).filter((l) => l.status === "deferred" && !l.blocked);
+}
+
+const UNFINISHED_STATUSES = ["failed", "deferred", LOCATION_INCOMPLETE];
+
+function finishedOffsite(l: BackupLocation): boolean {
+  return l.kind === "dest" && !UNFINISHED_STATUSES.includes(l.status || "");
+}
+
+/** A finished copy that the last check of it found wrong. Sending it again replaces it. */
+export function failedItsCheck(l: BackupLocation): boolean {
+  return finishedOffsite(l) && l.verify_ok === false;
+}
+
+/** A finished copy nothing is known against: a send has nothing to do for it. */
+export function soundOffsiteCopy(l: BackupLocation): boolean {
+  return finishedOffsite(l) && l.verify_ok !== false;
 }
 
 /** Copies that hold restorable data right now. */

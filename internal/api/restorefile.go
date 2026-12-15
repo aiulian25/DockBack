@@ -96,6 +96,9 @@ func (s *Server) handleRestoreFile(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(ferr, backup.ErrEntryNotFound):
 		errJSON(w, http.StatusBadRequest, "no such file in this backup")
+	case errors.Is(ferr, backup.ErrWithheldMount):
+		s.logSink(id, "WARN", "Single-file restore of "+req.Path+" refused: "+ferr.Error())
+		errJSON(w, http.StatusConflict, ferr.Error())
 	case ferr != nil:
 		s.logSink(id, "ERR", "Single-file restore of "+req.Path+" failed: "+ferr.Error())
 		errJSON(w, http.StatusBadGateway, ferr.Error())

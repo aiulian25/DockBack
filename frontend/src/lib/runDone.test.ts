@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { onRunDone } from "./runDone";
+import { backupRecordOutcome, onRunDone } from "./runDone";
+import { runEndNotice } from "./runNotice";
 
 // A stand-in for EventSource: records listeners and lets a test fire one.
 function fakeES() {
@@ -71,5 +72,32 @@ describe("onRunDone", () => {
     onRunDone(es as unknown as EventSource, "b1", fn);
     es.fire("run.done", { run_id: "b1", outcome: "ok" });
     expect(fn).toHaveBeenCalledWith("ok", "");
+  });
+});
+
+// SO-6: the page that follows a backup through the polled list reads how it ended
+// from its record, and has to say the same as the server's own verdict would.
+describe("how a backup's record says it ended", () => {
+  it("is the outcome the server would have announced", () => {
+    expect(backupRecordOutcome("success")).toBe("ok");
+    expect(backupRecordOutcome("canceled")).toBe("canceled");
+    expect(backupRecordOutcome("failed")).toBe("failed");
+  });
+
+  it("does not announce a backup the operator cancelled as failed", () => {
+    const notice = runEndNotice("Backup of web", "finished", backupRecordOutcome("canceled"), "backup canceled");
+
+    expect(notice).toEqual({ kind: "info", text: "Backup of web was canceled." });
+  });
+
+  it("still announces a failure, with the server's reason", () => {
+    const notice = runEndNotice("Backup of web", "finished", backupRecordOutcome("failed"), "disk full");
+
+    expect(notice).toEqual({ kind: "error", text: "Backup of web failed: disk full." });
+  });
+
+  it("takes a status it does not know for a failure rather than a success", () => {
+    expect(backupRecordOutcome("deleting")).toBe("failed");
+    expect(backupRecordOutcome("")).toBe("failed");
   });
 });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, csrf, StepUpError } from "./api";
+import { api, csrf, ScheduleChangedError, StepUpError, type NamedSchedule } from "./api";
 
 // Override document.cookie with a controlled string so we test the CSRF regex
 // (api.ts) deterministically, independent of jsdom's cookie jar and its
@@ -205,5 +205,55 @@ describe("req() via api.*", () => {
   it("surfaces the server error message on a non-2xx (non-401) response", async () => {
     fetchMock.mockResolvedValue(resp(400, JSON.stringify({ error: "name is required" })));
     await expect(api.logout()).rejects.toThrow("name is required");
+  });
+
+  // SO-2 and SO-4: a draft is created under the id it was given, a saved schedule
+  // is written back with the revision it was listed at, and the server's refusal
+  // of either is told apart from a failure. The API rejects unknown fields, so
+  // neither body may carry what belongs to the other.
+  describe("saving a schedule", () => {
+    const schedule: NamedSchedule = {
+      id: "", name: "Nightly", enabled: true, kind: "daily", time: "03:00", weekday: 0, monthday: 1, cron: "", targets: [],
+    };
+    const sentBody = () => JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+
+    it("creates a draft under the id it was given", async () => {
+      fetchMock.mockResolvedValue(resp(200, JSON.stringify({})));
+
+      await api.addSchedule({ ...schedule, draft_id: "0123456789ab", last_run: 0, next_run: 0 });
+
+      const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect([init.method, path]).toEqual(["POST", "/api/schedules"]);
+      expect(sentBody()).toEqual({ ...schedule, id: "0123456789ab" });
+    });
+
+    it("writes a saved schedule back with the revision it was listed at", async () => {
+      fetchMock.mockResolvedValue(resp(200, JSON.stringify({})));
+      const listed = { ...schedule, id: "0123456789ab", revision: "r1", last_run: 1700000000, next_run: 1700086400 };
+
+      await api.updateSchedule(listed.id, listed);
+
+      const [path, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect([init.method, path]).toEqual(["PUT", "/api/schedules/0123456789ab"]);
+      expect(sentBody()).toEqual({ ...schedule, id: "0123456789ab", revision: "r1" });
+    });
+
+    it("tells a schedule that changed elsewhere from a failed save", async () => {
+      fetchMock.mockResolvedValue(resp(409, JSON.stringify({ error: "this schedule was changed somewhere else", schedule_changed: true })));
+
+      const refusal = await api.updateSchedule("0123456789ab", schedule).catch((failure: unknown) => failure);
+
+      expect(refusal).toBeInstanceOf(ScheduleChangedError);
+      expect((refusal as Error).message).toBe("this schedule was changed somewhere else");
+    });
+
+    it("keeps any other conflict an ordinary failure", async () => {
+      fetchMock.mockResolvedValue(resp(409, JSON.stringify({ error: "a restore is running" })));
+
+      const refusal = await api.updateSchedule("0123456789ab", schedule).catch((failure: unknown) => failure);
+
+      expect(refusal).not.toBeInstanceOf(ScheduleChangedError);
+      expect((refusal as Error).message).toBe("a restore is running");
+    });
   });
 });

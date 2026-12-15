@@ -55,6 +55,10 @@ dockback-recover.py --key @key.txt --in newest-delta.dback --apply-chain ./chain
 
 It walks the parent pointers to the full baseline (checking each link's cryptographic pin), decrypts every generation in order, and writes numbered tars plus an **`APPLY_ORDER.txt`** describing exactly how to extract the baseline and apply each delta over it — including which paths each delta removed. A full backup (or any backup made with the toggle off) is self-contained and needs none of this.
 
+**Copy the whole folder, not only the `.dback` files.** A delta's manifest lists the paths to remove before the delta is laid over the generation before it, and the manifest lies beside the archive where anyone who can write to the destination can change it. So the script follows a chain only when every manifest in the folder is one DockBack wrote under your key: a readable `…dback.manifest.json` counts only with its signature beside it, `…dback.manifest.json.sig`, and a sealed `…dback.manifest.json.enc` only when your key opens it. If one is not, the script stops, names the file and writes nothing. Each generation can still be recovered by itself without `--apply-chain`, which removes nothing.
+
+Each delta's paths to remove are written to a `….removed.list` file, one path after another and each ended by a NUL byte, so a file name that holds a line break stays one path. `APPLY_ORDER.txt` shows the command that reads the list as text first. A path that is absolute or climbs out of the folder being restored is left out of the list, and the script says how many were.
+
 ## How it protects you
 
 - **Authenticated decryption.** Every 1 MiB frame is AES-256-GCM. A wrong key, a corrupt archive, or a tampered byte fails the authentication tag and the script exits non-zero **without writing partial or garbage output** — it never hands you plausible-looking wrong data.

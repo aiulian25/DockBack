@@ -14,8 +14,8 @@ import (
 )
 
 // Sidecar helpers for incremental volume backups (F61). All run in the SAME tiny
-// Alpine sidecar attached with `--volumes-from target` that the full-volume tar
-// already uses (PLAN §2.12), so they work even for distroless app containers that
+// Alpine sidecar, given the target's mounts (helpermounts.go), that the full-volume
+// tar already uses (PLAN §2.12), so they work even for distroless app containers that
 // lack `find`/`stat`/`tar` themselves, and inherit the same isolation boundary.
 
 // MaxIndexBytes caps the file-index listing captured from a sidecar so a
@@ -24,7 +24,7 @@ import (
 // volume, and a hard stop rather than an OOM.
 const MaxIndexBytes = 512 << 20
 
-// CaptureSidecarRO runs cmd in a read-only sidecar (`--volumes-from target:ro`)
+// CaptureSidecarRO runs cmd in a sidecar given the target's mounts read-only
 // and returns its stdout, bounded by MaxIndexBytes. Used to build the volume file
 // index for an incremental backup (F61) via an inventory command. Read-only: it can never
 // mutate the target's data.
@@ -88,9 +88,13 @@ func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
+	hostConfig, err := attachedHostConfig(ctx, c, targetID, heldAsTheContainerHoldsThem)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, User: user, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID}, AutoRemove: false}),
+		hostConfig,
 		nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("write-test sidecar create: %w", err)
@@ -125,9 +129,13 @@ func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cm
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}, AutoRemove: false}),
+		hostConfig,
 		nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("index sidecar create: %w", err)
@@ -191,13 +199,17 @@ func tarFromList(ctx context.Context, c *client.Client, targetID string, relPath
 	// cat the stdin list to a temp file, then tar strictly from that list. Using a
 	// file (not `-T -`) sidesteps BusyBox tar stdin-list quirks.
 	sh := "cat > /tmp/dback-inc.list && tar -cf - -C /" + tarFlags + " -T /tmp/dback-inc.list"
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", sh},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
 			Labels: sidecarLabels(),
 		},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}, AutoRemove: false}),
+		hostConfig,
 		nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("delta sidecar create: %w", err)

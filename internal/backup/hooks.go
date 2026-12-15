@@ -231,8 +231,9 @@ const hookCleanupTimeout = 5 * time.Minute
 // Armed before the first pre-hook runs, because a hook that changed state and then
 // exited nonzero still needs undoing, and released once, as soon as the capture is
 // done: an application held in maintenance through compression and upload is down
-// for far longer than the copy needed. Journaled, so a process that dies inside the
-// window has its post-hooks run at the next start.
+// for far longer than the copy needed. Journaled before anything runs, so a process
+// that dies inside the window has its post-hooks run at the next start, and a
+// window whose post-hooks failed stays on record until it is closed (DBC-003).
 type hookBracket struct {
 	e                                *Engine
 	cli                              *client.Client
@@ -241,6 +242,9 @@ type hookBracket struct {
 	pre, post                        []Hook
 	exec                             func(ctx context.Context, h Hook) error
 	armed, released, presetPreFailed bool
+	// leaveContainer ends this run's use of the container, which is what keeps the
+	// retry loop from settling an older row on it in the middle of a capture.
+	leaveContainer func()
 }
 
 func (e *Engine) newHookBracket(cli *client.Client, nodeID, containerID, name, image, opID string, pre, post []Hook) *hookBracket {
@@ -250,22 +254,40 @@ func (e *Engine) newHookBracket(cli *client.Client, nodeID, containerID, name, i
 			_, err := dockercli.ExecHook(ctx, cli, containerID, h.Cmd, h.User, h.WorkDir)
 			return err
 		},
+		leaveContainer: func() {},
 	}
 }
 
 func (b *hookBracket) journalID() string { return holdRowID(b.opID, holdKindHooks+":"+b.containerID) }
 
-// runPre runs the pre-hooks, stopping at the first that fails for real. The release
+// onlyPresets reports whether every hook is one of DockBack's own, which are
+// written to be safe to run twice. An operator's command makes no such promise.
+func onlyPresets(hooks []Hook) bool {
+	for _, h := range hooks {
+		if !h.preset {
+			return false
+		}
+	}
+	return true
+}
+
+// runPre runs the pre-hooks, stopping at the first that fails for real. None runs
+// unless the window is on record first: a hook that put an application into
+// maintenance could not be undone after a restart nothing remembers. The release
 // is armed from before the first one, whatever happens here.
 func (b *hookBracket) runPre(ctx context.Context) error {
+	b.leaveContainer = b.e.useContainer(b.nodeID, b.containerID)
 	if len(b.pre) == 0 {
 		return nil
 	}
-	b.armed = true
-	_ = b.e.Store.AddWorkloadHold(store.WorkloadHold{
-		ID: b.journalID(), NodeID: b.nodeID, ContainerID: b.containerID, Name: b.name,
+	err := b.e.journalHold(store.WorkloadHold{
+		ID: b.journalID(), NodeID: b.nodeID, ContainerID: b.containerID, OpID: b.opID, Name: b.name,
 		Kind: holdKindHooks, State: holdStateAcquired, Detail: b.image, CreatedAt: time.Now().Unix(),
 	})
+	if err != nil {
+		return fmt.Errorf("no hook was run, because nothing would remember to undo it: %w", err)
+	}
+	b.armed = true
 	for _, h := range b.pre {
 		b.e.logf(b.opID, "INFO", "pre-hook: %s", strings.Join(h.Cmd, " "))
 		err := b.exec(ctx, h)
@@ -281,14 +303,33 @@ func (b *hookBracket) runPre(ctx context.Context) error {
 	return nil
 }
 
-// release runs the post-hooks once, on its own context. A failure does not fail a
-// backup that captured its data, but somebody has to hear about an application
-// that may still be in maintenance.
+// release closes the window once. A failure does not fail a backup that captured
+// its data, but the window then stays on record: the application may still be in
+// maintenance, and the row is what brings the retry loop or somebody back to it.
 func (b *hookBracket) release() {
-	if !b.armed || b.released {
+	if b.released {
 		return
 	}
 	b.released = true
+	defer b.leaveContainer()
+	if !b.armed {
+		return
+	}
+	rowID := b.journalID()
+	defer b.e.disownHold(rowID)
+	result := b.closeWindow(rowID, true)
+	b.e.recordSettlement(store.WorkloadHold{ID: rowID, Name: b.name}, result, time.Now())
+	b.e.supersedeEarlierWindows(b.nodeID, b.containerID, rowID)
+}
+
+// closeWindow runs the post-hooks on their own context and says what became of the
+// window. The row is marked first, so a process that dies from here on is known to
+// have started them. announce says whether a failure is news: it is the first
+// time, and after that the row carries it.
+func (b *hookBracket) closeWindow(rowID string, announce bool) holdSettlement {
+	if err := b.e.Store.SetWorkloadHoldState(rowID, holdStateReleasing); err != nil {
+		b.e.logf(b.opID, "WARN", "Could not record that the post-hooks are starting (%v) — a restart from here would run them again", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookCleanupTimeout)
 	defer cancel()
 	var failed []string
@@ -303,11 +344,18 @@ func (b *hookBracket) release() {
 			failed = append(failed, fmt.Sprintf("%s: %v", strings.Join(h.Cmd, " "), err))
 		}
 	}
-	_ = b.e.Store.DeleteWorkloadHold(b.journalID())
-	if len(failed) > 0 {
+	if len(failed) == 0 {
+		return settledHold()
+	}
+	if announce {
 		b.e.notify(notify.KindBackupFailed, "Post-backup hook failed: "+b.name,
 			fmt.Sprintf("A hook that ends %s's backup window failed, so it may still be in the state its pre-hook left it in, such as maintenance mode. Check it. %s", b.name, strings.Join(failed, "; ")))
 	}
+	outcome := "a post-hook failed, so it may still be in the state its pre-hook left it in, such as maintenance mode: " + strings.Join(failed, "; ")
+	if onlyPresets(b.post) {
+		return tryAgain(outcome)
+	}
+	return waitsForOperator(outcome)
 }
 
 // runHook executes one hook, honoring its Ignore flag.

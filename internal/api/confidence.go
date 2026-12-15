@@ -336,7 +336,7 @@ func summarizeListRow(b *store.Backup, man *backup.Manifest, locs []backup.Locat
 		if l.Kind != "dest" && l.Kind != "local" {
 			continue
 		}
-		sum.Copies = append(sum.Copies, store.BackupCopy{Name: l.Name, Type: l.Type, Status: l.Status, Detail: l.Detail, Immutable: l.Immutable})
+		sum.Copies = append(sum.Copies, store.BackupCopy{Name: l.Name, Type: l.Type, Status: l.Status, Detail: l.Detail, Immutable: l.Immutable, Blocked: l.Blocked})
 	}
 	b.Summary = sum
 	b.ManifestJSON, b.VerificationJSON, b.LocationsJSON = "", "", ""

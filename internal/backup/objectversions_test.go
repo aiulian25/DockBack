@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,11 +25,19 @@ import (
 const versionedBucket = "backups"
 
 // objectVersion is one stored version of a key: its bytes, or a delete marker.
+// sequence orders every entry the bucket ever took: a later one is newer.
 type objectVersion struct {
 	id          string
 	data        []byte
 	marker      bool
 	retainUntil time.Time
+	sequence    int
+}
+
+// s3Refusal is an error the fake answers a request with.
+type s3Refusal struct {
+	status int
+	code   string
 }
 
 // versionedS3 is a bucket with versioning and Object Lock, as S3 has them: a
@@ -41,6 +50,8 @@ type versionedS3 struct {
 	versions map[string][]objectVersion
 	uploads  map[string][]byte
 	retain   map[string]time.Time
+	// versionListing, when set, is what a version listing is refused with.
+	versionListing s3Refusal
 }
 
 func newVersionedS3(t *testing.T) *versionedS3 {
@@ -65,8 +76,103 @@ func retainUntilOf(r *http.Request) time.Time {
 func (f *versionedS3) store(key string, data []byte, until time.Time) string {
 	f.next++
 	id := "v" + strconv.Itoa(f.next)
-	f.versions[key] = append(f.versions[key], objectVersion{id: id, data: data, retainUntil: until})
+	f.versions[key] = append(f.versions[key], objectVersion{id: id, data: data, retainUntil: until, sequence: f.next})
 	return id
+}
+
+// fixtureEpoch is when the fake's first entry was written.
+var fixtureEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func listedAt(entry objectVersion) string {
+	return fixtureEpoch.Add(time.Duration(entry.sequence) * time.Second).Format(time.RFC3339)
+}
+
+// keysUnder names every key the bucket has an entry for under prefix, in order.
+func (f *versionedS3) keysUnder(prefix string) []string {
+	var keys []string
+	for key, entries := range f.versions {
+		if strings.HasPrefix(key, prefix) && len(entries) > 0 {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// listCurrent answers a listing by key: only what a read by key finds.
+func (f *versionedS3) listCurrent(w http.ResponseWriter, prefix string) {
+	w.Header().Set("Content-Type", "application/xml")
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>%s</Name><IsTruncated>false</IsTruncated>`, versionedBucket)
+	for _, key := range f.keysUnder(prefix) {
+		current, _ := f.find(key, "")
+		if current.marker {
+			continue
+		}
+		fmt.Fprintf(w, `<Contents><Key>%s</Key><LastModified>%s</LastModified><Size>%d</Size></Contents>`, key, listedAt(current), len(current.data))
+	}
+	fmt.Fprint(w, `</ListBucketResult>`)
+}
+
+func listingElement(entry objectVersion) string {
+	if entry.marker {
+		return "DeleteMarker"
+	}
+	return "Version"
+}
+
+// listVersions answers a version listing: every version and delete marker, a
+// key's newest first, as S3 orders them.
+func (f *versionedS3) listVersions(w http.ResponseWriter, prefix string) {
+	if f.versionListing.code != "" {
+		s3Error(w, f.versionListing.status, f.versionListing.code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult><Name>%s</Name><IsTruncated>false</IsTruncated>`, versionedBucket)
+	for _, key := range f.keysUnder(prefix) {
+		entries := f.versions[key]
+		for index := len(entries) - 1; index >= 0; index-- {
+			entry := entries[index]
+			element := listingElement(entry)
+			fmt.Fprintf(w, `<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest><LastModified>%s</LastModified><Size>%d</Size></%s>`,
+				element, key, entry.id, index == len(entries)-1, listedAt(entry), len(entry.data), element)
+		}
+	}
+	fmt.Fprint(w, `</ListVersionsResult>`)
+}
+
+// refuseVersionListings makes the bucket answer every version listing with an error.
+func (f *versionedS3) refuseVersionListings(status int, code string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.versionListing = s3Refusal{status: status, code: code}
+}
+
+// storedBeforeVersioning makes the bucket hold key's newest object the way S3
+// holds one written before the bucket kept versions: under the null version id.
+func (f *versionedS3) storedBeforeVersioning(t *testing.T, key string) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entries := f.versions[key]
+	if len(entries) == 0 {
+		t.Fatalf("the fixture's bucket holds nothing at %s", key)
+	}
+	entries[len(entries)-1].id = storage.NullVersionID
+}
+
+// storedVersionIDs names the versions the bucket stores for key, oldest first,
+// delete markers aside.
+func (f *versionedS3) storedVersionIDs(key string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ids []string
+	for _, entry := range f.versions[key] {
+		if !entry.marker {
+			ids = append(ids, entry.id)
+		}
+	}
+	return ids
 }
 
 func (f *versionedS3) find(key, versionID string) (objectVersion, bool) {
@@ -127,9 +233,13 @@ func (f *versionedS3) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodDelete:
 		f.next++
-		f.versions[key] = append(f.versions[key], objectVersion{id: "m" + strconv.Itoa(f.next), marker: true})
+		f.versions[key] = append(f.versions[key], objectVersion{id: "m" + strconv.Itoa(f.next), marker: true, sequence: f.next})
 		w.Header().Set("x-amz-delete-marker", "true")
 		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && key == "" && q.Has("versions"):
+		f.listVersions(w, q.Get("prefix"))
+	case r.Method == http.MethodGet && key == "" && q.Has("list-type"):
+		f.listCurrent(w, q.Get("prefix"))
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:
 		v, ok := f.find(key, q.Get("versionId"))
 		if !ok || v.marker {
@@ -358,7 +468,7 @@ func TestAMirroredCopyRecordsItsVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := e.MirrorExisting(ctx, b.ID, []string{"d-s3"}, true); err != nil {
+	if _, err := e.MirrorExisting(ctx, b.ID, []string{"d-s3"}, true); err != nil {
 		t.Fatal(err)
 	}
 

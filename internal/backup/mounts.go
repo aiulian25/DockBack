@@ -799,6 +799,7 @@ func (e *Engine) logPartialSkips(id string, skipped []SkippedMount) {
 func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp types.ContainerJSON, opts Options, id, dumpedDataDir string) ([]string, []VolumeRef, []SkippedMount) {
 	name := strings.TrimPrefix(insp.Name, "/")
 	cands := candidateMounts(insp.Mounts)
+	e.sayWhatTheSelectionNoLongerHolds(id, opts, name, insp.Mounts)
 	if len(cands) == 0 {
 		return nil, nil, nil
 	}

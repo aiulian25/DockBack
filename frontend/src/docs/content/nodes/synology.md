@@ -25,6 +25,8 @@ services:
       EXEC: 1
       VERSION: 1
       INFO: 1
+      EVENTS: 1
+      PING: 1
       POST: 1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro

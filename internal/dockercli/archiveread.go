@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/docker/docker/client"
@@ -72,15 +73,25 @@ func SidecarStartRefused(err error) bool {
 // members go past — dropping them is not cosmetic: an embedded database's live
 // data directory that ships anyway lands beside the logical dump that supersedes
 // it, and a restore lays the torn copy down and starts the application on it.
+//
+// The daemon's archive of a path walks into every mount of the container that
+// lies inside that path. A helper is never given the Docker socket or a folder
+// it lies in (helpermounts.go), so its walk finds such a mount empty. Here the
+// places where the container mounts one are left out like the exclusions.
 func TarViaArchiveAPI(ctx context.Context, c *client.Client, containerID string, paths, excludes []string) (io.ReadCloser, error) {
 	if len(paths) == 0 {
 		return io.NopCloser(strings.NewReader("")), nil
 	}
+	withheld, err := withheldDestinations(ctx, c, containerID)
+	if err != nil {
+		return nil, err
+	}
+	leftOut := slices.Concat(excludes, withheld)
 	pr, pw := io.Pipe()
 	go func() {
 		tw := tar.NewWriter(pw)
 		for _, p := range paths {
-			if err := copyArchivePath(ctx, c, containerID, p, excludes, tw); err != nil {
+			if err := copyArchivePath(ctx, c, containerID, p, leftOut, tw); err != nil {
 				_ = tw.Close()
 				pw.CloseWithError(err)
 				return

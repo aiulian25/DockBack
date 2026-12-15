@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"regexp"
@@ -60,16 +61,35 @@ func resolveExecutionID(proposed string) string {
 	return hex.EncodeToString(raw)
 }
 
+// Why a restore that was asked for was refused before it was registered.
+const (
+	restoreRefusedStopping  = "DockBack is stopping"
+	restoreRefusedDuplicate = "another restore under the same id is already running"
+)
+
+// refuseRestoreRun says in the run's log why a restore did not start.
+func (s *Server) refuseRestoreRun(id, label, why string) {
+	s.logSink(id, "ERR", fmt.Sprintf("Restore of %s did not start: %s", label, why))
+}
+
 // beginRestoreRun registers a cancelable restore under id and returns its
-// context plus a finish func the caller MUST defer. ok=false when a restore
+// context plus a finish func the caller MUST defer. ok=false when the restore did
+// not start, and the run's log then says why: DockBack is stopping, a restore
 // with that id is already registered (the stack/container locks normally
-// prevent this; this is the last-resort guard). A restore writes a safety
-// snapshot outside the job queue, so it is counted for key rotation, waiting
-// first while a rotation is under way (beginOutsideQueueRun). proposedExecutionID may
-// be empty. The run is recorded, and a run that ends without reporting an outcome is
-// recorded as interrupted when finish runs.
+// prevent this; this is the last-resort guard), or the run was stopped while it
+// waited for a key rotation. A restore writes a safety snapshot outside the job
+// queue, so it is counted for key rotation, waiting first while a rotation is
+// under way (beginOutsideQueueRun). proposedExecutionID may be empty. The run is
+// recorded, and a run that ends without reporting an outcome is recorded as
+// interrupted when finish runs.
+//
+// The restore is owned work from here until finish has done everything else
+// (DBC-009): refusing and counting are one step, so a restore cannot start in
+// the moment after shutdown found nothing running.
 func (s *Server) beginRestoreRun(parent context.Context, id, label, nodeID string, timeout time.Duration, proposedExecutionID string) (context.Context, func(), bool) {
-	if s.isStopping() {
+	endOp, admitted := s.admitWork()
+	if !admitted {
+		s.refuseRestoreRun(id, label, restoreRefusedStopping)
 		return nil, nil, false
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
@@ -82,6 +102,8 @@ func (s *Server) beginRestoreRun(parent context.Context, id, label, nodeID strin
 		s.restoreMu.Unlock()
 		stopWithProcess()
 		cancel()
+		s.refuseRestoreRun(id, label, restoreRefusedDuplicate)
+		endOp()
 		return nil, nil, false
 	}
 	executionID := resolveExecutionID(proposedExecutionID)
@@ -90,19 +112,29 @@ func (s *Server) beginRestoreRun(parent context.Context, id, label, nodeID strin
 	if err := s.store.BeginRestoreExecution(executionID, id, label); err != nil {
 		log.Printf("restore %s: could not record its start: %v", id, err)
 	}
-	endRun := s.beginOutsideQueueRun(id)
-
-	return ctx, func() {
-		s.finishUnreportedExecution(id, executionID)
+	deregister := func() {
 		stopWithProcess()
-		endRun()
 		s.restoreMu.Lock()
 		delete(s.restores, id)
 		s.restoreMu.Unlock()
 		cancel()
+	}
+	endRun, started := s.beginOutsideQueueRun(ctx, id)
+	if !started {
+		s.restoreOutcome(id, errors.New(stoppedWaitingForRotation), "")
+		deregister()
+		endOp()
+		return nil, nil, false
+	}
+
+	return ctx, func() {
+		s.finishUnreportedExecution(id, executionID)
+		endRun()
+		deregister()
 		// #40: deregistered first, so the refresh this node is owed sees a node
 		// that is no longer busy.
 		s.refreshAfterStreaming(nodeID)
+		endOp()
 	}, true
 }
 

@@ -164,7 +164,7 @@ func (s *Server) handleBackupStack(w http.ResponseWriter, r *http.Request) {
 			// compression/pause-mode (validated above) overlay them per run.
 			// F83: non-owners of a shared bind get a one-run selection without it.
 			return applyDedup(s.stackServiceBackupOptions(id, cid, name, dests, req.Compression, pauseMode), name)
-		}) {
+		}, nil) {
 			errJSON(w, http.StatusConflict, "a backup or restore of this stack is already in progress — try again once it finishes")
 			return
 		}
@@ -254,36 +254,67 @@ func stackBackupVerdict(total int, missed []string) (level, outcome, message str
 	return "ERR", runOutcomeFailed, fmt.Sprintf("Stack backup failed for %d of %d service(s): %s — each one's own backup log says why", len(missed), total, strings.Join(missed, ", "))
 }
 
+// snapshotStoppedWaiting is how an app-consistent snapshot ends when it is stopped
+// before the key rotation it was waiting for is over.
+const snapshotStoppedWaiting = "App-consistent snapshot did not start: " + stoppedWaitingForRotation
+
 // startConsistentStackBackup takes the stack-exclusive lock and runs the
 // app-consistent snapshot in the background. Returns false when the lock is
-// already held — the caller decides how to say so.
+// already held, or DockBack is stopping — the caller decides how to say so.
+//
+// The snapshot is admitted as owned work here, before the caller answers its
+// request, and its count ends after the lock is released (DBC-009).
 //
 // F220: factored out of handleBackupStack so "Protect this stack" starts exactly
 // the same run the Backup Stack button does. Two code paths that both quiesce a
 // live application under one window is precisely where a divergence would be
 // expensive and invisible.
-func (s *Server) startConsistentStackBackup(nodeID, project string, dests []string, pauseMode string, perService func(cid, name string) backup.Options) bool {
+//
+// whenOver, when given, is told once the run is over, before the stack's lock is
+// released and inside the run's count (DBC-011). cutShort means DockBack stopping
+// ended a run that had not succeeded: unlike a queued backup, this run is in no
+// queue that would bring it back at the next start, so whoever owes it has to.
+func (s *Server) startConsistentStackBackup(nodeID, project string, dests []string, pauseMode string, perService func(cid, name string) backup.Options, whenOver func(cutShort bool)) bool {
+	endOp, admitted := s.admitWork()
+	if !admitted {
+		return false
+	}
 	lockKey := stackKey(nodeID, project, "")
 	if !s.locks.acquireRestore(lockKey) {
+		endOp()
 		return false
 	}
 	s.logSink("stack:"+project, "INFO", "Starting app-consistent snapshot of the stack")
 	tagged, forget := s.tagStackServices(nodeID, perService)
 	go func() {
+		defer endOp()
 		defer guardPanic("stack consistent backup", "stack:"+project, func() {
 			s.logSink("stack:"+project, "ERR", "App-consistent snapshot failed: internal error (panic)")
 		})
 		defer s.releaseRestoreAndDispatch(lockKey)
 		defer forget()
-		end := s.beginOutsideQueueRun("stack:" + project)
-		defer end()
+		cutShort := false
+		defer func() {
+			if whenOver != nil {
+				whenOver(cutShort)
+			}
+		}()
 		ctx, cancel := context.WithTimeout(s.rootContext(), 6*time.Hour)
 		defer cancel()
+		endRun, started := s.beginOutsideQueueRun(ctx, "stack:"+project)
+		if !started {
+			cutShort = s.isStopping()
+			s.logSink("stack:"+project, "ERR", snapshotStoppedWaiting)
+			s.publishRunDone("stack:"+project, runOutcomeFailed, snapshotStoppedWaiting)
+			return
+		}
+		defer endRun()
 		err := s.engine.BackupStackConsistent(ctx, nodeID, project, backup.Options{
 			NodeID: nodeID, Compression: "balanced",
 			Destinations: dests, DestinationsExplicit: true, PauseMode: pauseMode,
 		}, tagged)
 		if err != nil {
+			cutShort = s.isStopping()
 			s.logSink("stack:"+project, "ERR", "App-consistent snapshot: "+err.Error())
 			s.publishRunDone("stack:"+project, runOutcomeFailed, err.Error())
 			return
@@ -1138,7 +1169,6 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		runID := "stack:" + project
 		ctx, finish, ok := s.beginRestoreRun(context.Background(), runID, "stack "+project, targetID, 3*time.Hour, "")
 		if !ok {
-			s.logSink(runID, "ERR", "Stack restore failed: another restore of this stack is already running")
 			return
 		}
 		defer finish()

@@ -121,6 +121,63 @@ func TestClientIPWalksTheForwardedChainFromTheRight(t *testing.T) {
 	}
 }
 
+// A proxy may leave the caller's X-Forwarded-For line where it is and add its own
+// after it, as HAProxy's `option forwardfor` does. The first line alone is then
+// what the caller sent, and a caller that sent one chose its own address (SP-1).
+func TestClientIPReadsEveryForwardedForLine(t *testing.T) {
+	const (
+		proxyHost     = "172.20.0.1"
+		proxyPeer     = proxyHost + ":5"
+		caller        = "203.0.113.7"
+		claimed       = "198.51.100.200"
+		proxyBefore   = "172.20.0.2"
+		realIPClaimed = "198.51.100.201"
+	)
+	s := &Server{cfg: &config.Config{TrustProxy: true, TrustedProxies: []*net.IPNet{cidr("172.16.0.0/12")}}}
+	throughProxy := func(name string, lines ...string) *http.Request {
+		r := reqFrom(proxyPeer)
+		for _, line := range lines {
+			r.Header.Add(name, line)
+		}
+		return r
+	}
+
+	cases := []struct {
+		what  string
+		lines []string
+		want  string
+	}{
+		{"the caller's line, then the proxy's", []string{claimed, caller}, caller},
+		{"the caller's line holds a chain of its own", []string{claimed + ", " + proxyBefore, caller}, caller},
+		{"two proxies of ours, each adding a line", []string{claimed, caller, proxyBefore}, caller},
+		{"one line, as a proxy that extends it sends", []string{claimed + ", " + caller}, caller},
+		{"the proxy's line alone", []string{caller}, caller},
+	}
+	for _, c := range cases {
+		if got := s.clientIP(throughProxy(forwardedForHeader, c.lines...)); got != c.want {
+			t.Errorf("%s: recorded as %s, want %s", c.what, got, c.want)
+		}
+	}
+
+	legacy := &Server{cfg: &config.Config{TrustProxy: true}}
+	if got := legacy.clientIP(throughProxy(forwardedForHeader, claimed, caller)); got != caller {
+		t.Errorf("with no list of proxies the last line is still the proxy's: recorded as %s, want %s", got, caller)
+	}
+
+	// X-Real-IP is only read when the chain names nobody: here it holds a proxy alone.
+	realIP := func(lines ...string) *http.Request {
+		r := throughProxy(realIPHeader, lines...)
+		r.Header.Set(forwardedForHeader, proxyBefore)
+		return r
+	}
+	if got := s.clientIP(realIP(realIPClaimed, caller)); got != caller {
+		t.Errorf("the last X-Real-IP line is the proxy's: recorded as %s, want %s", got, caller)
+	}
+	if got := s.clientIP(realIP("not-an-address")); got != proxyHost {
+		t.Errorf("an X-Real-IP that is no address must fall back to the peer, got %s", got)
+	}
+}
+
 // proxyPeerAddr is where a reverse proxy on the same Docker network connects from.
 // httptest's default peer is a public test address, which is never taken for a proxy.
 const proxyPeerAddr = "172.20.0.1:40000"

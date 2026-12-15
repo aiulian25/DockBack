@@ -46,6 +46,7 @@ Before anything is written, DockBack asks you to confirm, naming the container a
 - It takes the **same exclusive lock a full restore takes**, so it can never run while a backup or restore of that stack is in flight (you'll get a clear "already in progress" message).
 - Every write-back is **recorded in the audit log** with the path, the container and who did it.
 - Standalone **volume backups** have no container path to write back to, so the action isn't offered for them — restore the volume instead.
+- A file that lies where the container mounts the **Docker socket, or a folder that holds it** (the machine's root, `/var`, `/var/run` or `/run`), is refused: that folder is the machine's, and DockBack writes nothing there.
 
 > The file is written into the container's **mounted volumes**, which is the same data the backup captured. If the application caches the file in memory, restart the container for it to be re-read.
 

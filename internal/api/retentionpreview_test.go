@@ -48,14 +48,21 @@ func previewServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.engine.Storage = local
+	s.engine.Storage = holdingAnotherBackup(t, local)
 	return s
 }
 
 // mkRetentionRow stores a backup of "app"; age is in days, so a bigger age is older.
 func mkRetentionRow(t *testing.T, s *Server, id, verified, parent string, age int) {
 	t.Helper()
-	man, err := json.Marshal(backup.Manifest{BackupID: id, TargetName: "app", Parent: parent})
+	mkRetentionRowWithManifest(t, s, id, verified, age, backup.Manifest{Parent: parent})
+}
+
+// mkRetentionRowWithManifest does the same for a backup whose manifest says what it holds.
+func mkRetentionRowWithManifest(t *testing.T, s *Server, id, verified string, age int, manifest backup.Manifest) {
+	t.Helper()
+	manifest.BackupID, manifest.TargetName = id, "app"
+	man, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +73,31 @@ func mkRetentionRow(t *testing.T, s *Server, id, verified, parent string, age in
 	}
 	if err := s.store.UpdateBackup(b); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A verified backup that left a mount out cannot retire the last one that held it
+// (DBC-001), and the preview has to say that is why the older one stays.
+func TestRetentionPreviewKeepsTheLastCompleteBackupAndSaysWhy(t *testing.T) {
+	s := previewServer(t)
+	if err := s.store.SetSetting("retention.generations", "1"); err != nil {
+		t.Fatal(err)
+	}
+	mkRetentionRowWithManifest(t, s, "complete", "verified", 2, backup.Manifest{
+		Volumes: []backup.VolumeRef{{Destination: "/data"}}})
+	mkRetentionRowWithManifest(t, s, "partial", "verified", 1, backup.Manifest{
+		SkippedMounts: []backup.SkippedMount{{Destination: "/data", Reason: "left out"}}})
+
+	items := retentionPreview(t, s)
+
+	if got := items["complete"]; got.Action != "keep" || got.Reason != backup.RetainedLastComplete {
+		t.Errorf("the last complete backup should be kept and say why: %+v", got)
+	}
+
+	s.engine.PruneAll(context.Background())
+
+	if _, err := s.store.GetBackup("complete"); err != nil {
+		t.Errorf("the sweep deleted the backup the preview promised to keep: %v", err)
 	}
 }
 

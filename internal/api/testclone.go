@@ -34,6 +34,17 @@ func isTestClone(c *dockercli.Container) bool {
 	return ok
 }
 
+// madeByDockBack reports whether a discovered container is one DockBack made
+// for its own use and will remove: a test clone, or a short-lived helper. What
+// holds for a test clone holds for a helper, which is gone within seconds: it is
+// nobody's workload to back up, or to report as unprotected.
+func madeByDockBack(c *dockercli.Container) bool {
+	if c == nil {
+		return false
+	}
+	return c.Helper || isTestClone(c)
+}
+
 // defaultTestCloneTTLHours is how long a test clone lives unless configured
 // otherwise. A day: long enough to come back to it tomorrow morning, short
 // enough that forgetting costs one day of disk rather than a quarter.

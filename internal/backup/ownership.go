@@ -101,21 +101,45 @@ func ParseOwnership(spec string) (uid, gid int, ok bool) {
 	return uid, gid, true
 }
 
+// rootOwner is how a folder that belongs to root reads, which is how one Docker
+// has just made always reads.
+const rootOwner = "0:0"
+
 // HostFileOwner is the "uid:gid" a reconstructed stack folder should belong to
-// when DockBack has just created its parent (F230).
+// when Docker has just created it (F230).
 //
 // Preference order, most explicit first: the operator's pinned restore
-// ownership for this container (F184), then the ids the container's own
-// user-mapping variables declare (PUID/PGID and friends), then nothing — in
-// which case the writer keeps matching the parent, whatever it is.
+// ownership for this container (F184), then the owner the folder itself had
+// when the backup captured it, then the ids the container's own user-mapping
+// variables declare (PUID/PGID and friends), then nothing — in which case the
+// folder stays as Docker made it, root's.
 //
 // Never guesses a non-root id out of thin air: "" means "no better answer than
-// the parent", and the caller treats it as such. Pure, so the precedence is
-// unit-testable.
-func HostFileOwner(pinnedUID, pinnedGID int, pinned bool, env []string) string {
+// the folder's own", and the caller treats it as such. A recorded or declared
+// root is no answer either. Pure, so the precedence is unit-testable.
+func HostFileOwner(pinnedUID, pinnedGID int, pinned bool, recorded string, env []string) string {
+	if owner := pinnedOrRecordedOwner(pinnedUID, pinnedGID, pinned, recorded); owner != "" {
+		return owner
+	}
+	return declaredOwner(env)
+}
+
+// pinnedOrRecordedOwner is the first two answers of HostFileOwner: the ones a
+// restore has without reading a container.
+func pinnedOrRecordedOwner(pinnedUID, pinnedGID int, pinned bool, recorded string) string {
 	if pinned {
 		return fmt.Sprintf("%d:%d", pinnedUID, pinnedGID)
 	}
+	if uid, gid, ok := ParseOwnership(recorded); ok && (uid != 0 || gid != 0) {
+		return fmt.Sprintf("%d:%d", uid, gid)
+	}
+	return ""
+}
+
+// declaredOwner is the third answer of HostFileOwner: the ids a container's
+// environment declares. The values declare them, so a list of the variables'
+// names alone, such as a manifest's ContainerEnvKeys, declares none.
+func declaredOwner(env []string) string {
 	if uid, gid, _, ok := dockercli.RunAsIDs(env); ok && (uid != 0 || gid != 0) {
 		return fmt.Sprintf("%d:%d", uid, gid)
 	}

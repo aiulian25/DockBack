@@ -39,6 +39,7 @@ Your password still works, so a lost phone doesn't lock you out. Remove that pho
 
 - **Only public keys are stored**, together with a sign counter the authenticator updates on every use.
 - **Every challenge works once**, within five minutes, and only for what it was made for: a sign-in challenge can't add a passkey, and the reverse.
+- **A request that is waiting is never dropped to make room.** Sign-ins and passkeys being added are counted apart, so requests nobody answers on the sign-in page can't end the passkey you are adding. Each address can have 10 sign-ins waiting and each account 10 passkeys being added; past that, a new request is refused with how long to wait, and the earlier ones still work. Your password signs in throughout.
 - **A refused passkey counts against the same lockout as a wrong password** and raises the same alerts.
 - **Everything is in the audit trail:** sign-ins (`login.ok` with `method=passkey`), refusals, and passkeys added, renamed or removed.
 - **A passkey made for another address** (after you change `DOCKBACK_PUBLIC_URL`) is listed with a note. Browsers won't offer it at the new address, so add a new one there.

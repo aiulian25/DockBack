@@ -1,0 +1,10 @@
+{
+  "name": "dockback-journeys",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The browser journeys of scripts/failure-matrix.sh operations. The driver is pinned to the browser image scripts/e2e.sh runs them in.",
+  "dependencies": {
+    "playwright-core": "1.66.0"
+  }
+}

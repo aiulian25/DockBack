@@ -55,6 +55,13 @@ const sidecarLabelKey = "com.dockback.sidecar"
 
 func sidecarLabels() map[string]string { return map[string]string{sidecarLabelKey: "1"} }
 
+// carriesSidecarLabel reports whether a container with these labels is one of
+// DockBack's own helpers.
+func carriesSidecarLabel(labels map[string]string) bool {
+	_, marked := labels[sidecarLabelKey]
+	return marked
+}
+
 // Helper containers get nothing they do not need (SEC-002). They copy, list and
 // fix up files in mounts and stream the result back over the Docker connection, so
 // they have no use for a network, for new privileges, or for most of what root in a
@@ -80,30 +87,94 @@ func confineHelper(hostConfig *container.HostConfig) *container.HostConfig {
 	return hostConfig
 }
 
-// RemoveOrphanSidecars force-removes leftover DockBack sidecar containers that
-// are no longer running (created/exited/dead) on the given node — defense in
-// depth so a sidecar whose explicit removal failed (network blip, app restart
-// mid-run, proxy hiccup) can't pile up (PLAN §2.12/§9.10). Running sidecars are
-// deliberately left alone so a concurrent backup isn't disturbed. Returns the
-// number removed.
+// confineLooker is confineHelper for a helper that only looks at what it is
+// given (hostlook.go): it does no file work, so it is given back no capability.
+func confineLooker(hostConfig *container.HostConfig) *container.HostConfig {
+	confined := confineHelper(hostConfig)
+	confined.CapAdd = nil
+	return confined
+}
+
+// RemoveOrphanSidecars force-removes the leftover DockBack sidecar containers on
+// the given node (isLeftoverHelper) — defense in depth so a sidecar whose
+// explicit removal failed (network blip, app restart mid-run, proxy hiccup)
+// can't pile up (PLAN §2.12/§9.10). Returns the number removed.
 func RemoveOrphanSidecars(ctx context.Context, c *client.Client) (int, error) {
-	f := filters.NewArgs(
-		filters.Arg("label", sidecarLabelKey+"=1"),
-		filters.Arg("status", "created"),
-		filters.Arg("status", "exited"),
-		filters.Arg("status", "dead"),
-	)
-	list, err := c.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
+	return removeHelpersThat(ctx, c, isLeftoverHelper)
+}
+
+// RemoveDrillLeftovers removes, on the given node, only what a restore drill
+// left behind (isDrillLeftover), each with its volumes. It takes no other
+// helper, so it can run at a moment a backup may be starting: a backup's helper
+// is at rest between its create and its start, and RemoveOrphanSidecars would
+// take it. Returns the number removed.
+func RemoveDrillLeftovers(ctx context.Context, c *client.Client) (int, error) {
+	return removeHelpersThat(ctx, c, isDrillLeftover)
+}
+
+// removeHelpersThat removes every helper on the node that isLeftover says is
+// one, going by the name and the state Docker lists it under.
+func removeHelpersThat(ctx context.Context, c *client.Client, isLeftover func(name, state string) bool) (int, error) {
+	marked := filters.NewArgs(filters.Arg("label", sidecarLabelKey+"=1"))
+	list, err := c.ContainerList(ctx, container.ListOptions{All: true, Filters: marked})
 	if err != nil {
 		return 0, err
 	}
 	n := 0
 	for _, ct := range list {
-		if removeContainer(c, ct.ID) == nil {
+		name := nameOfListed(ct.Names)
+		if !isLeftover(name, ct.State) {
+			continue
+		}
+		if removeLeftoverHelper(c, ct.ID, name) == nil {
 			n++
 		}
 	}
 	return n, nil
+}
+
+// The states of a helper that is not running: never started, or stopped.
+var statesOfAHelperAtRest = []string{"created", "exited", "dead"}
+
+// isLeftoverHelper reports whether a listed helper is one that nothing is using.
+//
+// A helper is a leftover once it is at rest. One that is running is left alone,
+// so a backup under way is not disturbed.
+//
+// A drill's throwaway container is the exception both ways. It runs the
+// application or the database itself, so one that DockBack was killed before
+// removing never comes to rest: it is a leftover in any state. And it is at rest
+// for as long as its data is being extracted into it, so one that a drill of
+// this process is using is not a leftover in any state.
+func isLeftoverHelper(name, state string) bool {
+	if IsDrillContainerName(name) {
+		return isDrillLeftover(name, state)
+	}
+	return slices.Contains(statesOfAHelperAtRest, state)
+}
+
+// isDrillLeftover reports whether a listed helper is a drill's throwaway
+// container that no drill of this process is using. Its state says nothing.
+func isDrillLeftover(name, _ string) bool {
+	return IsDrillContainerName(name) && !drillIsUnderWay(name)
+}
+
+// removeLeftoverHelper removes a drill's leftover with the volumes its copy of
+// the data was restored into. Any other helper is removed alone: its volumes are
+// the ones it borrowed.
+func removeLeftoverHelper(c *client.Client, id, name string) error {
+	if IsDrillContainerName(name) {
+		return removeDrillContainer(c, id)
+	}
+	return removeContainer(c, id)
+}
+
+// nameOfListed is the name Docker lists a container under, without its slash.
+func nameOfListed(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return strings.TrimPrefix(names[0], "/")
 }
 
 // ExecStream runs cmd inside container id, writing stdout to w. Used for
@@ -555,8 +626,8 @@ func parseMountProbe(out string) (map[string]int64, []string, map[string]MountSt
 	return sizes, unreadable, stats
 }
 
-// runMountProbe runs one probe sidecar over the given paths, attached
-// --volumes-from target read-only. The sidecar is always removed.
+// runMountProbe runs one probe sidecar over the given paths, given the target's
+// mounts read-only. The sidecar is always removed.
 func runMountProbe(ctx context.Context, c *client.Client, targetID string, paths []string, withSizes bool) (map[string]int64, []string, map[string]MountStat, error) {
 	sizes := map[string]int64{}
 	stats := map[string]MountStat{}
@@ -567,9 +638,13 @@ func runMountProbe(ctx context.Context, c *client.Client, targetID string, paths
 		return nil, nil, nil, err
 	}
 
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", mountProbeScript(paths, withSizes)}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}}), nil, nil, "")
+		hostConfig, nil, nil, "")
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("mount probe sidecar create: %w", err)
 	}
@@ -663,9 +738,13 @@ func DetectSQLiteFiles(ctx context.Context, c *client.Client, targetID string, m
 	script.WriteString(`' && printf '%s\n' "$f"; done; done | head -n `)
 	fmt.Fprintf(&script, "%d", maxSQLiteFiles)
 
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}}), nil, nil, "")
+		hostConfig, nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("sqlite detect sidecar create: %w", err)
 	}
@@ -862,9 +941,13 @@ func SnapshotSQLite(ctx context.Context, c *client.Client, targetID string, dbPa
 		`printf 'snapshot\t%s\t%s\n' "$db" "could not be snapshotted (locked or unreadable)" >> /out/failed.txt; fi; ` +
 		`rm -rf "$st"; done; tar -cf - -C /out .`)
 
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}, AutoRemove: false}), nil, nil, "")
+		hostConfig, nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("sqlite snapshot sidecar create: %w", err)
 	}
@@ -1154,7 +1237,7 @@ func ParseSQLiteTableRows(s string) map[string]int64 {
 }
 
 // TarVolumesFrom streams a tar of the given destination paths from a temporary
-// Alpine sidecar attached with --volumes-from target (PLAN §2.12). The caller
+// Alpine sidecar given the target's mounts read-only (PLAN §2.12). The caller
 // reads and closes the returned ReadCloser; the sidecar is auto-removed.
 func TarVolumesFrom(ctx context.Context, c *client.Client, targetID string, paths []string) (io.ReadCloser, error) {
 	return TarVolumesExcluding(ctx, c, targetID, paths, nil)
@@ -1227,9 +1310,13 @@ func TarVolumesExcluding(ctx context.Context, c *client.Client, targetID string,
 		args = tarWithExcludes(paths, excludes)
 	}
 
+	hostConfig, err := readerHostConfig(ctx, c, targetID)
+	if err != nil {
+		return nil, err
+	}
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: args, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{VolumesFrom: []string{targetID + ":ro"}, AutoRemove: false}),
+		hostConfig,
 		nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("sidecar create: %w", err)
@@ -1310,11 +1397,14 @@ func tarFailureDetail(stderr string) string {
 // via a temporary Alpine sidecar given the target's own mounts, all writable
 // (restoreHostConfig) — so a file the container mounts read-only is restored
 // too. Used by restore (PLAN §4.8). The sidecar is always removed.
+//
+// With every mount writable, a link on the target must not decide where a
+// member lands: restoreLinkGuard sees each member before tar does.
 func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarStream io.Reader) error {
 	if err := ensureSidecar(ctx, c); err != nil {
 		return err
 	}
-	hostConfig, err := restoreHostConfig(ctx, c, targetID)
+	hostConfig, mountRoots, err := restoreHostConfigAndRoots(ctx, c, targetID)
 	if err != nil {
 		return err
 	}
@@ -1357,7 +1447,11 @@ func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarS
 	drained := make(chan struct{})
 	go func() { _, _ = stdcopy.StdCopy(io.Discard, stderr, att.Reader); close(drained) }()
 
-	if _, err := io.Copy(att.Conn, tarStream); err != nil {
+	guard := newRestoreLinkGuard(mountRoots,
+		func(mountRoot string) ([]string, error) { return linksUnder(ctx, c, sidecarID, mountRoot) },
+		func(linkPath string) error { return removeLinkIn(ctx, c, sidecarID, linkPath) },
+	)
+	if err := forwardCheckedMembersBuffered(att.Conn, tarStream, guard.check); err != nil {
 		return fmt.Errorf("streaming tar to sidecar: %w", err)
 	}
 	att.CloseWrite() // signal EOF on stdin so tar finishes

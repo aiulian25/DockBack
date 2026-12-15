@@ -397,6 +397,12 @@ func (r *Registry) build(spec NodeConn) (*client.Client, *sshTunnel, error) {
 		}
 		// Pooled, keep-alive transport with a bounded dial + TLS handshake so a
 		// dead/slow node can't hang a request and connections are reused (§4.13).
+		//
+		// HTTP/1.1 only, which a transport given its own TLS settings is unless
+		// HTTP/2 is forced on it. Forcing it adds "h2" to those TLS settings, and
+		// the Docker client dials its attach and exec streams with the same
+		// settings and speaks HTTP/1.1 on them: a daemon that takes the offer then
+		// answers every such stream with an HTTP/2 frame.
 		hc := &http.Client{Transport: &http.Transport{
 			TLSClientConfig:     tlsCfg,
 			DialContext:         (&net.Dialer{Timeout: dialTimeout, KeepAlive: tcpKeepAlive}).DialContext,
@@ -404,12 +410,11 @@ func (r *Registry) build(spec NodeConn) (*client.Client, *sshTunnel, error) {
 			MaxIdleConnsPerHost: 16,
 			IdleConnTimeout:     90 * time.Second,
 			TLSHandshakeTimeout: dialTimeout,
-			ForceAttemptHTTP2:   true,
 		}}
 		c, err := client.NewClientWithOpts(
 			client.WithHost(spec.Address),
 			client.WithHTTPClient(hc),
-			client.WithScheme("https"),
+			client.WithScheme(mutualTLSScheme),
 			client.WithAPIVersionNegotiation(),
 		)
 		return c, nil, err

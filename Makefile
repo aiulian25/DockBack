@@ -21,17 +21,23 @@ GOVULN         ?= golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
 DOCKER_RUN := docker run --rm
 
-# Supply-chain signing (PLAN §10.3). `sign` signs a pushed digest and
-# `verify-image` verifies one. Keyless signing needs an OIDC identity, so it
-# only works from GitHub Actions (release.yml) — and `.github/` is not in this
-# repo's tracked file set, so nothing signs releases today. Publishing that
-# workflow is what turns these targets on; COSIGN_IDENTITY is the identity it
-# would sign as.
-COSIGN_IDENTITY ?= https://github.com/.*/.github/workflows/release.yml@refs/tags/.*
-COSIGN_ISSUER   ?= https://token.actions.githubusercontent.com
-IMAGE_REF       ?= $(IMAGE)
+# Supply-chain signing (PLAN §10.3, DBC-014). A release is signed keyless by
+# .github/workflows/release.yml, as that workflow at the release's tag, and
+# `verify-image` accepts that one signer and no other, for an image named by its
+# digest. scripts/verify-image.sh holds what a DockBack release is and why each
+# part is checked whole. Releases up to v2.37.0 were published before that
+# workflow was and carry no signature.
+#
+#   make verify-image RELEASE_TAG=v1.2.3 IMAGE_DIGEST=sha256:…
+#
+# The recipes read these from the environment, not from the command text, so a
+# value is never parsed by the shell.
+RELEASE_TAG  ?=
+IMAGE_DIGEST ?=
+IMAGE_REF    ?=
+export RELEASE_TAG IMAGE_DIGEST IMAGE_REF
 
-.PHONY: all build test scan scan-dockerfile scan-go scan-npm scan-image sbom save ci clean e2e sign verify-image
+.PHONY: all build test scan scan-dockerfile scan-go scan-npm scan-image sbom save ci clean e2e failure-matrix data-proof-matrix operations-matrix operations-journeys security-matrix security-evidence sign verify-image release-identity
 
 all: build
 
@@ -42,6 +48,8 @@ build:
 ## test: frontend tests + build, then Go unit tests.
 test:
 	sh scripts/check-recover-copy.sh
+	sh scripts/test-verify-image.sh
+	sh scripts/test-failure-matrix.sh
 	# The UI is built FIRST: internal/web embeds its output, so in a fresh
 	# clone (where that output is not committed) the Go packages do not
 	# compile until it exists.
@@ -99,15 +107,68 @@ sbom: save
 e2e:
 	bash scripts/e2e.sh
 
-## sign: cosign keyless-sign a pushed image by digest (run in CI with OIDC).
-sign:
-	cosign sign --yes $(IMAGE_REF)
+## failure-matrix: the failure cases of the drill, on Docker daemons that exist only
+## for the run. Starts privileged docker-in-docker containers and removes them.
+failure-matrix:
+	bash scripts/failure-matrix.sh
 
-## verify-image: verify a published image's cosign signature + identity (consumers).
+## data-proof-matrix: what a destination holds once the catalog is gone, with fixtures
+## made by tagged releases, and what each kind of restore does with files it did not
+## expect. Runs on the same throwaway daemons, and needs the release tags fetched.
+data-proof-matrix:
+	bash scripts/failure-matrix.sh data-proof
+
+## operations-matrix: the tabs of one signed-in browser walk journeys against the
+## stack — a lost answer, a tab cut off, a stale tab, a node that stops answering —
+## and each row compares what the tabs showed with what the server recorded. Runs on
+## the same throwaway daemons, which also pull the browser's image.
+operations-matrix:
+	bash scripts/failure-matrix.sh operations
+
+## operations-journeys: the scheduling and operations journeys that need no Docker
+## daemon, under the race detector: the server behind a loopback socket, fake daemons
+## on loopback sockets of their own, and a clock the journey steps. The clock-change
+## journeys follow the zone the process runs in, so they run once per zone.
+OPERATIONS_ZONES ?= America/New_York Europe/London Europe/Berlin Australia/Lord_Howe Africa/Cairo America/Santiago UTC
+OPERATIONS_JOURNEYS = DOCKBACK_OPERATIONS_JOURNEYS=1 GOFLAGS=-mod=mod go test -race -tags testhooks -count=1 ./internal/api
+operations-journeys:
+	@failed=0; \
+	$(OPERATIONS_JOURNEYS) -run '^TestJourney' -skip 'AChangedHour' || failed=1; \
+	for zone in $(OPERATIONS_ZONES); do \
+		echo "== clock changes of $$zone =="; \
+		TZ=$$zone $(OPERATIONS_JOURNEYS) -run '^TestJourney.*AChangedHour' || failed=1; \
+	done; \
+	exit $$failed
+
+## security-matrix: the stack the repository ships, asked what the audit read in the
+## source: the limits and the networks it runs on, forwarded headers behind two reverse
+## proxies, what each helper container is given, a delete list changed at a
+## destination, and a passkey in a browser. Runs on the same throwaway daemons, which
+## also pull the browser's image and a reverse proxy's.
+security-matrix:
+	bash scripts/failure-matrix.sh security
+
+## security-evidence: every route the server registers, asked for with no credential,
+## with each kind of bad one and with each token scope, under the race detector.
+## Needs no Docker daemon.
+security-evidence:
+	GOFLAGS=-mod=mod go test -race -tags testhooks -count=1 -run '^TestAccess' ./internal/api
+
+## sign: cosign keyless-sign a pushed image, IMAGE_REF=name@sha256:… (the release workflow runs this).
+sign:
+	@case "$$IMAGE_REF" in \
+		*@sha256:?*) ;; \
+		*) echo "✗ IMAGE_REF=name@sha256:… is required: a tag can be moved after it was signed" >&2; exit 2 ;; \
+	esac
+	cosign sign --yes "$$IMAGE_REF"
+
+## verify-image: check that RELEASE_TAG's image at IMAGE_DIGEST is DockBack's own release (consumers).
 verify-image:
-	cosign verify $(IMAGE_REF) \
-		--certificate-identity-regexp '$(COSIGN_IDENTITY)' \
-		--certificate-oidc-issuer '$(COSIGN_ISSUER)'
+	@sh scripts/verify-image.sh
+
+## release-identity: print the one signer verify-image accepts for RELEASE_TAG.
+release-identity:
+	@sh scripts/verify-image.sh --print-identity
 
 ## ci: full pipeline — test, build, scan.
 ci: test build scan

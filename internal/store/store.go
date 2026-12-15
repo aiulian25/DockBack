@@ -224,7 +224,8 @@ CREATE TABLE IF NOT EXISTS queued_jobs (
   priority   INTEGER NOT NULL DEFAULT 0,
   seq        INTEGER NOT NULL DEFAULT 0,
   not_before INTEGER NOT NULL DEFAULT 0, -- unix seconds; jittered start floor
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  schedule_id TEXT NOT NULL DEFAULT ''   -- the schedule that queued it; '' when none did
 );
 
 CREATE TABLE IF NOT EXISTS schedules (
@@ -236,6 +237,25 @@ CREATE TABLE IF NOT EXISTS schedules (
   enabled      INTEGER NOT NULL DEFAULT 1,
   last_run     INTEGER NOT NULL DEFAULT 0,
   next_run     INTEGER NOT NULL DEFAULT 0
+);
+
+-- Schedule dispatch outbox (DBC-011). Moving a schedule's last_run accounts for a
+-- window; these rows are what that window still owes. An occurrence is one window
+-- that has fired, with the schedule as it stood then, and an intent is one of its
+-- targets that has not been taken on yet. Both are written in the transaction that
+-- moves last_run, an intent goes in the transaction that queues its backups, and
+-- an occurrence goes with its last intent — so both are empty between windows.
+CREATE TABLE IF NOT EXISTS schedule_occurrences (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  schedule_id  TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL,     -- the window it is for, unix seconds
+  fired_at     INTEGER NOT NULL,     -- when last_run moved past it
+  plan_json    TEXT NOT NULL         -- the schedule as it stood then
+);
+CREATE TABLE IF NOT EXISTS schedule_intents (
+  occurrence_id INTEGER NOT NULL,
+  position      INTEGER NOT NULL,    -- the target's place in the occurrence's plan
+  PRIMARY KEY (occurrence_id, position)
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -326,11 +346,16 @@ CREATE TABLE IF NOT EXISTS workload_holds (
   node_id          TEXT NOT NULL,
   container_id     TEXT NOT NULL DEFAULT '',
   name             TEXT NOT NULL DEFAULT '',
-  kind             TEXT NOT NULL,   -- pause|stop|restore
-  state            TEXT NOT NULL,   -- intent|acquired
+  kind             TEXT NOT NULL,   -- pause|stop|restore|hooks
+  state            TEXT NOT NULL,   -- intent|acquired|releasing
   prior_started_at TEXT NOT NULL DEFAULT '',
   detail           TEXT NOT NULL DEFAULT '',
-  created_at       INTEGER NOT NULL
+  created_at       INTEGER NOT NULL,
+  op_id            TEXT NOT NULL DEFAULT '',   -- the run or restore whose log explains the row
+  attempts         INTEGER NOT NULL DEFAULT 0, -- tries at undoing it that did not finish it
+  outcome          TEXT NOT NULL DEFAULT '',   -- what the last try found
+  next_attempt_at  INTEGER NOT NULL DEFAULT 0, -- when another try is due (unix seconds)
+  needs_operator   INTEGER NOT NULL DEFAULT 0  -- 1 = no further try is made without somebody asking
 );
 
 CREATE TABLE IF NOT EXISTS destination_samples (
@@ -470,6 +495,20 @@ func (s *Store) migrate() error {
 	// pre-feature rows (grandfathered behind the recorded chain-start anchor).
 	addColumn("audit", "chain", "TEXT NOT NULL DEFAULT ''")
 
+	// DBC-003: what became of a hold that could not be undone at once. A row from
+	// before these existed reads as never tried, which is what it is.
+	addColumn("workload_holds", "op_id", "TEXT NOT NULL DEFAULT ''")
+	addColumn("workload_holds", "attempts", "INTEGER NOT NULL DEFAULT 0")
+	addColumn("workload_holds", "outcome", "TEXT NOT NULL DEFAULT ''")
+	addColumn("workload_holds", "next_attempt_at", "INTEGER NOT NULL DEFAULT 0")
+	addColumn("workload_holds", "needs_operator", "INTEGER NOT NULL DEFAULT 0")
+	// SO-5: the schedule that queued a backup. A row from before this existed reads
+	// as queued by no schedule, so nothing is held back on its account.
+	addColumn("queued_jobs", "schedule_id", "TEXT NOT NULL DEFAULT ''")
+	// A row written before op_id existed carries its operation as the first part
+	// of its id.
+	s.db.Exec(`UPDATE workload_holds SET op_id=substr(id, 1, instr(id, ':')-1) WHERE op_id='' AND instr(id, ':')>1`)
+
 	// restore_drills was re-keyed from (node_id, stack) to per-backup (backup_id).
 	// Drill results are ephemeral point-in-time proofs (regenerated on the next
 	// run), so an old-schema table is simply dropped and recreated.
@@ -481,7 +520,10 @@ func (s *Store) migrate() error {
 	// F104: adopt the cluster names already typed into node rows, so an upgrade
 	// lands with the clusters the fleet was using rather than an empty registry.
 	s.seedClusters()
-	return failed
+	if failed != nil {
+		return failed
+	}
+	return s.indexOffsitePending()
 }
 
 // hasColumn reports whether a table has a given column (used by migrations).
@@ -1620,17 +1662,35 @@ type QueuedJobRow struct {
 	Priority  int
 	Seq       int64
 	NotBefore int64 // unix seconds
+	// ScheduleID is the schedule that queued the backup, by its window or by hand;
+	// empty when no schedule did.
+	ScheduleID string
+	// QueuedAt is when the catalog first recorded the job, in unix seconds. The
+	// catalog sets it: it is read back, never written from here.
+	QueuedAt int64
 }
 
 // SaveQueuedJob persists a queued backup so it survives a restart.
 func (s *Store) SaveQueuedJob(r QueuedJobRow) error {
-	_, err := s.db.Exec(`
-		INSERT INTO queued_jobs(id, node_id, node_name, opts_json, priority, seq, not_before, created_at)
-		VALUES(?,?,?,?,?,?,?,?)
+	return saveQueuedJob(s.db, r)
+}
+
+// catalogWriter is a write to the catalog: the catalog itself, or a transaction on it.
+type catalogWriter interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// saveQueuedJob writes a queued backup through the catalog itself, or through a
+// transaction that queues it together with something else.
+func saveQueuedJob(catalog catalogWriter, r QueuedJobRow) error {
+	_, err := catalog.Exec(`
+		INSERT INTO queued_jobs(id, node_id, node_name, opts_json, priority, seq, not_before, created_at, schedule_id)
+		VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 		  node_id=excluded.node_id, node_name=excluded.node_name, opts_json=excluded.opts_json,
-		  priority=excluded.priority, seq=excluded.seq, not_before=excluded.not_before`,
-		r.ID, r.NodeID, r.NodeName, r.OptsJSON, r.Priority, r.Seq, r.NotBefore, now())
+		  priority=excluded.priority, seq=excluded.seq, not_before=excluded.not_before,
+		  schedule_id=excluded.schedule_id`,
+		r.ID, r.NodeID, r.NodeName, r.OptsJSON, r.Priority, r.Seq, r.NotBefore, now(), r.ScheduleID)
 	return err
 }
 
@@ -1642,7 +1702,7 @@ func (s *Store) DeleteQueuedJob(id string) error {
 
 // ListQueuedJobs returns all persisted queued jobs (FIFO by seq) for resume.
 func (s *Store) ListQueuedJobs() ([]*QueuedJobRow, error) {
-	rows, err := s.db.Query(`SELECT id, node_id, node_name, opts_json, priority, seq, not_before
+	rows, err := s.db.Query(`SELECT id, node_id, node_name, opts_json, priority, seq, not_before, schedule_id, created_at
 		FROM queued_jobs ORDER BY seq`)
 	if err != nil {
 		return nil, err
@@ -1651,7 +1711,7 @@ func (s *Store) ListQueuedJobs() ([]*QueuedJobRow, error) {
 	out := []*QueuedJobRow{}
 	for rows.Next() {
 		r := &QueuedJobRow{}
-		if err := rows.Scan(&r.ID, &r.NodeID, &r.NodeName, &r.OptsJSON, &r.Priority, &r.Seq, &r.NotBefore); err != nil {
+		if err := rows.Scan(&r.ID, &r.NodeID, &r.NodeName, &r.OptsJSON, &r.Priority, &r.Seq, &r.NotBefore, &r.ScheduleID, &r.QueuedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1741,6 +1801,9 @@ type BackupCopy struct {
 	Status    string `json:"status,omitempty"` // "" ok | failed | deferred
 	Detail    string `json:"detail,omitempty"`
 	Immutable bool   `json:"immutable,omitempty"`
+	// Blocked is what holds a delta's copy back, as its location records it
+	// (DBC-007): the list tells a held-back copy from one waiting for its window.
+	Blocked string `json:"blocked,omitempty"`
 }
 
 // ConfidenceView is the restore-confidence grade attached to a backup (F50).
@@ -1768,12 +1831,13 @@ func (s *Store) CreateBackup(b *Backup) error {
 // backup (uploaded a copy, finished a run) is recorded nowhere, so it must know.
 var ErrBackupNotSaved = errors.New("the backup was deleted in the meantime, so nothing was saved")
 
-// UpdateBackup persists mutable fields after work completes.
+// UpdateBackup writes a whole row from the copy the caller holds, so it undoes
+// whatever anyone else saved since that copy was loaded (DBC-002). It is how a test
+// seeds a catalog and nothing more: every worker saves through one of the writes
+// below, which name the fields that are theirs, and catalogwrites_test.go in the
+// backup package fails when shipped code calls this.
 //
-// The caller's row may be older than the catalog's: an upload or a run holds it
-// for minutes. A save therefore never brings a backup back out of
-// BackupStatusDeleting (ADV-03), and reports ErrBackupNotSaved when it changed no
-// row, where it used to succeed in silence.
+// It never brings a backup back out of BackupStatusDeleting (ADV-03).
 func (s *Store) UpdateBackup(b *Backup) error {
 	if b.LocationsJSON == "" {
 		b.LocationsJSON = "[]"
@@ -1784,6 +1848,11 @@ func (s *Store) UpdateBackup(b *Backup) error {
 		b.Status, b.Verified, b.SizeBytes, b.CipherSHA256, b.StorageKey, b.ManifestJSON,
 		b.VerificationJSON, b.LocationsJSON, b.Error, b.CompletedAt, b.LastVerifiedAt, b.DurationMs,
 		b.ID, BackupStatusDeleting, b.Status, BackupStatusDeleting)
+	return oneBackupSaved(result, err)
+}
+
+// oneBackupSaved turns a write that reached no row into ErrBackupNotSaved.
+func oneBackupSaved(result sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
@@ -1797,20 +1866,160 @@ func (s *Store) UpdateBackup(b *Backup) error {
 	return nil
 }
 
+// Several workers hold one backup's row at once, each for as long as its work
+// takes: a scrub while it reads the archive, an upload while it sends it, a run
+// from storing its archive until it has read it back. Each of the writes below
+// saves the fields one of them owns and leaves the rest as the catalog has them,
+// so the one that finishes last cannot take back what the others found (DBC-002).
+
+// backupStatusSuccess is a backup whose archive is stored.
+const backupStatusSuccess = "success"
+
+// BackupCapture is what a capture knows about the archive it has just stored:
+// the fields a row gets once, and nothing a later check decides.
+type BackupCapture struct {
+	SizeBytes     int64
+	CipherSHA256  string
+	StorageKey    string
+	ManifestJSON  string
+	LocationsJSON string
+	CompletedAt   int64
+	DurationMs    int64
+}
+
+// PublishBackupCapture turns a row into a stored backup. The verdict is not a
+// capture's to write: it belongs to whoever reads the archive back.
+func (s *Store) PublishBackupCapture(id string, capture BackupCapture) error {
+	result, err := s.db.Exec(`UPDATE backups SET status=?, size_bytes=?, cipher_sha256=?, storage_key=?,
+		manifest_json=?, locations=?, completed_at=?, duration_ms=?
+		WHERE id=? AND status<>?`,
+		backupStatusSuccess, capture.SizeBytes, capture.CipherSHA256, capture.StorageKey,
+		capture.ManifestJSON, capture.LocationsJSON, capture.CompletedAt, capture.DurationMs,
+		id, BackupStatusDeleting)
+	return oneBackupSaved(result, err)
+}
+
+// BackupCopies is where the catalog says a backup's bytes are, read inside the
+// transaction that saves a change to it.
+type BackupCopies struct {
+	StorageKey    string
+	LocationsJSON string
+}
+
+// LocationRevision answers with the locations to store, given the ones stored now.
+// An error from it saves nothing and is handed back to the caller, which is how a
+// worker says its result is about a copy the catalog no longer records.
+//
+// It runs inside the save's transaction, on the store's only connection: it decides
+// from what it is given, and a call back into the store would wait on itself forever.
+type LocationRevision func(current BackupCopies) (locationsJSON string, err error)
+
+// ReviseBackupLocations changes a backup's locations starting from the ones the
+// catalog holds, never from the ones a worker loaded before its work began.
+func (s *Store) ReviseBackupLocations(id string, revise LocationRevision) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := reviseLocations(tx, id, revise); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// reviseLocations is ReviseBackupLocations inside a transaction somebody else
+// commits. A backup that is gone or being deleted has no copies left to describe.
+func reviseLocations(tx *sql.Tx, id string, revise LocationRevision) error {
+	var status string
+	current := BackupCopies{}
+	err := tx.QueryRow(`SELECT status, storage_key, locations FROM backups WHERE id=?`, id).
+		Scan(&status, &current.StorageKey, &current.LocationsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrBackupNotSaved
+	}
+	if err != nil {
+		return err
+	}
+	if status == BackupStatusDeleting {
+		return ErrBackupNotSaved
+	}
+	revised, err := revise(current)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE backups SET locations=? WHERE id=?`, revised, id)
+	return err
+}
+
+// BackupVerdict is what reading a backup's contents back found.
+type BackupVerdict struct {
+	Verified       string
+	ReportJSON     string
+	LastVerifiedAt int64
+}
+
+// RecordBackupVerification saves a verdict together with what the same read says
+// about the copy it read, or neither: confirm is refused when that copy is no
+// longer the one on record, and then the verdict is about nothing the catalog has.
+func (s *Store) RecordBackupVerification(id string, verdict BackupVerdict, confirm LocationRevision) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := reviseLocations(tx, id, confirm); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE backups SET verified=?, verification_json=?, last_verified_at=? WHERE id=?`,
+		verdict.Verified, verdict.ReportJSON, verdict.LastVerifiedAt, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReviseBackupManifest changes the manifest-of-record starting from the stored
+// one. A key rotation re-wraps it at any moment, so a manifest somebody loaded
+// earlier may carry a key that no longer opens the archive.
+//
+// revise runs under the same rule as a LocationRevision: it never calls the store.
+func (s *Store) ReviseBackupManifest(id string, revise func(manifestJSON string) (string, error)) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var manifestJSON string
+	err = tx.QueryRow(`SELECT manifest_json FROM backups WHERE id=? AND status<>?`, id, BackupStatusDeleting).Scan(&manifestJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrBackupNotSaved
+	}
+	if err != nil {
+		return err
+	}
+	revised, err := revise(manifestJSON)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE backups SET manifest_json=? WHERE id=?`, revised, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkBackupDeleting records a delete that could not remove every copy: the row
+// stays, as BackupStatusDeleting, listing only the copies still stored.
+func (s *Store) MarkBackupDeleting(id, remainingLocationsJSON string) error {
+	result, err := s.db.Exec(`UPDATE backups SET status=?, locations=? WHERE id=?`,
+		BackupStatusDeleting, remainingLocationsJSON, id)
+	return oneBackupSaved(result, err)
+}
+
 // UpdateBackupManifest replaces only a backup's manifest-of-record JSON — used by
 // master-key rotation (F16) to persist a re-wrapped DEK + new key fingerprint
 // without touching any other field of the row.
 func (s *Store) UpdateBackupManifest(id, manifestJSON string) error {
 	_, err := s.db.Exec(`UPDATE backups SET manifest_json=? WHERE id=?`, manifestJSON, id)
-	return err
-}
-
-// SetVerification records a re-verification/scrub result (PLAN §9.4): updates the
-// verified state, the report, and the last-verified timestamp without touching
-// the rest of the backup record.
-func (s *Store) SetVerification(id, verified, reportJSON string, at int64) error {
-	_, err := s.db.Exec(`UPDATE backups SET verified=?, verification_json=?, last_verified_at=? WHERE id=?`,
-		verified, reportJSON, at, id)
 	return err
 }
 
@@ -1882,29 +2091,50 @@ const BackupInterruptedByRestart = "interrupted by restart"
 
 // WorkloadHold is one journal row: see backup/holdjournal.go.
 type WorkloadHold struct {
-	ID             string
-	NodeID         string
-	ContainerID    string
-	Name           string
-	Kind           string
-	State          string
-	PriorStartedAt string
-	Detail         string
-	CreatedAt      int64
+	ID             string `json:"id"`
+	NodeID         string `json:"node_id"`
+	ContainerID    string `json:"container_id"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"`
+	State          string `json:"state"`
+	PriorStartedAt string `json:"prior_started_at,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	CreatedAt      int64  `json:"created_at"`
+	// OpID is the run or restore that took the hold, whose log explains the row.
+	OpID string `json:"op_id"`
+	// What became of undoing the hold (DBC-003). Attempts counts the tries that did
+	// not finish it, Outcome is what the last one found, and NextAttemptAt (unix
+	// seconds) is when another is due. NeedsOperator means none will be made until
+	// somebody asks for one or dismisses the row.
+	Attempts      int    `json:"attempts"`
+	Outcome       string `json:"outcome"`
+	NextAttemptAt int64  `json:"next_attempt_at"`
+	NeedsOperator bool   `json:"needs_operator"`
 }
 
-// AddWorkloadHold writes a journal row, replacing one of the same id.
+const workloadHoldColumns = `id, node_id, container_id, name, kind, state, prior_started_at, detail, created_at,
+	op_id, attempts, outcome, next_attempt_at, needs_operator`
+
+func scanWorkloadHold(row interface{ Scan(...any) error }) (WorkloadHold, error) {
+	var h WorkloadHold
+	err := row.Scan(&h.ID, &h.NodeID, &h.ContainerID, &h.Name, &h.Kind, &h.State, &h.PriorStartedAt, &h.Detail, &h.CreatedAt,
+		&h.OpID, &h.Attempts, &h.Outcome, &h.NextAttemptAt, &h.NeedsOperator)
+	return h, err
+}
+
+// AddWorkloadHold writes a new journal row, replacing one of the same id. A new
+// hold has had no attempt at undoing it, so those fields are not taken from h.
 func (s *Store) AddWorkloadHold(h WorkloadHold) error {
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO workload_holds
-		(id, node_id, container_id, name, kind, state, prior_started_at, detail, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
-		h.ID, h.NodeID, h.ContainerID, h.Name, h.Kind, h.State, h.PriorStartedAt, h.Detail, h.CreatedAt)
+		(id, node_id, container_id, name, kind, state, prior_started_at, detail, created_at, op_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		h.ID, h.NodeID, h.ContainerID, h.Name, h.Kind, h.State, h.PriorStartedAt, h.Detail, h.CreatedAt, h.OpID)
 	return err
 }
 
-// MarkWorkloadHoldAcquired records that the Docker call the row announced happened.
-func (s *Store) MarkWorkloadHoldAcquired(id string) error {
-	_, err := s.db.Exec(`UPDATE workload_holds SET state='acquired' WHERE id=?`, id)
+// SetWorkloadHoldState records how far the operation a row describes has got.
+func (s *Store) SetWorkloadHoldState(id, state string) error {
+	_, err := s.db.Exec(`UPDATE workload_holds SET state=? WHERE id=?`, state, id)
 	return err
 }
 
@@ -1914,24 +2144,40 @@ func (s *Store) SetWorkloadHoldDetail(id, detail string) error {
 	return err
 }
 
+// RecordWorkloadHoldAttempt counts a try at undoing a hold that did not finish it,
+// with what it found and when the next is due. needsOperator ends the tries.
+func (s *Store) RecordWorkloadHoldAttempt(id, outcome string, nextAttemptAt int64, needsOperator bool) error {
+	_, err := s.db.Exec(`UPDATE workload_holds SET attempts=attempts+1, outcome=?, next_attempt_at=?, needs_operator=? WHERE id=?`,
+		outcome, nextAttemptAt, needsOperator, id)
+	return err
+}
+
 // DeleteWorkloadHold clears a row. Clearing one that is not there is no error.
 func (s *Store) DeleteWorkloadHold(id string) error {
 	_, err := s.db.Exec(`DELETE FROM workload_holds WHERE id=?`, id)
 	return err
 }
 
+// GetWorkloadHold fetches one row, or ErrNotFound.
+func (s *Store) GetWorkloadHold(id string) (WorkloadHold, error) {
+	h, err := scanWorkloadHold(s.db.QueryRow(`SELECT `+workloadHoldColumns+` FROM workload_holds WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkloadHold{}, ErrNotFound
+	}
+	return h, err
+}
+
 // ListWorkloadHolds returns every row, oldest first.
 func (s *Store) ListWorkloadHolds() ([]WorkloadHold, error) {
-	rows, err := s.db.Query(`SELECT id, node_id, container_id, name, kind, state, prior_started_at, detail, created_at
-		FROM workload_holds ORDER BY created_at`)
+	rows, err := s.db.Query(`SELECT ` + workloadHoldColumns + ` FROM workload_holds ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []WorkloadHold
 	for rows.Next() {
-		var h WorkloadHold
-		if err := rows.Scan(&h.ID, &h.NodeID, &h.ContainerID, &h.Name, &h.Kind, &h.State, &h.PriorStartedAt, &h.Detail, &h.CreatedAt); err != nil {
+		h, err := scanWorkloadHold(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, h)
@@ -2240,33 +2486,6 @@ func (s *Store) GetRestoreExecution(runID, executionID string) (*RestoreExecutio
 	return e, nil
 }
 
-// ListBackupsAwaitingOffsite returns the successful backups with a copy still to be
-// sent, oldest first, so a parent comes before the delta that needs it. The text
-// match is on JSON this program writes, and every row it finds is parsed before use.
-func (s *Store) ListBackupsAwaitingOffsite() ([]*Backup, error) {
-	rows, err := s.db.Query(`SELECT id, node_id, stack, target_name, status, verified, size_bytes,
-		cipher_sha256, storage_key, manifest_json, verification_json, locations, error, created_at, completed_at, last_verified_at, pinned, label, duration_ms, suspect
-		FROM backups WHERE status='success' AND (locations LIKE '%"status":"deferred"%' OR locations LIKE '%"status":"failed"%' OR locations LIKE '%"status":"incomplete"%')
-		ORDER BY created_at ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []*Backup{}
-	for rows.Next() {
-		b := &Backup{}
-		var pin int
-		if err := rows.Scan(&b.ID, &b.NodeID, &b.Stack, &b.TargetName, &b.Status, &b.Verified, &b.SizeBytes,
-			&b.CipherSHA256, &b.StorageKey, &b.ManifestJSON, &b.VerificationJSON, &b.LocationsJSON, &b.Error,
-			&b.CreatedAt, &b.CompletedAt, &b.LastVerifiedAt, &pin, &b.Label, &b.DurationMs, &b.Suspect); err != nil {
-			return nil, err
-		}
-		b.Pinned = pin == 1
-		out = append(out, b)
-	}
-	return out, rows.Err()
-}
-
 // ListBackupsForStack returns one compose project's backups on a node, newest
 // first — the stack counterpart of ListBackupsForTarget, served by
 // idx_backups_stack(node_id, stack, status, created_at DESC).
@@ -2344,9 +2563,12 @@ func (s *Store) ListBackupSummaries(nodeID string, limit int) ([]*Backup, error)
 // backups whose manifests record a parent (F61 incremental chains) — a
 // json_extract micro-projection so retention can protect ancestor chains
 // without materializing whole manifest blobs (perf Fix 7). Rows without a
-// parent contribute nothing.
+// parent contribute nothing, and neither does a row with no manifest at all: it
+// names no parent, which is an answer, where a manifest that does not parse is an
+// error. Every delete asks this (DBC-005), so a backup that never had a manifest
+// must not stop its whole target from being deleted.
 func (s *Store) BackupParentMap(nodeID, target string) (map[string]string, error) {
-	rows, err := s.db.Query(`SELECT id, json_extract(manifest_json,'$.parent')
+	rows, err := s.db.Query(`SELECT id, json_extract(NULLIF(manifest_json,''),'$.parent')
 		FROM backups WHERE node_id=? AND target_name=? AND status='success'`, nodeID, target)
 	if err != nil {
 		return nil, err
@@ -2364,6 +2586,48 @@ func (s *Store) BackupParentMap(nodeID, target string) (map[string]string, error
 		}
 	}
 	return pm, rows.Err()
+}
+
+// ListBackupManifestFields returns a target's successful backups, newest first,
+// with ManifestJSON cut down to the named top-level manifest fields; a field a
+// manifest does not carry comes back as null. Besides that only id, verified,
+// verification_json and created_at are set.
+//
+// It is for a caller that has to judge every backup of a target by a few manifest
+// facts, where loading each whole manifest would cost what the slim projections
+// exist to avoid (perf Fix 7). The caller names the fields because the manifest
+// is its contract, not the catalog's.
+//
+// A row whose manifest is not JSON fails the whole call, as BackupParentMap does:
+// it has no readable facts, and a caller deciding what to delete must not be
+// handed the rows around it as if they were the full picture.
+func (s *Store) ListBackupManifestFields(nodeID, target string, fields []string) ([]*Backup, error) {
+	projection := make([]string, 0, len(fields))
+	args := make([]any, 0, 2*len(fields)+2)
+	for _, field := range fields {
+		// The -> operator reads a bare name as a top-level key and keeps the value's
+		// JSON type, so a boolean stays a boolean inside the object built here.
+		projection = append(projection, "?, manifest_json -> ?")
+		args = append(args, field, field)
+	}
+	args = append(args, nodeID, target)
+	rows, err := s.db.Query(`SELECT id, verified, verification_json, created_at,
+		json_object(`+strings.Join(projection, ", ")+`)
+		FROM backups WHERE node_id=? AND target_name=? AND status='success'
+		ORDER BY created_at DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Backup{}
+	for rows.Next() {
+		b := &Backup{NodeID: nodeID, TargetName: target}
+		if err := rows.Scan(&b.ID, &b.Verified, &b.VerificationJSON, &b.CreatedAt, &b.ManifestJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // ListBackupScrubInfo projects exactly what scrub-batch selection reads —
@@ -2912,18 +3176,54 @@ type Schedule struct {
 	NextRun     int64 // unix seconds; informational
 }
 
+// enabledColumn is how the schedules table holds whether a schedule is on.
+func enabledColumn(enabled bool) int {
+	if enabled {
+		return 1
+	}
+	return 0
+}
+
 // UpsertSchedule inserts or replaces a schedule row by id.
 func (s *Store) UpsertSchedule(sc *Schedule) error {
-	en := 0
-	if sc.Enabled {
-		en = 1
-	}
 	_, err := s.db.Exec(`INSERT INTO schedules(id, node_id, target_name, cron, options_json, enabled, last_run, next_run)
 		VALUES(?,'','',?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET cron=excluded.cron, options_json=excluded.options_json,
 			enabled=excluded.enabled, last_run=excluded.last_run, next_run=excluded.next_run`,
-		sc.ID, sc.Cron, sc.OptionsJSON, en, sc.LastRun, sc.NextRun)
+		sc.ID, sc.Cron, sc.OptionsJSON, enabledColumn(sc.Enabled), sc.LastRun, sc.NextRun)
 	return err
+}
+
+// CreateSchedule adds a schedule under an id that nothing holds yet (SO-2).
+// created is false, and nothing is written, when a schedule already has the id:
+// the same draft saved a second time is not a second schedule.
+func (s *Store) CreateSchedule(sc *Schedule) (created bool, err error) {
+	added, err := s.db.Exec(`INSERT INTO schedules(id, node_id, target_name, cron, options_json, enabled, last_run, next_run)
+		VALUES(?,'','',?,?,?,?,?)
+		ON CONFLICT(id) DO NOTHING`,
+		sc.ID, sc.Cron, sc.OptionsJSON, enabledColumn(sc.Enabled), sc.LastRun, sc.NextRun)
+	if err != nil {
+		return false, err
+	}
+	rows, err := added.RowsAffected()
+	return rows == 1, err
+}
+
+// ReplaceSchedule writes a changed schedule over the one the catalog holds, if
+// that is still the one the caller read: what was saved, and whether it is on
+// (SO-4). When the schedule last ran is not the caller's to write and is left as
+// it is. replaced is false, and nothing is written, when the schedule has been
+// changed since it was read, or is gone.
+func (s *Store) ReplaceSchedule(changed, read *Schedule) (replaced bool, err error) {
+	written, err := s.db.Exec(`UPDATE schedules SET cron=?, options_json=?, enabled=?, next_run=?
+		WHERE id=? AND options_json=? AND enabled=?`,
+		changed.Cron, changed.OptionsJSON, enabledColumn(changed.Enabled), changed.NextRun,
+		read.ID, read.OptionsJSON, enabledColumn(read.Enabled))
+	if err != nil {
+		return false, err
+	}
+	rows, err := written.RowsAffected()
+	return rows == 1, err
 }
 
 // ListSchedules returns all schedules, oldest first (stable UI order by id).

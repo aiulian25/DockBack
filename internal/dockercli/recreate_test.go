@@ -542,3 +542,357 @@ func TestRestorePriorNameLeavesATakenNameAlone(t *testing.T) {
 		t.Errorf("an unrelated container was renamed: %v", *otherRenames)
 	}
 }
+
+// DBC-006: every network the container was on has to be on its replacement before
+// the original goes.
+
+const (
+	attachTestPrimary   = "front"
+	attachTestSecondary = "back"
+	attachTestAlias     = "web"
+	attachTestAddress   = "172.30.0.7"
+	attachTestName      = "taken"
+	attachTestNewID     = "new-id"
+	attachTestPriorID   = "prior-container-id"
+	attachTestRefusal   = "the daemon said no"
+	// A container on its primary network and one more, known as "web" on both.
+	twoNetworkInspect = `{"Name":"/` + attachTestName + `","Image":"sha256:recorded","Config":{"Image":"app:1"},"HostConfig":{"NetworkMode":"` + attachTestPrimary + `"},` +
+		`"NetworkSettings":{"Networks":{"` + attachTestPrimary + `":{"Aliases":["` + attachTestAlias + `"]},"` + attachTestSecondary + `":{"Aliases":["` + attachTestAlias + `"]}}}}`
+)
+
+// attachingDaemon is a fake daemon that attaches networks, answers for what it
+// attached, and records what a recreate did in order.
+type attachingDaemon struct {
+	// refuse names the networks it accepts no attachment to.
+	refuse map[string]bool
+	// refuseAddress names the networks it attaches only without a pinned address.
+	refuseAddress map[string]bool
+	// forgets names the networks it accepts an attachment to and then does not hold.
+	forgets map[string]bool
+	// lacks names the networks it does not have and will not create. Like a real
+	// daemon, it still accepts one for a container that has not started.
+	lacks map[string]bool
+	// refuseCreateEndpoints fails a create that names its endpoints, as some
+	// daemons do for some network modes; the container then joins its network mode.
+	refuseCreateEndpoints bool
+	// cannotInspect is a daemon that will not say what the new container is on.
+	cannotInspect bool
+	// keepsReplacement is a daemon that will not remove the new container.
+	keepsReplacement bool
+
+	attached []string
+	calls    []string
+	// replacementHoldsName is true from the create until the new container is
+	// removed; nothing else can be renamed to its name meanwhile.
+	replacementHoldsName bool
+}
+
+func (d *attachingDaemon) refused(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte(`{"message":"` + attachTestRefusal + `"}`))
+}
+
+func (d *attachingDaemon) create(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		HostConfig       struct{ NetworkMode string }
+		NetworkingConfig struct{ EndpointsConfig map[string]json.RawMessage }
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	endpoints := body.NetworkingConfig.EndpointsConfig
+	if d.refuseCreateEndpoints && len(endpoints) > 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"conflicting options for this network mode"}`))
+		return
+	}
+	d.calls = append(d.calls, "create "+r.URL.Query().Get("name"))
+	d.attached = []string{body.HostConfig.NetworkMode}
+	d.replacementHoldsName = true
+	w.WriteHeader(http.StatusCreated)
+	_, _ = w.Write([]byte(`{"Id":"` + attachTestNewID + `"}`))
+}
+
+func (d *attachingDaemon) connect(w http.ResponseWriter, r *http.Request) {
+	name := path.Base(path.Dir(r.URL.Path))
+	var body struct {
+		EndpointConfig struct {
+			IPAMConfig *struct{ IPv4Address string }
+		}
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	pinned := body.EndpointConfig.IPAMConfig != nil && body.EndpointConfig.IPAMConfig.IPv4Address != ""
+	call := "connect " + name
+	if pinned {
+		call += " at " + body.EndpointConfig.IPAMConfig.IPv4Address
+	}
+	d.calls = append(d.calls, call)
+	if d.refuse[name] || (pinned && d.refuseAddress[name]) {
+		d.refused(w)
+		return
+	}
+	if !d.forgets[name] {
+		d.attached = append(d.attached, name)
+	}
+}
+
+func (d *attachingDaemon) inspect(w http.ResponseWriter) {
+	if d.cannotInspect {
+		d.refused(w)
+		return
+	}
+	networks := map[string]any{}
+	for _, name := range d.attached {
+		networks[name] = map[string]any{}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"Id": attachTestNewID, "NetworkSettings": map[string]any{"Networks": networks}})
+}
+
+func (d *attachingDaemon) showNetwork(w http.ResponseWriter, name string) {
+	if d.lacks[name] {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"network ` + name + ` not found"}`))
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"Name": name})
+}
+
+func (d *attachingDaemon) createNetwork(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Name string }
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if d.lacks[body.Name] {
+		d.refused(w)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+	_, _ = w.Write([]byte(`{"Id":"` + body.Name + `-id"}`))
+}
+
+func (d *attachingDaemon) remove(w http.ResponseWriter, id string) {
+	d.calls = append(d.calls, "remove "+id)
+	if id != attachTestNewID {
+		return
+	}
+	if d.keepsReplacement {
+		d.refused(w)
+		return
+	}
+	d.replacementHoldsName = false
+}
+
+func (d *attachingDaemon) rename(w http.ResponseWriter, name string) {
+	d.calls = append(d.calls, "rename "+name)
+	if d.replacementHoldsName && name == attachTestName {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"message":"the container name is already in use"}`))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (d *attachingDaemon) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("API-Version", "1.44")
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == http.MethodDelete:
+		d.remove(w, path.Base(r.URL.Path))
+	case strings.HasSuffix(r.URL.Path, "/rename"):
+		d.rename(w, r.URL.Query().Get("name"))
+	case strings.HasSuffix(r.URL.Path, "/containers/create"):
+		d.create(w, r)
+	case strings.HasSuffix(r.URL.Path, "/containers/json"):
+		_, _ = w.Write([]byte(`[{"Id":"` + attachTestPriorID + `","Names":["/` + attachTestName + `"]}]`))
+	case strings.HasSuffix(r.URL.Path, "/containers/"+attachTestNewID+"/json"):
+		d.inspect(w)
+	case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+		_, _ = w.Write([]byte(`{"Id":"sha256:recorded","RepoDigests":[]}`))
+	case strings.HasSuffix(r.URL.Path, "/connect"):
+		d.connect(w, r)
+	case strings.HasSuffix(r.URL.Path, "/networks/create"):
+		d.createNetwork(w, r)
+	case strings.Contains(r.URL.Path, "/networks/"):
+		d.showNetwork(w, path.Base(r.URL.Path))
+	default:
+		_, _ = w.Write([]byte(`[]`))
+	}
+}
+
+func (d *attachingDaemon) client(t *testing.T) *client.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(d.serve))
+	t.Cleanup(srv.Close)
+	c, err := client.NewClientWithOpts(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// recreateOn runs an in-place recreate of the two-network container on a daemon.
+func recreateOn(t *testing.T, daemon *attachingDaemon, nets []NetworkSpec) (warnings []string, err error) {
+	t.Helper()
+	_, _, warnings, err = RecreateContainer(context.Background(), daemon.client(t), []byte(twoNetworkInspect), "", nil, nets, false)
+	return warnings, err
+}
+
+var (
+	setPriorAside     = "rename " + priorHoldingName
+	createReplacement = "create " + attachTestName
+	removeReplacement = "remove " + attachTestNewID
+	putPriorBackCall  = "rename " + attachTestName
+	removePriorCall   = "remove " + attachTestPriorID
+)
+
+func TestARecreateThatCannotAttachASecondaryNetworkReplacesNothing(t *testing.T) {
+	daemon := &attachingDaemon{refuse: map[string]bool{attachTestSecondary: true}}
+
+	_, err := recreateOn(t, daemon, nil)
+
+	if !errors.Is(err, ErrNothingReplaced) {
+		t.Fatalf("a recreate missing one of its networks must fail with nothing replaced, got %v", err)
+	}
+	if !strings.Contains(err.Error(), attachTestSecondary) || !strings.Contains(err.Error(), attachTestRefusal) {
+		t.Errorf("the error must name the network and the daemon's reason: %v", err)
+	}
+	want := []string{setPriorAside, createReplacement, "connect " + attachTestSecondary, removeReplacement, putPriorBackCall}
+	if !slices.Equal(daemon.calls, want) {
+		t.Errorf("calls = %v, want %v", daemon.calls, want)
+	}
+}
+
+// The one fallback there is: an address the backup pinned and this host will not
+// give. The container still joins its network, and the restore says what changed.
+func TestARefusedAddressFallsBackToADynamicOneAndSaysSo(t *testing.T) {
+	daemon := &attachingDaemon{refuseAddress: map[string]bool{attachTestSecondary: true}}
+
+	warnings, err := recreateOn(t, daemon, []NetworkSpec{{Name: attachTestSecondary, IPv4: attachTestAddress}})
+
+	if err != nil {
+		t.Fatalf("a refused address must not fail the recreate: %v", err)
+	}
+	said := strings.Join(warnings, "\n")
+	if !strings.Contains(said, attachTestAddress) || !strings.Contains(said, "dynamic address") {
+		t.Errorf("the fallback must be reported with the address that was lost: %q", said)
+	}
+	want := []string{setPriorAside, createReplacement, "connect " + attachTestSecondary + " at " + attachTestAddress, "connect " + attachTestSecondary, removePriorCall}
+	if !slices.Equal(daemon.calls, want) {
+		t.Errorf("calls = %v, want %v", daemon.calls, want)
+	}
+}
+
+func TestAnAddressFallbackThatIsRefusedTooReplacesNothing(t *testing.T) {
+	daemon := &attachingDaemon{refuse: map[string]bool{attachTestSecondary: true}}
+
+	_, err := recreateOn(t, daemon, []NetworkSpec{{Name: attachTestSecondary, IPv4: attachTestAddress}})
+
+	if !errors.Is(err, ErrNothingReplaced) {
+		t.Fatalf("a network joined neither at its address nor without one must fail the recreate, got %v", err)
+	}
+	if slices.Contains(daemon.calls, removePriorCall) {
+		t.Errorf("the original must not be removed: %v", daemon.calls)
+	}
+}
+
+func TestARecreateWithEveryNetworkAttachedReplacesItsContainer(t *testing.T) {
+	daemon := &attachingDaemon{}
+
+	warnings, err := recreateOn(t, daemon, nil)
+
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("err=%v warnings=%v", err, warnings)
+	}
+	want := []string{setPriorAside, createReplacement, "connect " + attachTestSecondary, removePriorCall}
+	if !slices.Equal(daemon.calls, want) {
+		t.Errorf("calls = %v, want %v", daemon.calls, want)
+	}
+}
+
+// An attachment the daemon answered yes to is still checked against what the
+// container is on, because that, not the answer, is what the application gets.
+func TestAnAttachmentTheDaemonDidNotKeepReplacesNothing(t *testing.T) {
+	daemon := &attachingDaemon{forgets: map[string]bool{attachTestSecondary: true}}
+
+	_, err := recreateOn(t, daemon, nil)
+
+	if !errors.Is(err, ErrNothingReplaced) || !strings.Contains(err.Error(), attachTestSecondary) {
+		t.Fatalf("a network the new container is not on must fail the recreate by name, got %v", err)
+	}
+	if slices.Contains(daemon.calls, removePriorCall) {
+		t.Errorf("the original must not be removed: %v", daemon.calls)
+	}
+}
+
+// A daemon accepts a network it does not have for a container that has not started,
+// and lists the container as on it. The container then fails when it starts, which
+// is after the original would have gone.
+func TestANetworkThatIsNotThereReplacesNothing(t *testing.T) {
+	for _, absent := range []string{attachTestPrimary, attachTestSecondary} {
+		t.Run(absent, func(t *testing.T) {
+			daemon := &attachingDaemon{lacks: map[string]bool{absent: true}}
+
+			warnings, err := recreateOn(t, daemon, nil)
+
+			if !errors.Is(err, ErrNothingReplaced) || !strings.Contains(err.Error(), absent) {
+				t.Fatalf("a network this host does not have must fail the recreate by name, got %v", err)
+			}
+			if slices.Contains(daemon.calls, removePriorCall) || !slices.Contains(daemon.calls, putPriorBackCall) {
+				t.Errorf("the original must be back under its name: %v", daemon.calls)
+			}
+			if said := strings.Join(warnings, "\n"); !strings.Contains(said, "could not be created") {
+				t.Errorf("why the network is not there must come back with the failure: %q", said)
+			}
+		})
+	}
+}
+
+func TestNetworksThatCannotBeConfirmedReplaceNothing(t *testing.T) {
+	daemon := &attachingDaemon{cannotInspect: true}
+
+	_, err := recreateOn(t, daemon, nil)
+
+	if !errors.Is(err, ErrNothingReplaced) {
+		t.Fatalf("networks nobody could confirm must not cost the original, got %v", err)
+	}
+	if slices.Contains(daemon.calls, removePriorCall) {
+		t.Errorf("the original must not be removed: %v", daemon.calls)
+	}
+}
+
+// A daemon that refuses endpoints at create still puts the container on its
+// network mode. Asking again to add the aliases is refused, and that is a network
+// the container is on without them, not one it is missing.
+func TestANetworkJoinedThroughItsModeIsNotAMissingOne(t *testing.T) {
+	daemon := &attachingDaemon{refuseCreateEndpoints: true, refuse: map[string]bool{attachTestPrimary: true}}
+
+	warnings, err := recreateOn(t, daemon, nil)
+
+	if err != nil {
+		t.Fatalf("the container is on both of its networks, so the recreate must go through: %v", err)
+	}
+	if !slices.Contains(daemon.calls, removePriorCall) {
+		t.Errorf("the original must have been replaced: %v", daemon.calls)
+	}
+	said := strings.Join(warnings, "\n")
+	if !strings.Contains(said, attachTestPrimary) || !strings.Contains(said, attachTestAlias) {
+		t.Errorf("the aliases that could not be applied must be reported: %q", said)
+	}
+}
+
+// With the replacement still holding the name the original cannot have it back.
+// That is not "nothing was replaced", and the caller is told where the original is.
+func TestAReplacementThatCannotBeRemovedIsReported(t *testing.T) {
+	daemon := &attachingDaemon{refuse: map[string]bool{attachTestSecondary: true}, keepsReplacement: true}
+
+	_, err := recreateOn(t, daemon, nil)
+
+	if err == nil || slices.Contains(daemon.calls, removePriorCall) {
+		t.Fatalf("err=%v calls=%v: the recreate must fail and leave the original", err, daemon.calls)
+	}
+	if errors.Is(err, ErrNothingReplaced) {
+		t.Errorf("the original is not under its name, so this is not a recreate that replaced nothing: %v", err)
+	}
+	for _, said := range []string{attachTestSecondary, "could not be removed", priorHoldingName} {
+		if !strings.Contains(err.Error(), said) {
+			t.Errorf("the error must say %q: %v", said, err)
+		}
+	}
+}

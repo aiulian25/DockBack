@@ -82,7 +82,7 @@ func TestSealManifestPerDestination(t *testing.T) {
 	sealDest(t, st, key, "d-plain", plainDir, "false")
 	sealDest(t, st, key, "d-fallback", fallbackDir, "") // unset → global (false by default)
 
-	locs := e.mirror(ctx, "run1", archiveKey, manBytes, nil, false, true, nil)
+	locs := e.mirror(ctx, "run1", archiveKey, manBytes, nil, false, true, repairPlan{})
 	if len(locs) != 3 {
 		t.Fatalf("expected 3 mirrored locations, got %d: %+v", len(locs), locs)
 	}
@@ -131,7 +131,8 @@ func TestSealManifestPerDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adopted, skipped, err := e.AdoptFromBackend(ctx, sealedBE, "sealed offsite", "d-sealed", "local")
+	adoption, err := e.AdoptFromBackend(ctx, sealedBE, "sealed offsite", "d-sealed", "local")
+	adopted, skipped := adoption.Adopted, adoption.Skipped
 	if err != nil {
 		t.Fatal(err)
 	}

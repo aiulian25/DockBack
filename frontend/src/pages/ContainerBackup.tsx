@@ -30,6 +30,7 @@ import BackupConsole from "../components/BackupConsole";
 import { useToast } from "../components/Toast";
 import { useStepUp } from "../components/StepUpDialog";
 import { announceRunEnd, runEndNotice } from "../lib/runNotice";
+import { backupRecordOutcome } from "../lib/runDone";
 import { usePoll } from "../hooks/usePoll";
 
 
@@ -490,7 +491,7 @@ export default function ContainerBackup() {
     const row = backups.find((b) => b.id === watchedId);
     if (!row || row.status === "running") return;
     setWatchedId(null);
-    announceRunEnd(toast, runEndNotice(`Backup of ${c?.name || row.target_name}`, "finished", row.status === "success" ? "ok" : "failed", row.error));
+    announceRunEnd(toast, runEndNotice(`Backup of ${c?.name || row.target_name}`, "finished", backupRecordOutcome(row.status), row.error));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backups, watchedId]);
 

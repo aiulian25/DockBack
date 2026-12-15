@@ -24,8 +24,14 @@ import (
 
 // mustStorage builds the local backup destination, panicking on failure (called
 // once at startup). v1 ships the local mounted-volume backend (PLAN §4.9).
+//
+// It is told which folders in the backups folder are DockBack's own, so that a
+// backups drive that is not mounted still reads as a folder that holds nothing
+// (storage.MountBacked): startup makes the scratch folders there either way, and
+// an app backup makes its own.
 func mustStorage(cfg *config.Config) storage.Backend {
-	b, err := storage.NewLocal(cfg.BackupsDir)
+	ownFolders := append(cfg.ScratchFoldersInBackups(), appBackupFolder)
+	b, err := storage.NewLocalWithOwnFolders(cfg.BackupsDir, ownFolders...)
 	if err != nil {
 		panic("init storage: " + err.Error())
 	}

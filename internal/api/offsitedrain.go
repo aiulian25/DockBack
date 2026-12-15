@@ -26,10 +26,11 @@ func (s *Server) startOffsiteDrain() {
 }
 
 func (s *Server) drainOffsiteOnce(now time.Time) {
-	if s.isStopping() {
+	end, admitted := s.admitWork()
+	if !admitted {
 		return
 	}
-	defer s.beginOp()()
+	defer end()
 	s.engine.DrainOffsite(s.rootContext(), now)
 	s.engine.RetryPendingDeletions(s.rootContext(), now)
 }

@@ -71,7 +71,7 @@ func TestMirrorAppliesAndRecordsRetentionLock(t *testing.T) {
 	lockDest(t, st, key, "d-locked", lockedDir, 30)
 	lockDest(t, st, key, "d-plain", plainDir, 0)
 
-	locs := e.mirror(ctx, "run1", lockArchiveKey, manBytes, nil, false, true, nil)
+	locs := e.mirror(ctx, "run1", lockArchiveKey, manBytes, nil, false, true, repairPlan{})
 	if len(locs) != 2 {
 		t.Fatalf("want 2 locations, got %+v", locs)
 	}

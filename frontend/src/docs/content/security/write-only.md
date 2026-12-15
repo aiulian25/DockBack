@@ -16,18 +16,38 @@ This is a genuine trade, not a free win, and it is worth understanding before yo
 
 What still works on write-only backups:
 
-- **Integrity checking** — the ciphertext SHA-256 and the signed manifest are verified exactly as before, so corruption, truncation and tampering are still caught.
-- **Everything that doesn't need the contents** — scheduling, mirroring to destinations, retention and pruning, immutability, alerts, the audit trail.
+- **Integrity checking of the stored copy** — the ciphertext SHA-256 and the signed manifest are verified exactly as before, so corruption, truncation and tampering are still caught. This alone is what marks a write-only backup **Verified**: see *What Verified means on a write-only backup* below.
+- **Everything that doesn't need the contents** — scheduling, mirroring to destinations, retention and pruning, immutability, alerts, the audit trail. One thing retention will not do: let a write-only backup that was never opened retire the last backup DockBack did read back. That one stays, on top of your retention count, until a write-only backup has been verified with the offline key loaded, or you delete it yourself.
 - **Offline recovery** — fully, with the standalone Python tool (see below).
 
 What stops working on write-only backups:
 
-- **Deep verification** — the decrypt-and-walk pass that opens the archive and checks every entry.
+- **The read-back in always-on verification** — the full decrypt, decompress and archive walk that opens the archive, checks every entry and looks at each database dump's header. On a backup that is not write-only it runs every time. Here it cannot.
+- **Deep verification** — importing each database dump into a throwaway container.
 - **Automatic restore drills** — DockBack cannot test-restore what it cannot open. These backups are *skipped*, not failed: you will not get "drill failed" alerts for them.
 - **Standby rehearsals** on a fallback node.
 - **Cross-backup file search** and **generation diffs** — both read the file index inside the archive.
 - **Incremental backups** — a delta is built by diffing against the previous backup's index, which lives inside the previous ciphertext. Write-only backups therefore always capture **in full**. Expect more storage and longer runs.
 - **Restore-confidence grade caps at B** — grade A requires a passed drill. This is honest rather than punitive: an untested backup really does carry less proof.
+
+## What Verified means on a write-only backup
+
+The badge, the filter and the API use one word, **Verified**, for every backup. On a write-only backup it covers less, and it is worth being exact about how much.
+
+| What is known | Ordinary backup | Write-only backup |
+|---|---|---|
+| **What it holds**: the manifest's list of volumes, databases and anything left out | Recorded | Recorded |
+| **The stored copy is intact**: the stored ciphertext hashes to what DockBack recorded, and the manifest's signature holds | Checked | Checked |
+| **The archive opens and reads**: full decrypt and decompress, every archive member, each database dump's header | Checked | **Not checked** |
+| **A restore works**: deep verification, a restore drill, a test restore | Opt-in | **Only by hand, with the offline key** |
+
+**Verified** on a write-only backup therefore means that the bytes in storage are the bytes DockBack wrote. It does **not** mean that the archive decrypts, that the key on your recovery sheet opens it, or that a restore would work. Nothing has tried.
+
+You can see which kind of **Verified** a backup has. Its row carries a **write-only** chip beside the badge, the badge's tooltip reads *Stored copy verified*, and the verification report in the backup's drawer lists `archive-payload`, with the note that the payload cannot be inspected without the offline private key, where an ordinary backup lists `archive-complete`.
+
+DockBack reads a write-only backup's contents only while its own offline key is in memory for a restore. That is why the grade caps at B, and why retention keeps the last backup DockBack did read back.
+
+A verification that runs during such a restore lists `archive-complete` on the write-only backup, because that time the contents were read. Later checks of the stored bytes do not lose that. While the local archive still hashes to the same value, the report keeps an `archive-read-earlier` line that says when the contents were read, and retention goes on counting the backup as read back. If the stored bytes change, the check fails and nothing is carried over.
 
 ## When to use it
 
@@ -64,6 +84,32 @@ You will be asked to confirm your password first, the same as revealing the mast
 Worth doing when you first set up write-only mode, whenever you rotate the keypair, and on whatever cadence you already use to test restores. A recovery key you have never tested is a backup you have never tested.
 
 > If the fingerprint shown on a failure is not the one on your recovery sheet, you are holding a key for a different keypair. Find the right sheet before concluding anything is wrong with the backup.
+
+## Prove a write-only backup before you rely on it
+
+Checking the key proves the key. It reads one frame, so it says nothing about the rest of the archive.
+
+Before you count on write-only backups, prove a whole one with the offline key, on a machine you are content to have that key on. Do it before you retire the host the backups came from, wipe its disks, or delete the last ordinary backup of the same data: after that, an untested write-only backup is all you have.
+
+Three checks, each proving more than the one before:
+
+1. **The key opens it.** *Verify this key*, above. It takes seconds.
+2. **The whole archive decrypts and reads.** Take the backup's `.dback` file and the `.manifest.json` beside it from the copy you would restore from, which is an offsite copy if losing the host is what you are planning for. Then run the standalone script:
+
+   ```
+   python3 dockback-recover.py \
+     --private-key @privkey.txt \
+     --manifest myapp.dback.manifest.json \
+     --in myapp.dback --verify --out restored.tar
+   tar -tf restored.tar
+   ```
+
+   `--verify` checks the file against the hash in its manifest. Decrypting then authenticates every block and stops at the first that fails, and listing the tar walks every member. If the script says it could not decompress the archive, run the command it prints before you list it. A clean run is the read-back that DockBack could not do.
+3. **A restore works.** Restore the backup with **Restore as a copy** ticked and the key pasted. DockBack brings it up as a new, isolated container and leaves the original alone. Then look at the data in the copy. This is the rehearsal a restore drill would have been.
+
+Do this when you turn the mode on, after you rotate the keypair, and as often as you would have run restore drills. Prove a backup of each container that matters, not one backup for the whole fleet.
+
+DockBack does not know that you did any of this. The badge still says **Verified**, the grade stays capped, and retention goes on keeping the last backup it read back itself. Keep your own note of what you proved and when.
 
 ## Restoring a write-only backup
 

@@ -3,6 +3,7 @@ package dockercli
 import (
 	"context"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -21,11 +22,10 @@ import (
 
 // FSUsage describes the filesystem a host path resolves to.
 type FSUsage struct {
-	// Filesystem is the device or source as df reports it.
+	// Filesystem is the device or source as df reports it: what makes two paths
+	// on one host different answers. Where the host mounts it is not known to a
+	// helper that is given one folder, and is not reported.
 	Filesystem string
-	// MountPoint is the filesystem's mount point — the thing that makes two
-	// paths on one host different answers.
-	MountPoint string
 	// FreeBytes is space available to an unprivileged writer, which is what a
 	// restore actually gets: it excludes the root-reserved blocks that make
 	// "free" and "available" different numbers.
@@ -42,11 +42,18 @@ type FSUsage struct {
 // of granularity does not change any decision made about gigabytes.
 const dfCommand = "df -Pk"
 
+// daemonOwnFile is a file the daemon keeps in its data root for every container
+// and mounts into it, so a helper that is given nothing still has one path on
+// that filesystem.
+const daemonOwnFile = "/etc/hostname"
+
 // FSFreeBytes reports the filesystem backing a host path.
 //
-// The path need not exist yet — a restore asks about a directory it has not
-// created. The probe walks up to the nearest existing ancestor, which is on the
-// same filesystem as the path would be, unless something else gets mounted in
+// The helper is given that path and nothing else of the host, read-only, and
+// runs as nobody. The path need not exist yet — a restore asks about a
+// directory it has not created — and a check must not create it. The helper is
+// then given the nearest folder above it that the host has, which is on the
+// same filesystem as the path would be unless something else gets mounted in
 // between; that is the right answer for the question being asked.
 func FSFreeBytes(ctx context.Context, c *client.Client, hostPath string) (FSUsage, error) {
 	clean := strings.TrimSpace(hostPath)
@@ -62,30 +69,49 @@ func FSFreeBytes(ctx context.Context, c *client.Client, hostPath string) (FSUsag
 	if err := ensureSidecar(ctx, c); err != nil {
 		return FSUsage{}, err
 	}
-	created, err := c.ContainerCreate(ctx,
-		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "60"}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{"/:" + hostProbeMount + ":ro"}}),
-		nil, nil, "")
+	id, _, err := createGivenNearest(ctx, lookerCreator(c), path.Clean(clean))
 	if err != nil {
 		return FSUsage{}, fmt.Errorf("free-space probe sidecar create: %w", err)
 	}
-	defer removeContainer(c, created.ID)
-	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+	if id == "" {
+		return FSUsage{}, fmt.Errorf("free-space probe found no folder at or above %q", hostPath)
+	}
+	defer removeContainer(c, id)
+	return freeBytesAt(ctx, c, id, hostLookFirst)
+}
+
+// DaemonStoreFreeBytes reports the filesystem the daemon keeps its own files on:
+// its volumes, unless they were put on another disk than the rest of its data
+// root.
+//
+// The helper is given nothing of the host. The data root holds every volume
+// there is, which is not a thing to hand to a helper for the sake of one
+// number, so it asks about the one file the daemon places in every container
+// from that same data root.
+func DaemonStoreFreeBytes(ctx context.Context, c *client.Client) (FSUsage, error) {
+	ctx, cancel := context.WithTimeout(ctx, hostProbeTimeout)
+	defer cancel()
+	if err := ensureSidecar(ctx, c); err != nil {
+		return FSUsage{}, err
+	}
+	id, err := lookerCreator(c)(ctx, nil)
+	if err != nil {
+		return FSUsage{}, fmt.Errorf("free-space probe sidecar create: %w", err)
+	}
+	defer removeContainer(c, id)
+	return freeBytesAt(ctx, c, id, daemonOwnFile)
+}
+
+// freeBytesAt starts a helper and asks df about one path inside it.
+func freeBytesAt(ctx context.Context, c *client.Client, id, inHelper string) (FSUsage, error) {
+	if err := c.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
 		return FSUsage{}, fmt.Errorf("free-space probe sidecar start: %w", err)
 	}
-
-	out, err := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", dfScript(clean)})
+	out, err := ExecCapture(ctx, c, id, []string{"sh", "-c", dfCommand + " " + shQuote(inHelper)})
 	if err != nil {
 		return FSUsage{}, fmt.Errorf("free-space probe: %w", err)
 	}
-	return parseDFOutput(string(out), hostProbeMount)
-}
-
-// dfScript walks to the nearest existing ancestor and asks df about it.
-func dfScript(hostPath string) string {
-	return "p=" + shQuote(hostProbeMount+hostPath) + "; " +
-		`while [ ! -e "$p" ] && [ "$p" != "/" ]; do p=$(dirname "$p"); done; ` +
-		dfCommand + ` "$p"`
+	return parseDFOutput(string(out))
 }
 
 // parseDFOutput reads one df -Pk report.
@@ -93,12 +119,9 @@ func dfScript(hostPath string) string {
 // Fields are counted from the END. A device name can contain spaces (an NFS or
 // CIFS export routinely does), and only the five trailing columns are fixed, so
 // splitting from the left would mis-assign every number on exactly the hosts
-// R5 §3 is about.
-//
-// mountPrefix, when the report came from a probe that bound the host at a
-// prefix, is stripped from the mount point so the caller sees the host's own
-// path rather than the sidecar's view of it.
-func parseDFOutput(out, mountPrefix string) (FSUsage, error) {
+// R5 §3 is about. The last column is where the helper sees the filesystem, which
+// says nothing about the host, and is not read.
+func parseDFOutput(out string) (FSUsage, error) {
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) < 6 || strings.EqualFold(fields[0], "Filesystem") {
@@ -117,17 +140,8 @@ func parseDFOutput(out, mountPrefix string) (FSUsage, error) {
 		if terr != nil {
 			total = 0
 		}
-		mount := fields[n-1]
-		if mountPrefix != "" && strings.HasPrefix(mount, mountPrefix) {
-			if trimmed := strings.TrimPrefix(mount, mountPrefix); trimmed != "" {
-				mount = trimmed
-			} else {
-				mount = "/"
-			}
-		}
 		return FSUsage{
 			Filesystem: strings.Join(fields[:n-5], " "),
-			MountPoint: mount,
 			FreeBytes:  avail,
 			TotalBytes: total,
 		}, nil
@@ -147,8 +161,8 @@ func parseDFBlocks(field string) (int64, error) {
 // DockerRootDir is where the daemon keeps its volumes and images.
 //
 // A clone gets fresh named volumes rather than the source's bind paths, so this
-// is the filesystem its data actually lands on — asking about the recorded bind
-// sources would measure a disk the clone never touches.
+// is where its data actually lands — asking about the recorded bind sources
+// would measure a disk the clone never touches. DaemonStoreFreeBytes measures it.
 func DockerRootDir(ctx context.Context, c *client.Client) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

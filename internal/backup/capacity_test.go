@@ -7,7 +7,11 @@ import (
 	"dockback/internal/dockercli"
 )
 
-const gb = int64(1) << 30
+const (
+	gb = int64(1) << 30
+	// rootDevice is how df names the disk these verdicts are about.
+	rootDevice = "/dev/sda1"
+)
 
 func TestRestoreCapacityVerdict(t *testing.T) {
 	for _, tc := range []struct {
@@ -69,7 +73,7 @@ func TestRestoreCapacityVerdict(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := EvaluateRestoreCapacity(tc.payload,
-				dockercli.FSUsage{FreeBytes: tc.free, TotalBytes: tc.total, MountPoint: "/"},
+				dockercli.FSUsage{FreeBytes: tc.free, TotalBytes: tc.total, Filesystem: rootDevice},
 				"/opt/docker/immich", false)
 			if got.Refuse != tc.wantRefuse {
 				t.Errorf("refuse = %v, want %v (after %s, margin %s)",
@@ -86,13 +90,13 @@ func TestRestoreCapacityVerdict(t *testing.T) {
 // operator cannot tell whether to free space, remap, or pick another snapshot.
 func TestRestoreCapacityRefusalNamesTheNumbers(t *testing.T) {
 	c := EvaluateRestoreCapacity(70*gb,
-		dockercli.FSUsage{FreeBytes: 74 * gb, TotalBytes: 98 * gb, MountPoint: "/"},
+		dockercli.FSUsage{FreeBytes: 74 * gb, TotalBytes: 98 * gb, Filesystem: rootDevice},
 		"/home/user/docker/immich", false)
 	if !c.Refuse {
 		t.Fatal("this shape must refuse")
 	}
 	msg := c.RefusalMessage("immich")
-	for _, want := range []string{"immich", "/home/user/docker/immich", "70.0 GB", "74.0 GB", "remap"} {
+	for _, want := range []string{"immich", "/home/user/docker/immich", "(on " + rootDevice + ")", "70.0 GB", "74.0 GB", "remap"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal must mention %q: %s", want, msg)
 		}

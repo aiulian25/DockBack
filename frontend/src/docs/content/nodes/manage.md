@@ -17,7 +17,7 @@ Removing a node (**Forget node**) disconnects DockBack from that server and **pe
 Two things can stand in the way:
 
 - **A container on hold.** A server with a container that is on hold after a suspected mass-change event (see **Ransomware tripwire**) cannot be removed. Review the container and clear its hold first.
-- **A copy that cannot be deleted.** If a backup has a copy that is locked, or on a destination that does not answer, that backup stays in **Backups** as **Deletion incomplete** after the server is gone. DockBack removes it once the copy can be deleted.
+- **A copy that cannot be deleted.** If a backup has a copy that is locked, on a destination that does not answer, or in a folder whose drive is not mounted, that backup stays in **Backups** as **Deletion incomplete** after the server is gone. DockBack removes it once the copy can be deleted.
 
 Removing a node is not the same as removing a **cluster**: removing a cluster only removes a grouping and never disconnects a server.
 

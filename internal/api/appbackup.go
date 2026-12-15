@@ -23,6 +23,10 @@ import (
 // DB is small; this is a generous DoS guard).
 const maxAppRestoreBytes = 1 << 30 // 1 GiB
 
+// appBackupFolder is the folder in the backups folder that application backups
+// are kept in.
+const appBackupFolder = "_app"
+
 // appBackupDir is where stored application backups live (a dedicated subdir of
 // the backups volume, kept apart from container backups).
 func (s *Server) appBackupDir() string {
@@ -32,7 +36,7 @@ func (s *Server) appBackupDir() string {
 	if s.cfg.BackupsDir == "" {
 		panic("appBackupDir: cfg.BackupsDir is unset")
 	}
-	return filepath.Join(s.cfg.BackupsDir, "_app")
+	return filepath.Join(s.cfg.BackupsDir, appBackupFolder)
 }
 
 // handleAppBackupInfo reports what the UI needs to render the card header: the

@@ -37,9 +37,11 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 MAGIC = b"DBACKv1"
 # App-backups (DockBack's own control-plane DB) are a distinct artifact. A v2
@@ -290,14 +292,78 @@ def load_manifest(path, key):
         die("manifest %s is not valid JSON: %s" % (path, e))
 
 
+MANIFEST_SUFFIX = ".manifest.json"
+SEALED_MANIFEST_SUFFIX = ".manifest.json.enc"
+SIGNATURE_SUFFIX = ".sig"
+# Must match manifestHMACKey in internal/crypto/crypto.go exactly.
+MANIFEST_SIGNING_LABEL = b"dockback-manifest-hmac-v1"
+# A sealed manifest is nonce||ciphertext, and its nonce is this long.
+SEALED_NONCE_BYTES = 12
+
+
 def find_manifest(in_path):
     """Locate the manifest sidecar next to the archive if --manifest wasn't given.
     DockBack writes it as '<archive>.manifest.json' (or '.enc' when sealed)."""
-    for suffix in (".manifest.json", ".manifest.json.enc"):
+    for suffix in (MANIFEST_SUFFIX, SEALED_MANIFEST_SUFFIX):
         cand = in_path + suffix
         if os.path.exists(cand):
             return cand
     return None
+
+
+def manifest_signature(raw, master):
+    """The signature DockBack writes beside a readable manifest, as
+    '<manifest>.sig': hex HMAC-SHA256 of the manifest's bytes, under a key derived
+    from the master key (SignManifest in internal/crypto/crypto.go)."""
+    signing_key = hmac.new(master, MANIFEST_SIGNING_LABEL, hashlib.sha256).digest()
+    return hmac.new(signing_key, raw, hashlib.sha256).hexdigest()
+
+
+def is_own_manifest(path, master):
+    """Whether DockBack wrote this manifest under this key: a sealed one that
+    opens, or a readable one whose signature beside it matches. It is the rule
+    DockBack itself adopts a destination's backups by (readVerifiedManifest)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if path.endswith(SEALED_MANIFEST_SUFFIX):
+        try:
+            gcm_open(master, raw[:SEALED_NONCE_BYTES], raw[SEALED_NONCE_BYTES:], None)
+        except Exception:
+            return False
+        return True
+    try:
+        with open(path + SIGNATURE_SUFFIX, "rb") as f:
+            recorded = f.read().strip()
+    except OSError:
+        return False
+    return hmac.compare_digest(manifest_signature(raw, master).encode("ascii"), recorded)
+
+
+def load_chain_manifest(paths, master):
+    """The manifest of one generation of a chain, from the first of these files
+    that DockBack wrote under this key.
+
+    A chain's manifests say which paths to remove before each delta is laid over
+    the generation before it. They lie beside the archives, where whoever can
+    write to the destination can change them, so one that is not DockBack's own
+    stops the chain instead of being followed."""
+    for path in paths:
+        if is_own_manifest(path, master):
+            return load_manifest(path, master)
+    die("not following %s: it is not a manifest DockBack wrote under this key.\n"
+        "  A readable manifest counts only with its signature beside it, as\n"
+        "  '<archive>%s%s', and a sealed one only when this key opens it.\n"
+        "  If the signature files were left behind, copy them beside their archives.\n"
+        "  If they are there, the manifest was changed after the backup, or the\n"
+        "  backup was made under another key. Each generation can still be recovered\n"
+        "  by itself, without --apply-chain: that removes nothing."
+        % (" or ".join(paths), MANIFEST_SUFFIX, SIGNATURE_SUFFIX))
+
+
+def chain_manifests_beside(archive_path):
+    """The manifest files that lie beside one archive of a chain, sealed first."""
+    candidates = (archive_path + SEALED_MANIFEST_SUFFIX, archive_path + MANIFEST_SUFFIX)
+    return [path for path in candidates if os.path.exists(path)]
 
 
 # --------------------------------------------------------------------------
@@ -693,12 +759,107 @@ def _decrypt_one_to_tar(dback_path, manifest, master, out_tar, private_key=None)
             os.remove(tmp_c)
 
 
+FULL_MEMBER = "volumes.tar"
+DELTA_MEMBER = "volumes-delta.tar"
+EXTRACT_STEP = "     tar -xOf %s %s | tar --numeric-owner -xpf - -C RESTORE_DIR"
+NOTHING_TO_EXTRACT_STEP = "     # no file changed since the generation before: there is nothing to extract"
+ORDER_FILE = "APPLY_ORDER.txt"
+# A delete list holds one path after another, each ended by a NUL byte, so that
+# a name with a line break in it stays one path. DockBack's own restore hands
+# its list to xargs the same way.
+DELETE_LIST_SUFFIX = ".removed.list"
+PATH_END = "\0"
+READ_LIST_STEP = "     # to read the list first: tr '\\0' '\\n' < %s"
+REMOVE_STEP = "     (cd RESTORE_DIR && xargs -0 rm -rf -- < ../%s)"
+LEFT_OUT_STEP = ("     # left out of that list: %d path(s) that are absolute, climb out of RESTORE_DIR "
+                 "or hold a NUL byte. No backup writes such a path.")
+ID_SHOWN = 12
+UNNAMED_GENERATION = "gen"
+NAME_SAFE = re.compile(r"[A-Za-z0-9_-]+")
+CLIMBS_OUT = ".."
+
+
+def _short_id(manifest):
+    """The start of a generation's id, for the file names the tool writes and
+    the shell lines of the order: only characters that mean nothing to a shell
+    or in a path."""
+    short = str(manifest.get("backup_id") or "")[:ID_SHOWN]
+    if not NAME_SAFE.fullmatch(short):
+        return UNNAMED_GENERATION
+    return short
+
+
+def _stays_inside(path):
+    """Whether a path of a delete list is relative and stays inside the folder
+    it is removed from, which is what DockBack's own restore asks of one
+    (sanitizeVolPaths in internal/backup/volindex.go)."""
+    if not isinstance(path, str) or not path.strip():
+        return False
+    if path.startswith("/") or PATH_END in path:
+        return False
+    return CLIMBS_OUT not in path.split("/")
+
+
+def _delete_list(manifest):
+    """The paths a delta removes before it is laid over the generation before
+    it, and how many of the manifest's were left out."""
+    listed = (manifest.get("replaced") or []) + (manifest.get("deleted") or [])
+    kept = [path for path in listed if _stays_inside(path)]
+    return kept, len(listed) - len(kept)
+
+
+def _removal_steps(out_dir, list_name, manifest):
+    """The APPLY_ORDER lines that remove what one delta saw deleted or replaced,
+    after writing the list they read. No lines when the delta removes nothing."""
+    kept, left_out = _delete_list(manifest)
+    steps = []
+    if kept:
+        with open(os.path.join(out_dir, list_name), "wb") as listed:
+            listed.write("".join(path + PATH_END for path in kept).encode("utf-8", "surrogateescape"))
+        steps.append("     # first remove %d path(s) listed in %s:" % (len(kept), list_name))
+        steps.append(READ_LIST_STEP % list_name)
+        steps.append(REMOVE_STEP % list_name)
+    if left_out:
+        print("warning: %d path(s) of %s's delete list were left out: they are absolute, climb out "
+              "of the folder being restored or hold a NUL byte" % (left_out, _short_id(manifest)),
+              file=sys.stderr)
+        steps.append(LEFT_OUT_STEP % left_out)
+    return steps
+
+
+def _member_size(tar_path, member):
+    """Size in bytes of one member of a plain tar. None when it holds no such
+    member, or when this reader cannot take the tar: the size only words a line
+    of the order, and must never be what stops a recovery."""
+    try:
+        with tarfile.open(tar_path) as archive:
+            for entry in archive:
+                if entry.name == member:
+                    return entry.size
+    except (tarfile.TarError, OSError):
+        return None
+    return None
+
+
+def _extract_step(out_tar, tar_name, manifest):
+    """The APPLY_ORDER line that lays one generation's files over RESTORE_DIR.
+    A delta taken when no file had changed holds a zero-byte volumes-delta.tar,
+    which tar refuses as "not a tar archive", so its line says there is nothing
+    to extract instead of asking for a step that fails."""
+    if not manifest.get("incremental"):
+        return EXTRACT_STEP % (tar_name, FULL_MEMBER)
+    if _member_size(out_tar, DELTA_MEMBER) == 0:
+        return NOTHING_TO_EXTRACT_STEP
+    return EXTRACT_STEP % (tar_name, DELTA_MEMBER)
+
+
 def apply_chain(args, master, private_key=None):
     """Resolve an incremental backup's parent chain from a directory of .dback files
     and emit ordered plain tars plus an APPLY_ORDER.txt describing how to rebuild the
     volume state (F61): extract the full baseline, then for each delta remove the paths
-    it deleted or replaced and extract it OVER the result. Fails closed if any link is missing or its recorded
-    parent checksum doesn't match (the same cryptographic pin the app enforces)."""
+    it deleted or replaced and extract it OVER the result. Fails closed if any link is missing, if its recorded
+    parent checksum doesn't match (the same cryptographic pin the app enforces), or if a manifest of the folder
+    is not one DockBack wrote under this key."""
     chain_dir = args.apply_chain
     if not os.path.isdir(chain_dir):
         die("--apply-chain must be a directory containing the chain's .dback files: %s" % chain_dir)
@@ -709,19 +870,21 @@ def apply_chain(args, master, private_key=None):
         if not name.endswith(".dback"):
             continue
         p = os.path.join(chain_dir, name)
-        mpath = find_manifest(p)
-        if not mpath:
+        beside = chain_manifests_beside(p)
+        if not beside:
             continue
-        man = load_manifest(mpath, master)
+        man = load_chain_manifest(beside, master)
         bid = man.get("backup_id")
         if bid:
             by_id[bid] = {"dback": p, "man": man}
 
     # Start from the target archive's manifest and walk parents to the full baseline.
-    target_mpath = args.manifest or find_manifest(args.infile)
-    if not target_mpath:
+    if args.manifest and not os.path.exists(args.manifest):
+        die("manifest not found: %s" % args.manifest)
+    target_manifests = [args.manifest] if args.manifest else chain_manifests_beside(args.infile)
+    if not target_manifests:
         die("cannot find the manifest for --in; pass --manifest")
-    target_man = load_manifest(target_mpath, master)
+    target_man = load_chain_manifest(target_manifests, master)
     chain = []
     seen = set()
     cur = target_man.get("backup_id")
@@ -763,25 +926,19 @@ def apply_chain(args, master, private_key=None):
     for i, node in enumerate(chain):
         man = node["man"]
         kind = "full baseline" if not man.get("incremental") else "delta"
-        tar_name = "%02d_%s.tar" % (i, (man.get("backup_id") or "gen")[:12])
+        generation = "%02d_%s" % (i, _short_id(man))
+        tar_name = generation + ".tar"
         out_tar = os.path.join(out_dir, tar_name)
-        print("Decrypting %s (%s)…" % (man.get("backup_id", "?")[:12], kind))
+        print("Decrypting %s (%s)…" % (_short_id(man), kind))
         _decrypt_one_to_tar(node["dback"], man, master, out_tar, private_key)
         order_lines.append("%d) %s  [%s]" % (i + 1, tar_name, kind))
-        removed = (man.get("replaced") or []) + (man.get("deleted") or [])
-        if removed:
-            removed_name = "%02d_%s.removed.txt" % (i, (man.get("backup_id") or "gen")[:12])
-            with open(os.path.join(out_dir, removed_name), "w") as rf:
-                rf.write("\n".join(removed) + "\n")
-            order_lines.append("     # first remove %d path(s) listed in %s:" % (len(removed), removed_name))
-            order_lines.append("     (cd RESTORE_DIR && xargs -a ../%s -d '\\n' rm -rf --)" % removed_name)
-        member = "volumes-delta.tar" if man.get("incremental") else "volumes.tar"
-        order_lines.append("     tar -xOf %s %s | tar --numeric-owner -xpf - -C RESTORE_DIR" % (tar_name, member))
+        order_lines.extend(_removal_steps(out_dir, generation + DELETE_LIST_SUFFIX, man))
+        order_lines.append(_extract_step(out_tar, tar_name, man))
         order_lines.append("")
-    with open(os.path.join(out_dir, "APPLY_ORDER.txt"), "w") as of:
+    with open(os.path.join(out_dir, ORDER_FILE), "w") as of:
         of.write("\n".join(order_lines))
     print("\nRecovered %d generation(s) into: %s" % (len(chain), out_dir))
-    print("Follow: %s" % os.path.join(out_dir, "APPLY_ORDER.txt"))
+    print("Follow: %s" % os.path.join(out_dir, ORDER_FILE))
 
 
 def main():
@@ -806,7 +963,9 @@ def main():
     ap.add_argument("--apply-chain", metavar="DIR",
                     help="for an incremental backup: resolve the parent chain from the "
                          ".dback files in DIR and emit ordered tars + APPLY_ORDER.txt "
-                         "(--out is the output directory)")
+                         "(--out is the output directory). DIR must also hold what DockBack "
+                         "wrote beside each archive: its manifest, and for a readable "
+                         "manifest the .sig file that signs it")
     args = ap.parse_args()
 
     if not os.path.exists(args.infile):

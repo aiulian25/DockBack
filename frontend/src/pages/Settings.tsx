@@ -9,8 +9,12 @@ import {
 } from "lucide-react";
 import { minPasswordLength, PASSWORD_LEN_FLOOR, PASSWORD_LEN_CEILING } from "../lib/passwordPolicy";
 import { WEEKDAYS } from "../lib/format";
+import { keptRecoveryPointsNote } from "../lib/retentionReasons";
+import { adoptionNotices } from "../lib/adoptionNotice";
+import { backfillHandled, backfillNeedsSomeone, backfillOutcomes, startedBackfill } from "../lib/backfillStatus";
+import { SCHEDULES_CHANGED_NOTICE_MS, newScheduleDraftId, planScheduleSave, saveSchedules, schedulesChangedNotice } from "../lib/scheduleSave";
 import ExportPresetsCard from "../components/ExportPresetsCard";
-import { api, AdoptSkip, Destination, Policy, Schedule, Node, Container, AppBackup, AppDest, AppBackupSchedule, MigrateLayoutStatus, NamedSchedule, RetentionPreview, ScheduleTarget, ApiToken, SessionDevice, StepUpError, EgressAudit, fmtBytes, fmtAgo } from "../api";
+import { api, AdoptSkip, BackfillStatus, Destination, Policy, Schedule, Node, Container, AppBackup, AppDest, AppBackupSchedule, MigrateLayoutStatus, NamedSchedule, RetentionPreview, ScheduleChangedError, ScheduleTarget, ApiToken, SessionDevice, StepUpError, EgressAudit, fmtBytes, fmtAgo } from "../api";
 import { Button, Card, Input, Label, Select, Modal } from "../components/ui";
 import { useToast } from "../components/Toast";
 import { useStepUp } from "../components/StepUpDialog";
@@ -44,6 +48,23 @@ function destIcon(type: string) {
 // two-instance mix-up the operator cannot tell whether those 7 are harmless
 // duplicates or backups they can no longer read. Foreign-key skips lead, because
 // they are the only ones that usually need a decision.
+// LastBackfillLine: what a destination's last backfill did, once it has finished.
+// The card used to show a backfill only while it ran, and then by a count that
+// took every send for a copy that arrived (DBC-008). The server keeps the last
+// run's counts until it restarts.
+function LastBackfillLine({ status }: { status?: BackfillStatus }) {
+  if (!status || status.running || status.total === 0) return null;
+  const tone = backfillNeedsSomeone(status) ? "text-warning" : "text-on-surface-variant";
+  return (
+    <div
+      className={`mt-2 text-right text-xs ${tone}`}
+      title="Deferred copies are sent by themselves when the upload window opens or an earlier generation has arrived. A copy that failed or was not sent says why on its own backup."
+    >
+      Last backfill: {backfillOutcomes(status).join(" · ")} of {status.total}
+    </div>
+  );
+}
+
 function AdoptSkipList({ skips, onDismiss }: { skips?: AdoptSkip[]; onDismiss: () => void }) {
   if (!skips || skips.length === 0) return null;
   const foreign = skips.filter((s) => s.reason === "foreign key");
@@ -404,7 +425,8 @@ function SettingsInner() {
   const [lastRun, setLastRun] = useState(0);
   const [caughtUp, setCaughtUp] = useState(false);
   // Named backup schedules (F6): a list of independent schedules replacing the
-  // single global one. Drafts (not yet saved) carry id "".
+  // single global one. Drafts (not yet saved) carry id "", and the id they are
+  // to be saved under as draft_id.
   const [scheds, setScheds] = useState<NamedSchedule[]>([]);
   const [schedsBaseline, setSchedsBaseline] = useState<NamedSchedule[]>([]);
   const [runningId, setRunningId] = useState("");
@@ -528,19 +550,25 @@ function SettingsInner() {
 
   // Persist the schedule list as a diff against the last-saved baseline: rows
   // gone from the list are deleted, drafts (id "") are created, and changed rows
-  // are updated. Then reload so ids/next-run reflect the server.
+  // are updated. Then reload so ids/next-run reflect the server. A schedule the
+  // server would not write, because it is no longer the one this page listed, does
+  // not stop the others; the reloaded list shows it as it is saved, and the save
+  // ends as a failure that says which one it was.
   const persistScheds = useCallback(async (): Promise<NamedSchedule[]> => {
-    const cur = schedsRef.current, base = schedsBaseRef.current;
-    const curIds = new Set(cur.filter((x) => x.id).map((x) => x.id));
-    for (const b of base) if (b.id && !curIds.has(b.id)) await api.deleteSchedule(b.id);
-    for (const sc of cur) {
-      if (!sc.id) { await api.addSchedule(sc); continue; }
-      const b = base.find((x) => x.id === sc.id);
-      if (!b || JSON.stringify(sc) !== JSON.stringify(b)) await api.updateSchedule(sc.id, sc);
-    }
-    return await loadScheds();
+    const notWritten = await saveSchedules(planScheduleSave(schedsRef.current, schedsBaseRef.current), api);
+    const saved = await loadScheds();
+    if (notWritten.length > 0) throw new ScheduleChangedError(schedulesChangedNotice(notWritten));
+    return saved;
   }, []);
-  const saveScheds = useCallback(async () => { await persistScheds(); }, [persistScheds]);
+  // The save bar shows a failure only beside unsaved changes, and after the reload
+  // there are none: the notice goes where it stays up.
+  const saveScheds = useCallback(async () => {
+    try { await persistScheds(); }
+    catch (failure) {
+      if (failure instanceof ScheduleChangedError) toast.error(failure.message, SCHEDULES_CHANGED_NOTICE_MS);
+      throw failure;
+    }
+  }, [persistScheds, toast]);
 
   // Stable Discard handlers — revert each section to its last-saved baseline. The
   // two settings-map sections (encryption, tuning) only reset THEIR keys, so
@@ -588,8 +616,7 @@ function SettingsInner() {
     try {
       const r = await api.adoptDestination(d.id);
       setAdoptSkips((m) => ({ ...m, [d.id]: r.skips || [] }));
-      if (r.adopted > 0) toast.success(`${r.adopted} backup(s) adopted, ${r.skipped} skipped`);
-      else toast.info(`No new backups found — ${r.skipped} already in the catalog or not for this key`);
+      adoptionNotices(r).forEach((notice) => toast[notice.tone](notice.text, notice.shownForMs));
     } catch (e) {
       toast.error(`Scan failed: ${(e as Error).message}`);
     } finally {
@@ -597,8 +624,7 @@ function SettingsInner() {
     }
   };
   // F51: destination backfill — mirror all existing history missing from a dest.
-  type BackfillSt = { total: number; done: number; failed: number; running: boolean };
-  const [backfills, setBackfills] = useState<Record<string, BackfillSt>>({});
+  const [backfills, setBackfills] = useState<Record<string, BackfillStatus>>({});
   const pollBackfill = async (id: string) => {
     try { const st = await api.backfillStatus(id); setBackfills((p) => ({ ...p, [id]: st })); return st.running; }
     catch { return false; }
@@ -613,7 +639,7 @@ function SettingsInner() {
     try {
       const r = await api.backfillDestination(d.id);
       if (r.candidates === 0) { toast.success(`${d.name} already has every backup — nothing to backfill.`); return; }
-      setBackfills((p) => ({ ...p, [d.id]: { total: r.candidates, done: 0, failed: 0, running: true } }));
+      setBackfills((p) => ({ ...p, [d.id]: startedBackfill(r.candidates) }));
       toast.success(`Backfill started — ${r.candidates} backup(s) queued.`);
     } catch (e) {
       const msg = (e as Error).message;
@@ -828,7 +854,7 @@ function SettingsInner() {
 
   // ---- Named schedules (F6) ----
   const blankSchedule = (n: number): NamedSchedule => ({
-    id: "", name: `Schedule ${n}`, enabled: true, kind: "weekly", time: "03:00",
+    id: "", draft_id: newScheduleDraftId(), name: `Schedule ${n}`, enabled: true, kind: "weekly", time: "03:00",
     weekday: 0, monthday: 1, cron: "0 3 * * 0", targets: [], include_stopped: false,
   });
   const addScheduleDraft = () => setScheds((list) => [...list, blankSchedule(list.length + 1)]);
@@ -836,14 +862,15 @@ function SettingsInner() {
     setScheds((list) => list.map((sc, i) => (i === idx ? { ...sc, ...patch } : sc)));
   const removeSched = (idx: number) => setScheds((list) => list.filter((_, i) => i !== idx));
 
-  // Persist any edits first, then run this one schedule now. A draft (unsaved id)
-  // is created by the save, so we re-read its id from the reloaded list by name.
+  // Persist any edits first, then run this one schedule now. A draft is created
+  // by the save, under the id it was given when it was added.
   const runSchedNow = async (idx: number) => {
     const sc = schedsRef.current[idx];
     setRunningId(sc.id || `draft-${idx}`); setRunMsg("");
     try {
       const fresh = await persistScheds();
-      const saved = fresh.find((x) => x.id === sc.id) || fresh.find((x) => x.name === sc.name);
+      const savedAs = sc.id || sc.draft_id;
+      const saved = fresh.find((x) => x.id === savedAs);
       if (!saved?.id) throw new Error("could not resolve saved schedule");
       await api.runScheduleById(saved.id);
       const n = (sc.targets ?? []).length;
@@ -1004,14 +1031,14 @@ function SettingsInner() {
                     {preview.targets.filter((t) => t.prune > 0).map((t, i) => {
                       const pins = t.items.filter((it) => it.pinned).length;
                       const autoPruned = t.items.filter((it) => it.action === "prune" && (it.label || "").startsWith("auto:")).length;
-                      const keptAsFloor = t.items.some((it) => it.reason === "last_healthy");
+                      const recoveryPointsNote = keptRecoveryPointsNote(t.items.map((it) => it.reason));
                       return (
                         <div key={i} className="flex flex-wrap items-center justify-between gap-x-2 border-b border-outline-variant/30 py-1">
                           <span className="flex items-center gap-1.5 font-mono">
                             {t.node_name || t.node_id} · {t.target}
                             {autoPruned > 0 && <span className="rounded-full bg-secondary/15 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-secondary" title="automatic pre-change, crash and pre-restore snapshots pruned by their own budget">{autoPruned} auto</span>}
                           </span>
-                          <span className="text-on-surface-variant">keep {t.keep}{pins > 0 ? ` (${pins} pinned)` : ""}{keptAsFloor ? " (including the last verified backup)" : ""} · prune {t.prune} ({fmtBytes(t.prune_bytes)}){t.no_known_good ? " · no verified backup to fall back on" : ""}</span>
+                          <span className="text-on-surface-variant">keep {t.keep}{pins > 0 ? ` (${pins} pinned)` : ""}{recoveryPointsNote} · prune {t.prune} ({fmtBytes(t.prune_bytes)}){t.no_known_good ? " · no verified backup to fall back on" : ""}</span>
                         </div>
                       );
                     })}
@@ -2232,7 +2259,7 @@ function SettingsInner() {
               <div className="mt-4 flex flex-wrap items-center justify-end gap-1">
                 {backfills[d.id]?.running ? (
                   <span className="mr-auto flex items-center gap-1.5 px-1 text-xs text-secondary" title="Mirroring existing history to this destination, one upload at a time.">
-                    <Loader2 size={13} className="animate-spin" /> Backfill · {backfills[d.id].done}/{backfills[d.id].total}{backfills[d.id].failed > 0 ? ` · ${backfills[d.id].failed} failed` : ""}
+                    <Loader2 size={13} className="animate-spin" /> Backfill · {backfillHandled(backfills[d.id])}/{backfills[d.id].total} · {backfillOutcomes(backfills[d.id]).join(" · ")}
                   </span>
                 ) : (
                   <Button variant="ghost" onClick={() => startBackfill(d)} title="Copy every existing backup that has no healthy copy here (one upload at a time; honors the upload window).">
@@ -2245,6 +2272,7 @@ function SettingsInner() {
                 <Button variant="ghost" onClick={() => setEditDest(d)} title="Edit (change URL, password, path…)"><Pencil size={15} /> Edit</Button>
                 <Button variant="ghost" onClick={() => removeDest(d)} title="Remove"><Trash2 size={15} /> Remove</Button>
               </div>
+              <LastBackfillLine status={backfills[d.id]} />
               <AdoptSkipList skips={adoptSkips[d.id]} onDismiss={() => setAdoptSkips((m) => ({ ...m, [d.id]: [] }))} />
             </Card>
           );

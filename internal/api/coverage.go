@@ -188,8 +188,9 @@ func (s *Server) computeCoverage(now time.Time) (coverageResp, error) {
 			// F219: a test clone is DockBack's own, temporary, and about to be
 			// removed. Counting it as an unprotected container would ask the
 			// operator to go and protect something that will not exist tomorrow.
+			// A helper will not exist a minute from now.
 			// An ignored one was judged not worth a backup by the operator.
-			if isTestClone(c) || ignored.has(c) {
+			if madeByDockBack(c) || ignored.has(c) {
 				continue
 			}
 			interval, scheduled := cover.interval(n.ID, c)

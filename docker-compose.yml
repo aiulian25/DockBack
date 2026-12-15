@@ -1,8 +1,8 @@
 # DockBack — ready-to-run deployment.
 #
-# No build required. This pulls the ready-made multi-arch image
-# (linux/amd64 + linux/arm64) from GitHub Container Registry, so it runs the same
-# on a PC, mini-PC, server, Synology, or Raspberry Pi.
+# No build required. This pulls the ready-made image (linux/amd64) from GitHub
+# Container Registry, so it runs the same on any x86-64 PC, mini-PC, server, or
+# Synology with an Intel or AMD CPU.
 #
 #   1. cp .env.example .env   &&   edit .env (set DOCKBACK_ENCRYPTION_KEY)
 #   2. docker compose up -d
@@ -30,6 +30,9 @@ services:
     image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     container_name: DockBack-socket-proxy
     restart: always
+    # Every group this proxy lets through is named here. Its image lets EVENTS
+    # and PING through unless it is told otherwise, so they are named too: this
+    # list is then the whole of what DockBack can ask the daemon for.
     environment:
       CONTAINERS: 1   # list/inspect
       IMAGES: 1       # inspect/pull for the volume sidecar
@@ -38,7 +41,9 @@ services:
       NETWORKS: 1     # inventory
       EXEC: 1         # database dumps + restore import
       VERSION: 1      # API version negotiation
-      INFO: 1         # ping/health
+      INFO: 1         # what the daemon is: storage, runtimes, data root
+      EVENTS: 1       # the daemon's event stream: the inventory refreshes when a container changes
+      PING: 1         # is the daemon reachable
       POST: 1         # create/start/stop/exec/wait
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -54,7 +59,10 @@ services:
 
   # DockBack itself: non-root, read-only rootfs, no host socket.
   dockback:
-    image: ghcr.io/aiulian25/dockback:latest
+    # `latest` moves with every release. To run one release you have verified, or
+    # to go back to one, set DOCKBACK_IMAGE in .env to its digest (README, "Verify
+    # a release, pin it, and roll back").
+    image: ${DOCKBACK_IMAGE:-ghcr.io/aiulian25/dockback:latest}
     container_name: DockBack
     restart: always
     depends_on:

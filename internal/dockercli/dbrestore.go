@@ -285,11 +285,44 @@ func DBDataDir(engine string) string {
 	return ""
 }
 
+// A dump a restore writes back is left as the engine leaves its own: with the
+// mode 600, and owned by whoever owns the folder it lies in, which is the user
+// the engine runs as. The engine's image sets the umask 077 before the engine
+// starts, and the engine writes its dump under it. The helper's script is run by
+// exec, and the daemon gives a process run that way the umask 0000, which made
+// the dump writable by anyone; so the script sets its own.
+//
+// The data folder was emptied before, so the dump is new. A link that something
+// else put where it goes is not written through (set -C), and the owner is
+// changed on the file itself and never through a link put in its place.
+const (
+	// umaskOfARestoredDump makes the dump 600 and any folder made for it 700.
+	umaskOfARestoredDump = "077"
+	// nameOfTheDumpScript is what the helper's shell is told its script is called.
+	nameOfTheDumpScript = "write-dump"
+	// writeDumpScript writes what it reads to the file its second argument
+	// names, in the folder its first names, which it makes when missing.
+	writeDumpScript = `set -eC
+umask ` + umaskOfARestoredDump + `
+mkdir -p "$1"
+owner=$(stat -c %u:%g "$1")
+cat > "$2"
+chown -h "$owner" "$2"`
+)
+
+// writeDumpCommand is what the helper is told to run to write the dump its
+// stdin carries to destPath. The paths are arguments, and never part of the
+// script.
+func writeDumpCommand(destPath string) []string {
+	return []string{"sh", "-c", writeDumpScript, nameOfTheDumpScript, path.Dir(destPath), destPath}
+}
+
 // WriteFileToVolume writes a stream to destPath inside the target container's
-// volumes via a temporary --volumes-from sidecar (the target may be stopped).
+// volumes via a temporary sidecar given its mounts (the target may be stopped).
 // Used to place a restored Redis dump.rdb back into the data directory before
 // the engine starts and loads it (PLAN §4.1 — application-consistent DB
-// restore). destPath is a constant, engine-controlled path.
+// restore), and left there as the engine leaves its own (writeDumpScript).
+// destPath is a constant, engine-controlled path.
 func WriteFileToVolume(ctx context.Context, c *client.Client, targetID, destPath string, r io.Reader) error {
 	if err := ensureSidecar(ctx, c); err != nil {
 		return err
@@ -309,14 +342,7 @@ func WriteFileToVolume(ctx context.Context, c *client.Client, targetID, destPath
 	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("write sidecar start: %w", err)
 	}
-	dir := destPath[:strings.LastIndexByte(destPath, '/')]
-	if dir == "" {
-		dir = "/"
-	}
-	if _, err := ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "mkdir -p '" + dir + "'"}); err != nil {
-		return fmt.Errorf("preparing data dir: %w", err)
-	}
-	if err := ExecStdin(ctx, c, created.ID, []string{"sh", "-c", "cat > '" + destPath + "'"}, r); err != nil {
+	if err := ExecStdin(ctx, c, created.ID, writeDumpCommand(destPath), r); err != nil {
 		return fmt.Errorf("writing %s: %w", destPath, err)
 	}
 	return nil

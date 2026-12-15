@@ -10,7 +10,8 @@ import (
 )
 
 // The values of store.Backup.Verified that retention tells apart. Anything else is
-// a backup with no verdict: still being verified, or adopted from an archive.
+// a backup with no verdict: still being verified, or adopted from an archive and
+// not checked since.
 const (
 	verifiedOK     = "verified"
 	verifiedFailed = "failed"
@@ -343,17 +344,25 @@ func EffectiveRetentionFor(st *store.Store, nodeID, target string) (RetentionCon
 
 // Why a backup the policy would prune stays. Part of the retention preview's API.
 const (
+	// RetainedLastHealthy: nothing the policy kept is known to restore at all.
 	RetainedLastHealthy = "last_healthy"
-	RetainedChain       = "chain"
-	RetainedImmutable   = "immutable"
-	RetainedUnreadable  = "unreadable"
+	// RetainedLastComplete: what the policy kept restores, but holds less than this.
+	RetainedLastComplete = "last_complete"
+	// RetainedLastReadBack: what the policy kept holds as much, but its contents
+	// were never read, and this one's were.
+	RetainedLastReadBack = "last_read_back"
+	RetainedChain        = "chain"
+	RetainedImmutable    = "immutable"
+	RetainedUnreadable   = "unreadable"
 )
 
 var retainedExplanation = map[string]string{
-	RetainedLastHealthy: "it is the newest backup with a verified chain, and nothing newer can replace it yet",
-	RetainedChain:       "a newer incremental backup depends on it",
-	RetainedImmutable:   "immutable copy still WORM-locked",
-	RetainedUnreadable:  "its catalog row could not be read",
+	RetainedLastHealthy:  "it is the newest backup with a verified chain, and nothing newer can replace it yet",
+	RetainedLastComplete: "it holds data that the newer verified backups leave out, so none of them can replace it yet",
+	RetainedLastReadBack: "the newer backups are write-only and were verified without reading their contents, so none of them can replace it yet",
+	RetainedChain:        "a newer incremental backup depends on it",
+	RetainedImmutable:    "immutable copy still WORM-locked",
+	RetainedUnreadable:   "its catalog row could not be read",
 }
 
 // RetentionPlan is what retention will do to one target. The preview shows it and
@@ -364,20 +373,23 @@ type RetentionPlan struct {
 	Reasons map[string]string // backup id → why the policy's prune was overruled
 	// Held: a tripwire hold freezes this target (F69), so nothing is pruned.
 	Held bool
-	// NoKnownGood: nothing here is verified along its whole chain. Reported rather
-	// than inferred. Only worked out when there is something to prune.
+	// NoKnownGood: nothing here is verified on a chain a restore would accept.
+	// Reported rather than inferred. Only worked out when there is something to prune.
 	NoKnownGood bool
 }
 
 // PlanRetention decides one target's retention. list is its successful backups,
 // newest first. On top of the policy's selection it keeps, in this order:
 //
-//   - the last healthy point, when the policy kept none: the newest verified backup
-//     whose whole chain is verified;
+//   - every restorable backup that nothing kept can stand in for (DBC-001): the
+//     newest one when the policy kept none that restores, and any that holds more,
+//     or was proven further, than the ones it did keep;
 //   - anything with a live WORM lock (§9.1);
 //   - every chain ancestor of what is kept (F61), since a delta is unrestorable
-//     without them. An error here must fail CLOSED: the caller skips the target
-//     rather than risk orphaning a chain.
+//     without them.
+//
+// An error reading what the backups hold or stand on must fail CLOSED: the caller
+// skips the target rather than risk orphaning a chain or pruning on a guess.
 func (e *Engine) PlanRetention(nodeID, target string, list []*store.Backup, cfg RetentionConfig) (RetentionPlan, error) {
 	plan := RetentionPlan{Keep: list, Reasons: map[string]string{}}
 	if !cfg.Active() {
@@ -391,30 +403,40 @@ func (e *Engine) PlanRetention(nodeID, target string, list []*store.Backup, cfg 
 	if len(prune) == 0 {
 		return plan, nil
 	}
-	parentOf, err := e.Store.BackupParentMap(nodeID, target)
+	evidence, err := e.recoveryEvidence(nodeID, target)
 	if err != nil {
 		return plan, err
 	}
+	parentOf := chainParents(evidence)
+	proofs := e.recoveryProofs(nodeID, evidence)
+	// candidates is what the policy would prune and nothing has kept yet. Keeping
+	// one used to search the list and copy the rest of it, so a long chain of
+	// ancestors, or a history under a retention lock, cost the square of its length
+	// to keep (DBC-013).
+	candidates := make(map[string]*store.Backup, len(prune))
+	for _, candidate := range prune {
+		candidates[candidate.ID] = candidate
+	}
 	retain := func(id, reason string) {
-		for i, b := range prune {
-			if b.ID == id {
-				keep = append(keep, b)
-				prune = append(prune[:i:i], prune[i+1:]...)
-				plan.Reasons[id] = reason
-				return
-			}
+		kept, isCandidate := candidates[id]
+		if !isCandidate {
+			return
 		}
+		delete(candidates, id)
+		keep = append(keep, kept)
+		plan.Reasons[id] = reason
 	}
 
-	healthy := healthyChainMembers(list, parentOf)
-	if floor := newestIn(list, healthy); floor == nil {
-		plan.NoKnownGood = true
-	} else if !anyIn(keep, healthy) {
-		retain(floor.ID, RetainedLastHealthy)
+	plan.NoKnownGood = !anyRestorable(list, proofs)
+	for _, point := range irreplaceablePoints(list, keep, proofs) {
+		retain(point.id, point.reason)
 	}
 
 	var pruneFull []*store.Backup
-	for _, cand := range append([]*store.Backup(nil), prune...) {
+	for _, cand := range prune {
+		if _, isCandidate := candidates[cand.ID]; !isCandidate {
+			continue
+		}
 		full, gerr := e.Store.GetBackup(cand.ID)
 		switch {
 		case gerr != nil:
@@ -442,44 +464,73 @@ func (e *Engine) PlanRetention(nodeID, target string, list []*store.Backup, cfg 
 	return plan, nil
 }
 
-// healthyChainMembers is the set of backups that are verified and whose ancestors
-// all are, as far back as a full. A verified delta on a failed or missing parent
-// cannot be restored, whatever its own badge says.
-func healthyChainMembers(list []*store.Backup, parentOf map[string]string) map[string]bool {
-	verified := map[string]bool{}
-	for _, b := range list {
-		if b.Verified == verifiedOK {
-			verified[b.ID] = true
+func anyRestorable(backups []*store.Backup, proofs map[string]recoveryProof) bool {
+	for _, b := range backups {
+		if proofs[b.ID].restorable() {
+			return true
 		}
 	}
-	healthy := map[string]bool{}
-	for _, b := range list {
-		id, walked := b.ID, map[string]bool{}
-		for verified[id] && !walked[id] {
-			walked[id] = true
-			parent, hasParent := parentOf[id]
-			if !hasParent {
-				healthy[b.ID] = true
-				break
-			}
-			id = parent
-		}
-	}
-	return healthy
+	return false
 }
 
-func newestIn(newestFirst []*store.Backup, members map[string]bool) *store.Backup {
+// irreplaceablePoint is a backup the policy would prune that has to stay, and why.
+type irreplaceablePoint struct {
+	id     string
+	reason string
+}
+
+// irreplaceablePoints finds each restorable backup the policy did not keep that no
+// kept backup can stand in for. Working newest first, a backup that stays this way
+// counts as kept for the ones after it, so of several that could replace each
+// other only the newest remains. Pure.
+func irreplaceablePoints(newestFirst, keep []*store.Backup, proofs map[string]recoveryProof) []irreplaceablePoint {
+	kept := make(map[string]bool, len(keep))
+	var standing []recoveryProof
+	for _, b := range keep {
+		kept[b.ID] = true
+		if proof := proofs[b.ID]; proof.restorable() {
+			standing = append(standing, proof)
+		}
+	}
+	var points []irreplaceablePoint
 	for _, b := range newestFirst {
-		if members[b.ID] {
-			return b
+		proof := proofs[b.ID]
+		if kept[b.ID] || !proof.restorable() {
+			continue
 		}
+		reason := whyIrreplaceable(proof, standing)
+		if reason == "" {
+			continue
+		}
+		points = append(points, irreplaceablePoint{id: b.ID, reason: reason})
+		standing = append(standing, proof)
 	}
-	return nil
+	return points
 }
 
-func anyIn(backups []*store.Backup, members map[string]bool) bool {
-	return newestIn(backups, members) != nil
+// whyIrreplaceable names what the standing backups lack next to proof, or returns
+// "" when one of them can replace it.
+func whyIrreplaceable(proof recoveryProof, standing []recoveryProof) string {
+	if len(standing) == 0 {
+		return RetainedLastHealthy
+	}
+	scopeIsCovered := false
+	for _, kept := range standing {
+		if kept.canReplace(proof) {
+			return ""
+		}
+		scopeIsCovered = scopeIsCovered || kept.coversScopeOf(proof)
+	}
+	if scopeIsCovered {
+		return RetainedLastReadBack
+	}
+	return RetainedLastComplete
 }
+
+// retentionSweepLimit is how many backups, newest first, one sweep reads. A
+// catalog that holds more is not judged whole, and the sweep says so: one that
+// looked complete would leave the oldest backups unpruned with nothing to show why.
+const retentionSweepLimit = 100000
 
 // PruneAll applies retention across every container (node+target), resolving the
 // effective per-node policy for each group, and deletes pruned backups from all
@@ -487,14 +538,23 @@ func anyIn(backups []*store.Backup, members map[string]bool) bool {
 // each pruned backup whose every copy was confirmed removed (DBK-030), not the
 // catalog's total, because a locked or versioned copy can outlive its row.
 func (e *Engine) PruneAll(ctx context.Context) (pruned int, freed int64) {
+	return e.pruneNewest(ctx, retentionSweepLimit)
+}
+
+// pruneNewest is PruneAll over the newest limit backups of the catalog.
+func (e *Engine) pruneNewest(ctx context.Context, limit int) (pruned int, freed int64) {
 	// Slim projection (perf Fix 7): grouping + GFS selection read only scalars
 	// (id/node/target/status/pinned/label/created/size). Manifest parents come
 	// from a json_extract micro-query per PRUNING group, and each actual prune
 	// candidate is re-fetched in full so the WORM check and artifact deletion
 	// see its real locations — never an empty slim field.
-	all, err := e.Store.ListBackupSummaries("", 100000)
+	all, err := e.Store.ListBackupSummaries("", limit+1) // one more, to know there is more
 	if err != nil {
 		return 0, 0
+	}
+	if len(all) > limit {
+		all = all[:limit]
+		e.logf("", "WARN", "Retention: the catalog holds more backups than one sweep reads. Only the newest %d were judged, and the older ones were left as they are", limit)
 	}
 	for key, list := range successfulByTarget(all) {
 		cfg, _ := EffectiveRetentionFor(e.Store, key[0], key[1]) // key = [node id, target name]
@@ -526,6 +586,10 @@ func (e *Engine) pruneTarget(ctx context.Context, nodeID, target string, list []
 	for _, old := range plan.Prune {
 		e.logf(old.ID, "INFO", "Retention: pruning old backup of %s (GFS policy)", target)
 		deletion, derr := e.DeleteBackup(ctx, old)
+		if deleteDeferred(derr) {
+			e.logf(old.ID, "INFO", "Retention: this backup of %s is not pruned yet, and is tried again on the next sweep: %v", target, derr)
+			continue
+		}
 		if derr != nil {
 			e.logf(old.ID, "ERR", "Retention prune failed: %v", derr)
 			continue

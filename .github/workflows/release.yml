@@ -1,0 +1,186 @@
+# Release: gate, build, push, sign and attest the image for one version tag
+# (PLAN §10.3, DBC-014).
+#
+# This file IS the signer of a DockBack release. Signing is keyless: the
+# certificate names this workflow, in this repository, at the tag it ran for, and
+# `make verify-image` accepts exactly that and nothing else. So:
+#
+#   - it has to stay at this path. Moved or renamed, it would sign as someone
+#     scripts/verify-image.sh does not expect, and the run stops before it
+#     publishes anything;
+#   - it must never take a `workflow_call` trigger. A workflow in another
+#     repository could then run it, and sign under this file's name;
+#   - a release is a tag vMAJOR.MINOR.PATCH on a commit that is already on main.
+#     Push main before the tag, or with it. Anything else stops before the build.
+#
+# What a run does, in order: check the tag; run the same tests and scans as
+# ci.yml; build the image from that commit and push it under the version tag;
+# sign the manifest list's digest; attach the SBOM as a signed attestation; verify
+# the result the way a consumer is told to; and only then move `latest`. A run
+# that stops part-way can leave the version tag pushed and unsigned, which
+# `make verify-image` refuses, and never moves `latest`.
+#
+# The image is built for linux/amd64 alone, as README and SECURITY.md say. The
+# build names that platform, so what is published does not depend on the
+# runner's own.
+#
+# Actions are pinned to a commit, with the version it is in a comment.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Where the image is published. scripts/verify-image.sh names the same place to
+  # consumers, and the verify step below fails if the two ever differ.
+  IMAGE: ghcr.io/aiulian25/dockback
+
+jobs:
+  reviewed:
+    name: The tag is a release of main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag is a version, on a commit that is on main
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: This run signs as the one signer consumers are told to accept
+        run: |
+          set -euo pipefail
+          expected="$(make -s release-identity RELEASE_TAG="$GITHUB_REF_NAME")"
+          signing_as="${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}"
+          if [ "$expected" != "$signing_as" ]; then
+            echo "::error::verify-image expects $expected and this run would sign as $signing_as"
+            exit 1
+          fi
+
+  gate:
+    name: Tests and scans
+    needs: reviewed
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build, sign and publish
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image, its signature and its attestation to GHCR
+      id-token: write # the OIDC token that keyless signing turns into a certificate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Build the image and push it under the version tag
+        id: build
+        run: |
+          set -euo pipefail
+          # `latest` is not pushed here. It moves at the end, once the image is
+          # signed and has verified. The build's own provenance goes into the
+          # manifest list, so the digest that gets signed covers it.
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg VERSION="$GITHUB_REF_NAME" \
+            --provenance=mode=max \
+            --tag "$IMAGE:$GITHUB_REF_NAME" \
+            --metadata-file "$RUNNER_TEMP/build.json" \
+            --push .
+          # Everything after this names the image by digest, never by a tag that
+          # can move. buildx reports the manifest list's digest, so one signature
+          # covers the image and its provenance. A pushed build is not loaded into
+          # the local daemon, so the digest comes from buildx and not docker inspect.
+          digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Write the SBOM of what was pushed
+        run: |
+          set -euo pipefail
+          # `make sbom` reads a `docker save` tarball, which a pushed build does not
+          # leave behind. Load the same build from the build cache: the same layers,
+          # not a second build.
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg VERSION="$GITHUB_REF_NAME" \
+            --provenance=false \
+            --tag "$IMAGE:$GITHUB_REF_NAME" \
+            --load .
+          make sbom IMAGE="$IMAGE:$GITHUB_REF_NAME"
+
+      - name: Sign the manifest list's digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: make sign IMAGE_REF="$IMAGE@$DIGEST"
+
+      - name: Attach the SBOM as a signed attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign attest --yes --type spdxjson --predicate dist/sbom.spdx.json "$IMAGE@$DIGEST"
+
+      - name: The release verifies as a consumer checks it, and as no other release
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          # A version DockBack never released, to show the check is of this tag.
+          NEVER_RELEASED: v0.0.0
+        run: |
+          set -euo pipefail
+          # IMAGE is not handed to verify-image on purpose: it has to find the
+          # release where it tells consumers to look.
+          make verify-image RELEASE_TAG="$GITHUB_REF_NAME" IMAGE_DIGEST="$DIGEST"
+          if make verify-image RELEASE_TAG="$NEVER_RELEASED" IMAGE_DIGEST="$DIGEST"; then
+            echo "::error::the image also verifies as $NEVER_RELEASED, so the signer check is not exact"
+            exit 1
+          fi
+
+      - name: Move latest to the verified release
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+
+      - name: Say what was released
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### DockBack $GITHUB_REF_NAME"
+            echo
+            echo "Image: \`$IMAGE@$DIGEST\`"
+            echo
+            echo "Check it, then pin it or keep it to roll back to (README, \"Verify a release, pin it, and roll back\"):"
+            echo
+            echo '```bash'
+            echo "make verify-image RELEASE_TAG=$GITHUB_REF_NAME IMAGE_DIGEST=$DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the released image's SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-release
+          path: dist/sbom.spdx.json
+          if-no-files-found: error

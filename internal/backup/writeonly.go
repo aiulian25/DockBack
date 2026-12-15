@@ -100,6 +100,41 @@ func (e *Engine) restorePrivFor() string {
 	return ""
 }
 
+// sealedBeyondReach reports whether a backup is write-only and this instance cannot
+// open it right now: no restore holds an offline key, or the one it holds belongs
+// to another keypair.
+//
+// The key is engine-wide for as long as that restore runs, so work that has nothing
+// to do with it sees it too: a scrub, a drill, the first verification of a backup
+// made meanwhile. Asking only whether a key is there sent that work on to decrypt
+// with a key that was never this backup's. It then recorded a sound backup as
+// failed, and raised the alert that means the stored copy went bad. A key of
+// another keypair says nothing about this backup, so here it is no key. The restore
+// that was given a wrong key is still refused, by CheckPrivateKey, before it starts.
+func (e *Engine) sealedBeyondReach(man *Manifest) bool {
+	if !IsWriteOnly(man) {
+		return false
+	}
+	held := e.restorePrivFor()
+	return held == "" || !keyIsOfTheKeypairThatSealed(man, held)
+}
+
+// keyIsOfTheKeypairThatSealed reports whether an offline key belongs to the keypair
+// a write-only backup was sealed to. The recorded fingerprint answers that. A
+// manifest that recorded none is answered by the wrap itself, which only its own
+// keypair opens. With a fingerprint that matches, a wrap that will not open is left
+// for the read to find: that is damage, and a finding about the backup.
+func keyIsOfTheKeypairThatSealed(man *Manifest, privB64 string) bool {
+	if CheckPrivateKey(man, privB64) != nil {
+		return false
+	}
+	if man.BackupPubFP != "" {
+		return true
+	}
+	_, err := crypto.UnwrapKeyPriv(man.WrappedKeyPub, privB64)
+	return err == nil
+}
+
 // DrillSkipReason returns a human reason why a backup cannot be test-restored,
 // or "" when a drill is possible. Callers MUST consult it before drilling: a
 // write-only backup recorded as a "failed drill" would fire a critical alert and
@@ -117,7 +152,7 @@ func (e *Engine) DrillSkipReason(b *store.Backup) string {
 }
 
 func (e *Engine) drillSkipReason(man *Manifest) string {
-	if IsWriteOnly(man) && e.restorePrivFor() == "" {
+	if e.sealedBeyondReach(man) {
 		return "write-only encrypted — a drill would need the offline private key, so restores must be rehearsed by hand"
 	}
 	// Nothing a drill can restore: an app-native export, or only configuration.
@@ -171,6 +206,11 @@ func (e *Engine) VerifyRecoveryKey(ctx context.Context, b *store.Backup, privB64
 	if b == nil {
 		return "", errors.New("no backup to verify")
 	}
+	release, lerr := e.leases.read(readerKeyCheck, b.ID)
+	if lerr != nil {
+		return "", lerr
+	}
+	defer release()
 	var man Manifest
 	if b.ManifestJSON != "" {
 		_ = unmarshal(b.ManifestJSON, &man)

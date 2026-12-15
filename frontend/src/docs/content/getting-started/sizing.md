@@ -25,7 +25,7 @@ A backup is **orchestrate → compress → encrypt → store**. Knowing where th
 | **Recommended** | 2 | 2 GB | typical home lab / small fleet, no hiccups |
 | Larger fleet | 4 | 4 GB | many nodes, big volumes, high concurrency |
 
-A Raspberry Pi 4 (4 GB) or any small VPS runs it comfortably. The default container limits are 2 vCPU / 1 GiB for the app and 1 vCPU / 128 MiB for the socket-proxy — raise or lower them in your compose file to fit the host.
+Any small x86-64 VPS or mini-PC runs it comfortably: the published image is built for `linux/amd64` only. The default container limits are 2 vCPU / 1 GiB for the app and 1 vCPU / 128 MiB for the socket-proxy — raise or lower them in your compose file to fit the host.
 
 ## Sizing your disk (the real driver)
 
@@ -66,6 +66,8 @@ That's it — every local backup (and, since the work spool defaults under it, t
 > **Only backups move — app data stays on the machine.** This redirects `/app/backups` **only**. DockBack's configuration, the SQLite catalog, and the sealed node/destination/notification secrets live in a separate managed volume (`dback-data`, mounted at `/app/data`) that always stays on the host's system disk — they are never written to the mounted path. So the SSD holds nothing but the (already-encrypted) backup archives; the encryption key and the catalog needed to make sense of them stay local. Nothing extra to set up for `dback-data`: it's a Docker-managed volume, created and correctly owned on first run.
 
 > **Moving existing backups.** Switching this path changes *where new backups are written*; it does not copy your old ones. If you want to keep existing backups, copy them from the old volume to the SSD folder first — e.g. `docker run --rm -v dback-backups:/from -v /mnt/ssd/dockback:/to alpine cp -a /from/. /to/` (then `chown -R 65532:65532 /mnt/ssd/dockback` again) — before setting the variable.
+
+> **A new, empty folder is refused at first.** If you switch to an empty folder and leave the old backups behind, DockBack writes no new backup into it. The catalog still records the old backups there, and an empty backups folder is also how a drive that is not mounted looks. Each backup fails with that reason, before anything is captured. Put any file in the new folder (for example `touch /mnt/ssd/dockback/this-folder-is-new`) and backups run again. The old backups' local archives are then found gone by their next check.
 
 > Prefer to keep backups where they are and just add *offsite* copies (Synology, Nextcloud, S3/B2)? Add those under *Settings → Destinations* instead — see *Destinations*.
 
@@ -140,7 +142,7 @@ Keep *some* limit in place. A ceiling is what stops a runaway backup taking the 
 
 ## Stopping and upgrading DockBack
 
-When DockBack is asked to stop, it stops taking on work, cancels what is running, and lets go of any container it has paused or stopped for a backup before it exits. Give it the time to do that by adding this to its service in your compose file:
+When DockBack is asked to stop, it stops taking on work, cancels what is running, and lets go of any container it has paused or stopped for a backup before it exits. An offsite send, a backfill or a verify that was running is stopped too, and nothing is recorded against the copy it was working on: a pending copy is sent after the restart, a copy that was being verified is read again later, and a backfill has to be started again. Anything you ask for while it is stopping is refused with a message saying so. Give it the time to do that by adding this to its service in your compose file:
 
 ```yaml
 stop_grace_period: 60s

@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -64,6 +65,11 @@ const redisAuthFallbackNote = "redis: no working password found — no consisten
 // probeStorageWritable confirms the backup storage accepts a write by putting a
 // tiny object and deleting it (PLAN §4.4 — "confirm storage backend writable").
 func (e *Engine) probeStorageWritable(ctx context.Context) error {
+	// The probe is a write too, and it would make an unmounted backups folder
+	// hold something (emptyfolder.go).
+	if why, refused := e.emptyBackupsFolderRefusal(ctx); refused {
+		return errors.New(why)
+	}
 	key := ".dback-preflight-" + short(newID())
 	if _, err := e.Storage.Put(ctx, key, strings.NewReader("ok")); err != nil {
 		return err

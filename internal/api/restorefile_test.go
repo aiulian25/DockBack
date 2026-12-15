@@ -1,10 +1,16 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/mount"
 
 	"dockback/internal/backup"
 	"dockback/internal/dockercli"
@@ -167,5 +173,80 @@ func TestRestoreFileRefusesVolumeOnlyBackup(t *testing.T) {
 	s.handleRestoreFile(w, r)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("want 400 for a volume-only backup, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+const (
+	holderOfTheRunFolder      = "c-agent"
+	runFolderOfTheHost        = "/var/run"
+	whereTheHolderMountsIt    = "/host/run"
+	fileInTheHoldersRunFolder = "host/run/app.pid"
+	pingOfTheDaemon           = "/_ping"
+	levelOfARefusal           = "WARN"
+)
+
+// daemonOfAHolder stands in for the daemon of a node. It describes one
+// container, which mounts the folder the Docker socket lies in, and keeps every
+// other request it is sent: the function it returns lists them.
+func daemonOfAHolder(t *testing.T, s *Server, nodeID string) func() []string {
+	t.Helper()
+	var mutex sync.Mutex
+	var askedBeside []string
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		describesTheHolder := strings.HasSuffix(r.URL.Path, "/containers/"+holderOfTheRunFolder+"/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, pingOfTheDaemon):
+		case describesTheHolder:
+			_ = json.NewEncoder(w).Encode(types.ContainerJSON{
+				ContainerJSONBase: &types.ContainerJSONBase{ID: holderOfTheRunFolder, Name: "/" + holderOfTheRunFolder},
+				Mounts:            []types.MountPoint{{Type: mount.TypeBind, Source: runFolderOfTheHost, Destination: whereTheHolderMountsIt, RW: true}},
+			})
+		default:
+			mutex.Lock()
+			askedBeside = append(askedBeside, r.Method+" "+r.URL.Path)
+			mutex.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(daemon.Close)
+	s.engine.Reg.Set(dockercli.NodeConn{ID: nodeID, Transport: dockercli.TransportTCPProxy, Address: "tcp://" + daemon.Listener.Addr().String()})
+	return func() []string {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return slices.Clone(askedBeside)
+	}
+}
+
+// A file that lies where its container mounts a folder the Docker socket lies in
+// is not written back. The answer is a refusal that gives the reason and is not
+// the answer of a failed write, the backup's log carries it as a warning, and
+// the daemon is asked for nothing but what the container mounts.
+func TestRestoreFileRefusedWhereTheContainerMountsTheSocketsFolder(t *testing.T) {
+	s := newRestoreFileServer(t)
+	askedBeside := daemonOfAHolder(t, s, "n1")
+
+	r := restoreFileReqFor(`{"path":"` + fileInTheHoldersRunFolder + `","target_id":"` + holderOfTheRunFolder + `","node_id":"n1","keep_backup":true}`)
+	r.SetPathValue("id", "b1")
+	w := httptest.NewRecorder()
+	s.handleRestoreFile(w, r)
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("want 409 for a file in the folder the socket lies in, got %d (%s)", w.Code, w.Body.String())
+	}
+	saysWhy := strings.Contains(w.Body.String(), backup.ErrWithheldMount.Error()) && strings.Contains(w.Body.String(), runFolderOfTheHost)
+	if !saysWhy {
+		t.Errorf("the refusal must give the reason and name %s: %s", runFolderOfTheHost, w.Body.String())
+	}
+	if asked := askedBeside(); len(asked) != 0 {
+		t.Errorf("a refused write asked the daemon for more than what the container mounts: %v", asked)
+	}
+	lines, err := s.store.GetRunLog("b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oneWarningThatNamesTheFile := len(lines) == 1 && lines[0].Level == levelOfARefusal && strings.Contains(lines[0].Msg, fileInTheHoldersRunFolder)
+	if !oneWarningThatNamesTheFile {
+		t.Errorf("the backup's log must hold one warning that names the file: %+v", lines)
 	}
 }

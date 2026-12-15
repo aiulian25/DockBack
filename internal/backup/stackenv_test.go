@@ -332,23 +332,69 @@ func TestDuplicateEnvKeysNamesEveryLineInOrder(t *testing.T) {
 func TestHostFileOwnerPrecedence(t *testing.T) {
 	env := []string{"PUID=1000", "PGID=1000"}
 
+	const recorded = "1200:1300"
+
 	// The operator's pinned choice wins over everything.
-	if got := HostFileOwner(1500, 1600, true, env); got != "1500:1600" {
+	if got := HostFileOwner(1500, 1600, true, recorded, env); got != "1500:1600" {
 		t.Errorf("a pinned ownership must win, got %q", got)
 	}
-	// Otherwise the container's own declared ids.
-	if got := HostFileOwner(0, 0, false, env); got != "1000:1000" {
-		t.Errorf("the container's declared ids are the next best answer, got %q", got)
+	// SP-4: then the owner the folder itself had when the backup captured it.
+	// The helper that rebuilds a folder is given that folder alone, so it can no
+	// longer read who owns the folder above it.
+	if got := HostFileOwner(0, 0, false, recorded, env); got != recorded {
+		t.Errorf("the folder's recorded owner is the next best answer, got %q", got)
 	}
-	// Nothing declared: no answer, so the writer keeps matching the parent rather
-	// than inventing an owner.
-	if got := HostFileOwner(0, 0, false, []string{"TZ=UTC"}); got != "" {
+	// Otherwise the container's own declared ids.
+	if got := HostFileOwner(0, 0, false, "", env); got != "1000:1000" {
+		t.Errorf("the container's declared ids come after it, got %q", got)
+	}
+	// Nothing declared: no answer, so the folder stays as it is rather than
+	// getting an invented owner.
+	if got := HostFileOwner(0, 0, false, "", []string{"TZ=UTC"}); got != "" {
 		t.Errorf("with nothing to go on it must not guess, got %q", got)
 	}
-	// A container that genuinely declares root is not a better answer than the
-	// parent, so it does not override it either.
-	if got := HostFileOwner(0, 0, false, []string{"PUID=0", "PGID=0"}); got != "" {
-		t.Errorf("declared root is not an improvement on the parent, got %q", got)
+	// Root, recorded or declared, is not a better answer than what Docker made,
+	// and an owner that does not parse is no answer at all.
+	for _, noAnswer := range []string{"0:0", "root:root", "1200", "-1:5"} {
+		if got := HostFileOwner(0, 0, false, noAnswer, []string{"PUID=0", "PGID=0"}); got != "" {
+			t.Errorf("a recorded owner of %q is not an answer, got %q", noAnswer, got)
+		}
+	}
+	if got := HostFileOwner(0, 0, false, "0:0", env); got != "1000:1000" {
+		t.Errorf("a recorded root must leave the declared ids their say, got %q", got)
+	}
+}
+
+func TestRecordedFolderOwnerReadsWhatTheBackupSays(t *testing.T) {
+	const owner = "1200:1300"
+	if got := recordedFolderOwner(&Manifest{ProjectFolder: &ProjectFolderRef{Dir: "/srv/stacks/app", Owner: owner}}); got != owner {
+		t.Errorf("got %q", got)
+	}
+	for _, silent := range []*Manifest{nil, {}, {ProjectFolder: &ProjectFolderRef{Dir: "/srv/stacks/app"}}} {
+		if got := recordedFolderOwner(silent); got != "" {
+			t.Errorf("a backup that does not say must give no owner, got %q", got)
+		}
+	}
+}
+
+// A helper that is given the stack's folder alone cannot match a new folder to
+// the one above it, so both kinds of restore say whose the folder is.
+func TestTheRestoreSaysWhoseARebuiltFolderIs(t *testing.T) {
+	const ownOwner = "1200:1300"
+	cases := []struct {
+		what, owner, want string
+	}{
+		{"an owner of its own", ownOwner, "ownership is " + ownOwner},
+		{"root's", rootOwner, "root-owned"},
+		{"an owner that could not be read", "", "root-owned"},
+	}
+	for _, c := range cases {
+		var lines []string
+		e := &Engine{Log: captureLog(&lines)}
+		e.logFolderOwner("a restore", &dockercli.HostReconstructResult{Owner: c.owner})
+		if len(lines) != 1 || !strings.Contains(lines[0], c.want) {
+			t.Errorf("%s: the log holds %q, want one line with %q", c.what, lines, c.want)
+		}
 	}
 }
 

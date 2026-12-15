@@ -301,7 +301,7 @@ func (s *Server) sharedDataWarnings(nodeID string, man *backup.Manifest, selfNam
 	}
 	sharers := map[string]map[string]bool{} // other container -> the paths it shares
 	for _, c := range st.Containers {
-		if c == nil || c.Name == selfName {
+		if c == nil || c.Name == selfName || c.Helper {
 			continue
 		}
 		for _, m := range c.Mounts {

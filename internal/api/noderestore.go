@@ -440,7 +440,6 @@ func (s *Server) handleRestoreNodeAll(w http.ResponseWriter, r *http.Request) {
 		}()
 		ctx, finish, ok := s.beginRestoreRun(context.Background(), logID, "node "+node.Name, targetID, 6*time.Hour, body.ExecutionID)
 		if !ok {
-			s.logSink(logID, "ERR", "Node restore failed: another restore of this node is already running")
 			return
 		}
 		defer finish()

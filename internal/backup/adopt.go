@@ -64,43 +64,70 @@ type AdoptSkip struct {
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
 }
 
-// AdoptFromBackend scans be for orphaned container archives and re-registers them,
-// returning how many were adopted and a per-archive report of what was skipped
-// (F102). destName/destID/destType identify the location recorded on each
-// adopted backup.
-func (e *Engine) AdoptFromBackend(ctx context.Context, be storage.Backend, destName, destID, destType string) (adopted int, skipped []AdoptSkip, err error) {
-	skipped = []AdoptSkip{}
+// Adoption is what a scan of one destination did.
+type Adoption struct {
+	Adopted int
+	// BehindDeleteMarkers is how many of the adopted backups were found behind a
+	// delete marker: copies that were deleted by key from a bucket that keeps
+	// versions, and are still stored there.
+	BehindDeleteMarkers int
+	// Skipped is the per-archive report of what was not adopted (F102).
+	Skipped []AdoptSkip
+	// VersionsUnread is why the destination's versions could not be listed, ""
+	// when they were or when it keeps none. With it set, copies behind delete
+	// markers were not looked for, and the copies adopted are recorded without
+	// the version the destination holds each under.
+	VersionsUnread string
+}
+
+// containerArchiveSuffix ends the key of a container's archive.
+const containerArchiveSuffix = ".dback"
+
+// archiveOfManifest returns the archive a manifest sidecar describes. Only
+// manifest sidecars drive adoption: `.sig` is fetched on demand, and the archive
+// is found through the manifest's key. Container archives are `<key>.dback`;
+// anything else (e.g. an app-backup) isn't ours to adopt here.
+func archiveOfManifest(key string) (string, bool) {
+	for _, suffix := range []string{sidecarSealed, sidecarManifest} {
+		archiveKey, isSidecar := strings.CutSuffix(key, suffix)
+		if isSidecar {
+			return archiveKey, strings.HasSuffix(archiveKey, containerArchiveSuffix)
+		}
+	}
+	return "", false
+}
+
+// AdoptFromBackend scans be for orphaned container archives and re-registers
+// them, with a per-archive report of what was skipped (F102). On a bucket that
+// keeps versions it also takes up the copies behind delete markers, which a
+// listing by key does not name, and records every copy with the version the
+// bucket holds its archive under. destName/destID/destType identify the
+// location recorded on each adopted backup.
+func (e *Engine) AdoptFromBackend(ctx context.Context, be storage.Backend, destName, destID, destType string) (Adoption, error) {
+	result := Adoption{Skipped: []AdoptSkip{}}
 	skip := func(key, reason, fp string) {
-		if len(skipped) < maxAdoptSkipReport {
-			skipped = append(skipped, AdoptSkip{Key: key, Reason: reason, KeyFingerprint: fp})
+		if len(result.Skipped) < maxAdoptSkipReport {
+			result.Skipped = append(result.Skipped, AdoptSkip{Key: key, Reason: reason, KeyFingerprint: fp})
 		}
 	}
 	keys, err := storage.ListKeys(ctx, be, "")
 	if err != nil {
-		return 0, skipped, err
+		return result, err
 	}
-	for _, key := range keys {
+	stored, unread := listStoredVersions(ctx, be)
+	result.VersionsUnread = unread
+	hidden := stored.hidden
+	destination := hidden.seenThrough(be)
+	for _, key := range append(keys, hidden.orphanedManifests(keys)...) {
 		if ctx.Err() != nil {
-			return adopted, skipped, ctx.Err()
+			return result, ctx.Err()
 		}
-		// Only manifest sidecars drive adoption. `.sig` is fetched on demand; the
-		// archive + verification sidecars are found via the manifest's archive key.
-		var archiveKey string
-		switch {
-		case strings.HasSuffix(key, ".manifest.json.enc"):
-			archiveKey = strings.TrimSuffix(key, ".manifest.json.enc")
-		case strings.HasSuffix(key, ".manifest.json"):
-			archiveKey = strings.TrimSuffix(key, ".manifest.json")
-		default:
-			continue
-		}
-		// Container archives are `<key>.dback`; anything else (e.g. an app-backup)
-		// isn't ours to adopt here.
-		if !strings.HasSuffix(archiveKey, ".dback") {
+		archiveKey, isManifest := archiveOfManifest(key)
+		if !isManifest {
 			continue
 		}
 
-		manBytes, raw, ok := e.readVerifiedManifest(ctx, be, key, archiveKey)
+		manBytes, raw, ok := e.readVerifiedManifest(ctx, destination, key, archiveKey)
 		if !ok {
 			// Never adopt blindly. Say WHY, and — when the sidecar was readable but
 			// simply not ours — which key it belongs to, so the operator can decide
@@ -124,7 +151,7 @@ func (e *Engine) AdoptFromBackend(ctx context.Context, be storage.Backend, destN
 		}
 
 		// Confirm the archive itself is present and get its true on-disk size.
-		size, exists, serr := be.Stat(ctx, archiveKey)
+		size, exists, serr := destination.Stat(ctx, archiveKey)
 		if serr != nil || !exists {
 			skip(key, SkipMissingArchive, man.KeyFingerprint)
 			continue
@@ -151,12 +178,26 @@ func (e *Engine) AdoptFromBackend(ctx context.Context, be storage.Backend, destN
 		b.StorageKey = archiveKey
 		b.ManifestJSON = string(manBytes)
 		b.CompletedAt = b.CreatedAt
-		b.LocationsJSON = mustJSON([]Location{{Kind: "dest", DestID: destID, Name: destName, Type: destType}})
-		_ = e.Store.UpdateBackup(b)
+		copyFound, behindMarker := stored.asFound(Location{Kind: "dest", DestID: destID, Name: destName, Type: destType}, archiveKey, key)
+		b.LocationsJSON = mustJSON([]Location{copyFound})
+		if e.Store.PublishBackupCapture(b.ID, captureOf(b)) != nil {
+			// A row that names no archive is worse than none: it reads as
+			// catalogued, so a later scan would never adopt this backup.
+			_ = e.Store.DeleteBackup(b.ID)
+			skip(key, SkipStoreError, man.KeyFingerprint)
+			continue
+		}
 		e.logf(b.ID, "INFO", "Adopted orphaned backup %q from %s (%s)", man.TargetName, destName, humanBytes(size))
-		adopted++
+		result.Adopted++
+		if behindMarker {
+			result.BehindDeleteMarkers++
+			e.logf(b.ID, "WARN", "This copy was found behind a delete marker on %s: it was deleted there by name, and the bucket still holds it", destName)
+		}
+		if copyFound.Status == LocationIncomplete {
+			e.logf(b.ID, "WARN", "Its recovery envelope is behind a delete marker too. The backup restores from this copy while this catalog lasts, and Send offsite now writes the envelope again")
+		}
 	}
-	return adopted, skipped, nil
+	return result, nil
 }
 
 // maxSidecarBytes bounds a manifest or signature sidecar read from a

@@ -41,7 +41,12 @@ var projectFolderDefaultIgnores = []string{".git", "node_modules", "__pycache__"
 
 // ProjectFolderRef records the captured project folder.
 type ProjectFolderRef struct {
-	Dir     string `json:"dir"`
+	Dir string `json:"dir"`
+	// Owner is the folder's own "uid:gid" when it was captured. A restore that
+	// finds the folder gone gives it back to this owner: the helper that
+	// rebuilds it is given the folder alone, so it cannot ask who owns the
+	// folder above it.
+	Owner   string `json:"owner,omitempty"`
 	Entries int    `json:"entries,omitempty"`
 	Bytes   int64  `json:"bytes,omitempty"`
 	// LeftOut are the bind-mounted paths and ignore patterns not captured.
@@ -172,6 +177,7 @@ func (e *Engine) captureProjectFolder(ctx context.Context, cli *client.Client, i
 		return skip(err.Error())
 	}
 	defer folder.Close()
+	ref.Owner = folder.Owner(ctx)
 	binds := bindPathsUnder(stackBindSources(ctx, cli, insp), dir)
 	entries, err := folder.Entries(ctx, binds, projectFolderDefaultIgnores)
 	if err != nil {
@@ -205,6 +211,15 @@ func (e *Engine) captureProjectFolder(ctx context.Context, cli *client.Client, i
 	ref.LeftOut = append(append(binds, projectFolderDefaultIgnores...), ignores...)
 	e.logf(id, "INFO", "Captured the project folder %s: %d entries, %s, without its bind-mounted data", dir, len(keep), humanBytes(written))
 	return ref
+}
+
+// recordedFolderOwner is the owner the project's folder had when this backup
+// captured it, or "" when the backup does not say.
+func recordedFolderOwner(man *Manifest) string {
+	if man == nil || man.ProjectFolder == nil {
+		return ""
+	}
+	return man.ProjectFolder.Owner
 }
 
 // restoreProjectFolder puts the captured project folder back into dir, filling

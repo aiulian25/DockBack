@@ -9,8 +9,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +179,8 @@ type passkeyCall struct {
 	method   string
 	body     any
 	signedIn bool
+	session  string // another account's session, in place of the first account's
+	from     string // the caller's address, when it matters whose call it is
 	id       string
 }
 
@@ -188,6 +193,12 @@ func call(t *testing.T, c passkeyCall) (*httptest.ResponseRecorder, map[string]a
 	r := httptest.NewRequest(c.method, "/api/passkeys", strings.NewReader(string(body)))
 	if c.signedIn {
 		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: passkeyTestSession})
+	}
+	if c.session != "" {
+		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: c.session})
+	}
+	if c.from != "" {
+		r.RemoteAddr = net.JoinHostPort(c.from, passkeyCallerPort)
 	}
 	if c.id != "" {
 		r.SetPathValue("id", c.id)
@@ -390,17 +401,219 @@ func TestPasskeysAreOffWithoutAPublicName(t *testing.T) {
 	}
 }
 
-// A flood of sign-in challenges can't grow memory past the cap.
-func TestPasskeyCeremoniesStayBounded(t *testing.T) {
-	p := newPasskeyService(passkeyTestURL)
-	for range passkeyCeremonyLimit + 50 {
-		_, session, err := p.webAuthn.BeginDiscoverableLogin()
-		if err != nil {
-			t.Fatal(err)
+// ---------------------------------------------------------------------------
+// DBC-012: sign-ins and passkeys being added have their own room, a client has
+// its own share of each, and a ceremony that was begun is never dropped to make
+// room for another. These go through the handlers, the way a browser does, from
+// documentation addresses and with passkeys made here.
+// ---------------------------------------------------------------------------
+
+const (
+	passkeyCallerPort     = "49152"
+	passkeyAdminAddress   = "192.0.2.10"
+	passkeyOtherAddress   = "192.0.2.20"
+	floodAddressFormat    = "2001:db8::%x"
+	floodOverTheLimit     = 50
+	retryAfterHeader      = "Retry-After"
+	secondAccountName     = "second"
+	secondAccountSession  = "sess2"
+	aSecondBeforeExpiry   = passkeyCeremonyTTL - time.Second
+	retryAfterAFullWindow = int(passkeyCeremonyTTL/time.Second) + 1
+	retryAfterOneSecond   = 2
+)
+
+func beginSignIn(t *testing.T, s *Server, from string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	return call(t, passkeyCall{handler: s.handlePasskeySignInBegin, method: "POST", from: from})
+}
+
+func beginAdding(t *testing.T, s *Server, session string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	return call(t, passkeyCall{handler: s.handleAddPasskeyBegin, method: "POST", session: session, body: map[string]string{"password": passkeyTestPassword}})
+}
+
+func finishAdding(t *testing.T, s *Server, p *softwarePasskey, begun map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	rec, _ := call(t, passkeyCall{handler: s.handleAddPasskey, method: "POST", signedIn: true, body: map[string]any{
+		"ceremony": begun["ceremony"], "credential": p.register(t, begun["options"].(map[string]any)),
+	}})
+	return rec
+}
+
+func finishSignIn(t *testing.T, s *Server, p *softwarePasskey, begun map[string]any, from string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec, _ := call(t, passkeyCall{handler: s.handlePasskeySignIn, method: "POST", from: from, body: map[string]any{
+		"ceremony": begun["ceremony"], "credential": p.signIn(t, begun["options"].(map[string]any)),
+	}})
+	return rec
+}
+
+// floodSignIns asks for a sign-in challenge from each of that many addresses and
+// answers none of them. It returns how many were refused.
+func floodSignIns(t *testing.T, s *Server, callers int) (refused int) {
+	t.Helper()
+	for caller := range callers {
+		rec, _ := beginSignIn(t, s, fmt.Sprintf(floodAddressFormat, caller+1))
+		if rec.Code == http.StatusTooManyRequests {
+			refused++
 		}
-		p.remember(passkeyPurposeSignIn, 0, session)
 	}
-	if n := len(p.ceremonies); n != passkeyCeremonyLimit {
-		t.Fatalf("%d ceremonies kept, want at most %d", n, passkeyCeremonyLimit)
+	return refused
+}
+
+func mustBeRefusedFor(t *testing.T, rec *httptest.ResponseRecorder, seconds int, why string) {
+	t.Helper()
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("%s: got %d, want %d", why, rec.Code, http.StatusTooManyRequests)
 	}
+	if wait := rec.Header().Get(retryAfterHeader); wait != strconv.Itoa(seconds) {
+		t.Fatalf("%s: %s is %q, want %d", why, retryAfterHeader, wait, seconds)
+	}
+}
+
+func mustBeAdmitted(t *testing.T, rec *httptest.ResponseRecorder, why string) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%s: got %d, want %d", why, rec.Code, http.StatusOK)
+	}
+}
+
+// passkeyClock puts the ceremonies of a server on a clock the test moves.
+func passkeyClock(s *Server) (advance func(time.Duration)) {
+	now := time.Now()
+	s.passkeys.now = func() time.Time { return now }
+	return func(by time.Duration) { now = now.Add(by) }
+}
+
+// The finding. Anyone can ask for sign-in challenges, and enough of them used to
+// end the passkey an account was in the middle of adding.
+func TestAFloodOfSignInsDoesNotEndAPasskeyBeingAdded(t *testing.T) {
+	s := passkeyServer(t)
+	rec, adding := beginAdding(t, s, passkeyTestSession)
+	mustBeAdmitted(t, rec, "the account begins adding a passkey")
+
+	floodSignIns(t, s, passkeyCeremonyLimit)
+
+	if rec := finishAdding(t, s, newSoftwarePasskey(t), adding); rec.Code != http.StatusOK {
+		t.Fatalf("the passkey being added must outlast the sign-ins nobody answered: got %d", rec.Code)
+	}
+}
+
+// The same flood used to end a sign-in somebody else had begun. Now the room for
+// sign-ins runs out for the flood, and the sign-in under way is answered.
+func TestAFloodOfSignInsDoesNotEndASignInUnderWay(t *testing.T) {
+	s := passkeyServer(t)
+	p := newSoftwarePasskey(t)
+	if rec, out := addPasskey(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("add: %d %v", rec.Code, out)
+	}
+	rec, signingIn := beginSignIn(t, s, passkeyAdminAddress)
+	mustBeAdmitted(t, rec, "the sign-in begins")
+
+	refused := floodSignIns(t, s, passkeyCeremonyLimit)
+
+	if rec := finishSignIn(t, s, p, signingIn, passkeyAdminAddress); rec.Code != http.StatusOK {
+		t.Fatalf("the sign-in under way must outlast the flood: got %d", rec.Code)
+	}
+	if refused != 1 {
+		t.Fatalf("the flood has all the room but the one place taken: %d refused, want 1", refused)
+	}
+}
+
+// A flood of sign-in challenges can't grow memory past the cap: past it they are
+// refused. The room for adding a passkey is not theirs to use up.
+func TestPasskeyCeremoniesStayBounded(t *testing.T) {
+	s := passkeyServer(t)
+
+	refused := floodSignIns(t, s, passkeyCeremonyLimit+floodOverTheLimit)
+
+	if refused != floodOverTheLimit {
+		t.Fatalf("%d sign-ins refused, want the %d past the limit", refused, floodOverTheLimit)
+	}
+	if kept := len(s.passkeys.ceremonies); kept != passkeyCeremonyLimit {
+		t.Fatalf("%d ceremonies kept, want %d", kept, passkeyCeremonyLimit)
+	}
+	rec, _ := beginAdding(t, s, passkeyTestSession)
+	mustBeAdmitted(t, rec, "adding a passkey while sign-ins have no room left")
+}
+
+// One address has a share of the sign-ins. Past it, it is told how long to wait,
+// nobody else is refused, what it began earlier still answers, and the share
+// comes back as its ceremonies are answered or expire.
+func TestAnAddressHasItsOwnShareOfSignIns(t *testing.T) {
+	s := passkeyServer(t)
+	advance := passkeyClock(s)
+	p := newSoftwarePasskey(t)
+	if rec, out := addPasskey(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("add: %d %v", rec.Code, out)
+	}
+	rec, first := beginSignIn(t, s, passkeyAdminAddress)
+	mustBeAdmitted(t, rec, "the first sign-in from the address")
+	for range passkeyCeremoniesPerClient - 1 {
+		rec, _ := beginSignIn(t, s, passkeyAdminAddress)
+		mustBeAdmitted(t, rec, "a sign-in within the address's share")
+	}
+
+	rec, _ = beginSignIn(t, s, passkeyAdminAddress)
+	mustBeRefusedFor(t, rec, retryAfterAFullWindow, "a sign-in past the address's share")
+	rec, _ = beginSignIn(t, s, passkeyOtherAddress)
+	mustBeAdmitted(t, rec, "a sign-in from another address")
+
+	if rec := finishSignIn(t, s, p, first, passkeyAdminAddress); rec.Code != http.StatusOK {
+		t.Fatalf("a sign-in begun before the refusal must still answer: got %d", rec.Code)
+	}
+	rec, _ = beginSignIn(t, s, passkeyAdminAddress)
+	mustBeAdmitted(t, rec, "a sign-in once one of the address's has been answered")
+
+	advance(aSecondBeforeExpiry)
+	rec, _ = beginSignIn(t, s, passkeyAdminAddress)
+	mustBeRefusedFor(t, rec, retryAfterOneSecond, "a sign-in a second before the address's first one expires")
+	advance(time.Second)
+	rec, _ = beginSignIn(t, s, passkeyAdminAddress)
+	mustBeAdmitted(t, rec, "a sign-in once the address's earlier ones have expired")
+}
+
+// An account has a share of the passkeys being added. Past it the account is
+// refused, the passkey it began adding first is still added, another account and
+// the sign-ins are not affected, and an answer makes room again.
+func TestAnAccountHasItsOwnShareOfPasskeysBeingAdded(t *testing.T) {
+	s := passkeyServer(t)
+	rec, first := beginAdding(t, s, passkeyTestSession)
+	mustBeAdmitted(t, rec, "the account begins adding its first passkey")
+	for range passkeyCeremoniesPerClient - 1 {
+		rec, _ := beginAdding(t, s, passkeyTestSession)
+		mustBeAdmitted(t, rec, "adding a passkey within the account's share")
+	}
+
+	rec, _ = beginAdding(t, s, passkeyTestSession)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get(retryAfterHeader) == "" {
+		t.Fatalf("adding a passkey past the account's share: got %d, %s %q", rec.Code, retryAfterHeader, rec.Header().Get(retryAfterHeader))
+	}
+	rec, _ = beginSignIn(t, s, passkeyAdminAddress)
+	mustBeAdmitted(t, rec, "a sign-in while the account's share of additions is in use")
+	rec, _ = beginAdding(t, s, secondAccount(t, s))
+	mustBeAdmitted(t, rec, "another account adding a passkey")
+
+	if rec := finishAdding(t, s, newSoftwarePasskey(t), first); rec.Code != http.StatusOK {
+		t.Fatalf("the passkey begun before the refusal must still be added: got %d", rec.Code)
+	}
+	rec, _ = beginAdding(t, s, passkeyTestSession)
+	mustBeAdmitted(t, rec, "adding a passkey once an earlier one has been answered")
+}
+
+// secondAccount is another account with the same password, signed in.
+func secondAccount(t *testing.T, s *Server) (session string) {
+	t.Helper()
+	hash, err := crypto.HashPassword(passkeyTestPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := s.store.CreateUser(secondAccountName, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.CreateSession(secondAccountSession, userID, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	return secondAccountSession
 }

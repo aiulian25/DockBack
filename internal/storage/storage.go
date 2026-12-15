@@ -67,6 +67,59 @@ type Versioned interface {
 	DeleteVersion(ctx context.Context, key, versionID string) error
 }
 
+// ObjectVersion is one entry a bucket keeps under a key: the bytes one upload
+// wrote, or the delete marker a delete by key left in front of them.
+type ObjectVersion struct {
+	Key       string
+	VersionID string
+	Size      int64
+	// Current marks the entry a read by key answers with.
+	Current      bool
+	DeleteMarker bool
+	ModifiedAt   time.Time
+}
+
+// NullVersionID is the id S3 lists an object under when its write was given no
+// version: one stored before the bucket kept versions, or while it had stopped
+// keeping them. It names whatever the key holds outside versioning, which the
+// next such write replaces, so it identifies no bytes.
+const NullVersionID = "null"
+
+// NamesItsBytes reports whether the entry's version id identifies the bytes one
+// write stored, so that no later write to the key can stand in for them.
+func (v ObjectVersion) NamesItsBytes() bool {
+	return v.VersionID != "" && v.VersionID != NullVersionID
+}
+
+// VersionLister is implemented by backends that can list what a bucket keeps
+// beyond what a read by key finds. A listing by key names current objects only,
+// so everything behind a delete marker is absent from it while every byte is
+// still stored.
+type VersionLister interface {
+	// ListVersions returns every version and delete marker under prefix, keyed
+	// the way List keys are. A provider that keeps no versions has none to
+	// return, which is not an error.
+	ListVersions(ctx context.Context, prefix string) ([]ObjectVersion, error)
+}
+
+// MountBacked is implemented by a backend that reads a folder a drive may or may
+// not be mounted at: the local folder.
+//
+// With the drive not mounted the folder is still there, and empty. Stat then says
+// of every object that it is definitively not there, which is true of the folder
+// and says nothing of the drive. A caller that would hold "not there" against an
+// object can ask first whether the folder holds anything at all. One that holds
+// nothing has not been reached, or has been emptied, and the two cannot be told
+// apart from here.
+//
+// An object store must NOT implement this: an empty bucket is an answer.
+type MountBacked interface {
+	// HoldsNothing reports whether the folder has no file and no folder in it,
+	// or is not there at all. Folders the program makes there itself, with the
+	// drive or without it, do not count (NewLocalWithOwnFolders).
+	HoldsNothing(ctx context.Context) (bool, error)
+}
+
 // RetentionLocker is implemented by filesystem-like backends that can make an
 // object read-only AFTER it is written (F97): local disk, SMB and SFTP.
 //

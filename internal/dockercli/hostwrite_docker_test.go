@@ -2,12 +2,23 @@ package dockercli
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+)
+
+const (
+	// standingUser and standingGroup own a stack folder that is already there.
+	standingUser  = 4300
+	standingGroup = 4301
+	// restoreUser and restoreGroup are who a restore is made for.
+	restoreUser  = 5151
+	restoreGroup = 5152
 )
 
 // A restore lays a stack folder down by one rule for every file: identical is
@@ -194,5 +205,52 @@ func TestAWriteNeverFollowsASymlinkAtTheName(t *testing.T) {
 	// What the result says.
 	if len(res.Failed) != 1 || !strings.Contains(res.Failed[0], besideName) {
 		t.Errorf("the file that could not be written must be named, got %v", res.Failed)
+	}
+}
+
+// SP-4: the helper that rebuilds a stack folder is given that folder, and can no
+// longer read who owns the folder above it. A folder Docker had to make goes to
+// who the restore is made for, whoever owns the folder above; one that is there
+// keeps its own owner; and the stack beside them is not touched.
+func TestARebuiltStackFolderIsOwnedByItsOwnRuleNotByTheFolderAboveIt(t *testing.T) {
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	stacks := t.TempDir()
+	const composeName, neighboursFile = "docker-compose.yml", "neighbour/docker-compose.yml"
+	writeFiles(t, stacks, map[string]string{neighboursFile: "services: {}\n", "standing/notes.txt": "mine\n"})
+	gone, standing := filepath.Join(stacks, "app"), filepath.Join(stacks, "standing")
+	giveTo(t, stacks, otherUser, otherGroup)
+	giveTo(t, standing, standingUser, standingGroup)
+	madeFor := fmt.Sprintf("%d:%d", restoreUser, restoreGroup)
+
+	for _, stackDir := range []string{gone, standing} {
+		res, err := ReconstructStackDirWithEnv(ctx, c, stackDir, composeName, []byte("services: {app: {image: alpine}}\n"), nil, madeFor, ReplaceExisting)
+		if err != nil {
+			t.Fatalf("%s: %v", stackDir, err)
+		}
+		if res.Dir != stackDir || res.Path != filepath.Join(stackDir, composeName) {
+			t.Errorf("%s: the result names %s and %s", stackDir, res.Dir, res.Path)
+		}
+	}
+	owners := map[string]int{
+		gone:                                  restoreUser,
+		filepath.Join(gone, composeName):      restoreUser,
+		standing:                              standingUser,
+		filepath.Join(standing, composeName):  standingUser,
+		filepath.Join(standing, "notes.txt"):  os.Getuid(),
+		stacks:                                otherUser,
+		filepath.Join(stacks, neighboursFile): os.Getuid(),
+	}
+	for path, want := range owners {
+		if got := userOf(t, path); got != want {
+			t.Errorf("%s is owned by user %d, want %d", path, got, want)
+		}
+	}
+	if beside := entryNames(t, stacks); !slices.Equal(beside, []string{"app", "neighbour", "standing"}) {
+		t.Errorf("the folder that holds the stacks now holds %v", beside)
+	}
+	if got, _ := os.ReadFile(filepath.Join(stacks, neighboursFile)); string(got) != "services: {}\n" {
+		t.Errorf("the stack beside it was changed: %q", got)
 	}
 }

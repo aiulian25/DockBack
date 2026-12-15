@@ -67,6 +67,23 @@ export function isRunOutcome(value: unknown): value is RunOutcome {
   return value === "ok" || value === "failed" || value === "canceled" || value === "interrupted";
 }
 
+// What a backup's record says once the backup is over, where that is not "failed".
+const BACKUP_RECORD_SUCCEEDED = "success";
+const BACKUP_RECORD_CANCELED = "canceled";
+
+/**
+ * backupRecordOutcome is how a finished backup ended, read from its record: a
+ * page that follows a backup through the polled list has the record and not the
+ * run.done event. The record says "success", "canceled" or "failed". The page
+ * used to take everything but success for a failure, so a backup the operator
+ * cancelled was announced, in the tab that had asked for it, as failed (SO-6).
+ */
+export function backupRecordOutcome(status: string): RunOutcome {
+  if (status === BACKUP_RECORD_SUCCEEDED) return "ok";
+  if (status === BACKUP_RECORD_CANCELED) return "canceled";
+  return "failed";
+}
+
 // A run id's hex length, matching what the server accepts for a proposed execution id.
 const EXECUTION_ID_BYTES = 16;
 

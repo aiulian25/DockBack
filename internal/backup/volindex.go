@@ -361,7 +361,7 @@ func resolveChain(target string, byID map[string]*Manifest) ([]*Manifest, error)
 		if parent == nil {
 			return nil, fmt.Errorf("backup chain is broken: parent %s of %s is missing or unverified", short(m.Parent), short(cur))
 		}
-		if m.ParentCipherSHA256 != "" && parent.CipherSHA256 != "" && m.ParentCipherSHA256 != parent.CipherSHA256 {
+		if pinMismatch(m, parent) {
 			return nil, fmt.Errorf("backup chain integrity check failed: parent %s does not match the pin recorded in %s", short(m.Parent), short(cur))
 		}
 		cur = m.Parent
@@ -374,6 +374,12 @@ func resolveChain(target string, byID map[string]*Manifest) ([]*Manifest, error)
 		return nil, fmt.Errorf("backup chain has no full baseline")
 	}
 	return chain, nil
+}
+
+// pinMismatch reports whether parent's stored bytes are not the ones delta recorded
+// when it was built. A pin either side does not carry cannot be checked, and passes.
+func pinMismatch(delta, parent *Manifest) bool {
+	return delta.ParentCipherSHA256 != "" && parent.CipherSHA256 != "" && delta.ParentCipherSHA256 != parent.CipherSHA256
 }
 
 // sanitizeVolPaths filters a deletion list down to benign volume-relative paths
@@ -629,6 +635,11 @@ type FileVerdict struct {
 	DurableMissing   []string `json:"durable_missing,omitempty"`
 	// VolatileDifferent are declared-volatile files that differ — expected.
 	VolatileDifferent []string `json:"volatile_different,omitempty"`
+	// ChangedByOtherWriters are files that differ because another running
+	// container, with the same data mounted read-write, changed them after the
+	// restore began writing. Named and not counted as failures: what they hold
+	// is that container's doing, not something the restore got wrong.
+	ChangedByOtherWriters []string `json:"changed_by_other_writers,omitempty"`
 	// Unhashed counts entries with no recorded hash, so a partial index reports
 	// what it could not check instead of implying it checked everything.
 	Unhashed int `json:"unhashed,omitempty"`
@@ -645,7 +656,38 @@ func (v FileVerdict) Headline() string {
 	if len(v.VolatileDifferent) > 0 {
 		line += fmt.Sprintf("; %d volatile differ (expected)", len(v.VolatileDifferent))
 	}
+	if len(v.ChangedByOtherWriters) > 0 {
+		line += fmt.Sprintf("; %d changed since by another container", len(v.ChangedByOtherWriters))
+	}
 	return line
+}
+
+// Proved says what a clean verdict proves. With files another container has
+// changed since, that is no longer every file.
+func (v FileVerdict) Proved() string {
+	if len(v.ChangedByOtherWriters) > 0 {
+		return "every file no other container has changed since came back byte-for-byte, not merely the same size"
+	}
+	return "every one came back byte-for-byte, not merely the same size"
+}
+
+// withChangedByOtherWriters moves these files out of the failures and names
+// them on their own. They still count in DurableTotal and not in
+// DurableIdentical: they were compared, and they did not match.
+func (v FileVerdict) withChangedByOtherWriters(changed []string) FileVerdict {
+	setAside := map[string]bool{}
+	for _, filePath := range changed {
+		setAside[filePath] = true
+	}
+	var stillDifferent []string
+	for _, filePath := range v.DurableDifferent {
+		if !setAside[filePath] {
+			stillDifferent = append(stillDifferent, filePath)
+		}
+	}
+	v.DurableDifferent = stillDifferent
+	v.ChangedByOtherWriters = changed
+	return v
 }
 
 // CompareFileHashes checks what is on disk against what the index recorded.

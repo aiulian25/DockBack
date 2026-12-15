@@ -237,7 +237,7 @@ func (s *Server) handleProtectStack(w http.ResponseWriter, r *http.Request) {
 					opts.SelectionEphemeral = true // never overwrite the remembered selection
 				}
 				return opts
-			})
+			}, nil)
 			if !backupStarted {
 				s.logSink("stack:"+project, "INFO", "Protected — the first backup was not started because a backup or restore of this stack is already running")
 			}

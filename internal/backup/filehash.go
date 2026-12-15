@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/client"
 
@@ -91,8 +92,12 @@ func restoreFileVerdictKey(backupID string) string { return "restore.fileverdict
 // Fails on a DURABLE content mismatch, which is the entire point of having
 // hashes — a file that came back with different bytes is the failure the size
 // manifest could not see. Volatile drift never fails: those are the files the
-// application declares it rewrites itself.
-func (e *Engine) verifyRestoredFiles(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions, dests []string) error {
+// application declares it rewrites itself. Nor does a file another running
+// container changed after writeBegan, the moment this restore began writing
+// (otherwriters.go). Nor does a file of a mount the restore left out, because
+// no helper is given it (withheldmounts.go): it was not written, and it is not
+// looked for.
+func (e *Engine) verifyRestoredFiles(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions, dests []string, left notRestored, writeBegan time.Time) error {
 	if man == nil || man.VolIndex == "" || len(dests) == 0 || !opts.Volumes {
 		return nil
 	}
@@ -126,9 +131,11 @@ func (e *Engine) verifyRestoredFiles(ctx context.Context, cli *client.Client, b 
 		idx = withoutPaths(idx, overlaid)
 		e.logf(b.ID, "INFO", "%d SQLite database(s) came back from their consistent snapshot, so they are checked as databases, not against the raw copy", len(man.SQLiteDumps))
 	}
+	idx = left.indexKept(idx)
 
 	verdict := CompareFileHashes(idx, hashes)
 	verdict.Phase = HashPhasePreStart
+	verdict = e.setAsideOtherWritersChanges(ctx, cli, b, opts.TargetID, idx, verdict, writeBegan)
 	e.persistFileVerdict(b, verdict)
 
 	if verdict.Unhashed > 0 {
@@ -142,8 +149,8 @@ func (e *Engine) verifyRestoredFiles(ctx context.Context, cli *client.Client, b 
 	}
 
 	if verdict.Clean() {
-		e.logf(b.ID, "INFO", "Files verified before %s started: %s — every one came back byte-for-byte, not merely the same size",
-			b.TargetName, verdict.Headline())
+		e.logf(b.ID, "INFO", "Files verified before %s started: %s — %s",
+			b.TargetName, verdict.Headline(), verdict.Proved())
 		return nil
 	}
 

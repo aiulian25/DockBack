@@ -1,9 +1,14 @@
 package backup
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"io"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,7 +232,7 @@ func TestADeletingBackupIsNotCountedAsABackup(t *testing.T) {
 	if err != nil || len(parents) != 0 {
 		t.Fatalf("parent map = %v, err = %v", parents, err)
 	}
-	awaitingOffsite, err := st.ListBackupsAwaitingOffsite()
+	awaitingOffsite, err := st.ListOffsitePending(store.BackupCursor{}, offsiteDrainPage, chainManifestFields)
 	if err != nil || len(awaitingOffsite) != 0 {
 		t.Fatalf("a deleting backup must not be queued for upload: %v %v", awaitingOffsite, err)
 	}
@@ -280,20 +285,27 @@ func TestDeleteWaitsForAnUploadAndForAnotherDelete(t *testing.T) {
 	ctx := context.Background()
 	b := deletionTestBackup(t, e, "bk-busy", []Location{localCopy()})
 
-	e.mirrorClaims.Store(b.ID, struct{}{}) // an automatic offsite upload is running
-	if _, err := e.DeleteBackup(ctx, b); !errors.Is(err, ErrBackupBusy) {
-		t.Fatalf("delete during an upload: err = %v, want ErrBackupBusy", err)
+	uploadDone, err := e.leases.read(readerMirror, b.ID) // an automatic offsite upload is running
+	if err != nil {
+		t.Fatal(err)
 	}
-	e.mirrorClaims.Delete(b.ID)
+	var inUse *BackupInUseError
+	if _, err := e.DeleteBackup(ctx, b); !errors.Is(err, ErrBackupBusy) || !errors.As(err, &inUse) || inUse.Reader != readerMirror {
+		t.Fatalf("delete during an upload: err = %v, want ErrBackupBusy naming the upload", err)
+	}
+	uploadDone()
 
-	e.deleteClaims.Store(b.ID, struct{}{}) // another delete of the same backup is running
+	deleteDone, err := e.leases.remove(b.ID) // another delete of the same backup is running
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := e.DeleteBackup(ctx, b); !errors.Is(err, ErrBackupBusy) {
 		t.Fatalf("a second delete at once: err = %v, want ErrBackupBusy", err)
 	}
-	if err := e.MirrorExisting(ctx, b.ID, nil, true); !errors.Is(err, ErrMirrorBusy) {
+	if _, err := e.MirrorExisting(ctx, b.ID, nil, true); !errors.Is(err, ErrMirrorBusy) {
 		t.Fatalf("an upload starting under a delete: err = %v, want ErrMirrorBusy", err)
 	}
-	e.deleteClaims.Delete(b.ID)
+	deleteDone()
 
 	if row, err := st.GetBackup(b.ID); err != nil || row.Status != "success" || !storedLocally(t, e) {
 		t.Fatalf("every refused delete must leave the backup untouched: %+v %v", row, err)
@@ -301,8 +313,10 @@ func TestDeleteWaitsForAnUploadAndForAnotherDelete(t *testing.T) {
 	if deletion, err := e.DeleteBackup(ctx, b); err != nil || !deletion.Removed {
 		t.Fatalf("once nothing else holds it the delete must go through: %+v %v", deletion, err)
 	}
-	if _, claimed := e.deleteClaims.Load(b.ID); claimed {
-		t.Fatal("a finished delete must release its claim")
+	if again, err := e.leases.remove(b.ID); err != nil {
+		t.Fatalf("a finished delete must release its claim: %v", err)
+	} else {
+		again()
 	}
 }
 
@@ -367,5 +381,356 @@ func TestABackupBeingDeletedIsNotCountedAsOne(t *testing.T) {
 	}
 	if after, err := st.CountBackups(); err != nil || after != 0 {
 		t.Fatalf("while it is being deleted: %d %v, want 0", after, err)
+	}
+}
+
+// DBC-005: whatever reads an archive and whatever removes it share one claim.
+
+const (
+	// sharedClaimWait is how long a test waits for a reader to reach its next open.
+	sharedClaimWait = 10 * time.Second
+	// The chain these tests read: one file lives only in the baseline.
+	baselineOnlyFile    = "kept.txt"
+	baselineOnlyContent = "K1"
+	chainTestNode       = "n1"
+	chainTestContainer  = "app"
+	stopChainContainer  = "stop " + chainTestContainer
+)
+
+// pausedOpens stands in front of a backend and holds every open of an object until
+// the test lets it through, so a test can act between two opens of one archive.
+type pausedOpens struct {
+	storage.Backend
+	arrived chan string
+	resume  chan struct{}
+	passing atomic.Bool
+}
+
+func pauseOpens(e *Engine) *pausedOpens {
+	opens := &pausedOpens{Backend: e.Storage, arrived: make(chan string), resume: make(chan struct{})}
+	e.Storage = opens
+	return opens
+}
+
+func (p *pausedOpens) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if !p.passing.Load() {
+		p.arrived <- key
+		<-p.resume
+	}
+	return p.Backend.Get(ctx, key)
+}
+
+// awaitOpen waits until a reader is about to open an object.
+func (p *pausedOpens) awaitOpen(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.arrived:
+	case <-time.After(sharedClaimWait):
+		t.Fatal("no reader opened an archive")
+	}
+}
+
+func (p *pausedOpens) letThrough() { p.resume <- struct{}{} }
+
+// stopPausing lets the waiting open through, and every later one.
+func (p *pausedOpens) stopPausing() {
+	p.passing.Store(true)
+	p.resume <- struct{}{}
+}
+
+// readableBackup stores an archive under its own key and records it as a finished
+// backup made at createdAt, built on parentID when that is set.
+func readableBackup(t *testing.T, e *Engine, id, parentID string, createdAt int64) *store.Backup {
+	t.Helper()
+	key := deletionTestNode + "/" + deletionTestTarget + "/" + id + ".dback"
+	if _, err := e.Storage.Put(context.Background(), key, strings.NewReader("ciphertext of "+id)); err != nil {
+		t.Fatal(err)
+	}
+	manifest := Manifest{BackupID: id, Incremental: parentID != "", Parent: parentID}
+	b := &store.Backup{ID: id, NodeID: deletionTestNode, TargetName: deletionTestTarget, Status: "success",
+		StorageKey: key, ManifestJSON: mustJSON(manifest), LocationsJSON: mustJSON([]Location{localCopy()}), CreatedAt: createdAt}
+	if err := e.Store.CreateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.UpdateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// untouched says whether a backup is still a finished one with its archive stored.
+func untouched(t *testing.T, e *Engine, b *store.Backup) bool {
+	t.Helper()
+	row, err := e.Store.GetBackup(b.ID)
+	if err != nil || row.Status != "success" {
+		return false
+	}
+	_, exists, _ := e.Storage.Stat(context.Background(), b.StorageKey)
+	return exists
+}
+
+func gone(t *testing.T, e *Engine, b *store.Backup) bool {
+	t.Helper()
+	_, err := e.Store.GetBackup(b.ID)
+	return errors.Is(err, store.ErrNotFound)
+}
+
+// chainWithAFileOnlyInItsBaseline is a full and a delta over it. Reading
+// baselineOnlyFile from the delta opens the delta first and finds it in the full.
+func chainWithAFileOnlyInItsBaseline(t *testing.T, e *Engine) (full, delta *store.Backup) {
+	t.Helper()
+	full = mkChainGen(t, e, "leasefull001", "", "", 0,
+		map[string][]byte{baselineOnlyFile: []byte(baselineOnlyContent), "b.txt": []byte("B1")}, nil,
+		idxOf(fe(baselineOnlyFile, 2, 100), fe("b.txt", 2, 100)), nil)
+	delta = mkChainGen(t, e, "leasedelta01", full.ID, full.CipherSHA256, 1,
+		map[string][]byte{"b.txt": []byte("B2")}, nil,
+		idxOf(fe(baselineOnlyFile, 2, 100), fe("b.txt", 2, 200)), nil)
+	return full, delta
+}
+
+// engineWithARunningContainer is an engine that stores real archives and whose node
+// is a fake daemon running chainTestContainer.
+func engineWithARunningContainer(t *testing.T) (*Engine, *fakeContainers) {
+	t.Helper()
+	e, daemon, _ := holdEngine(t, map[string]map[string]any{chainTestContainer: {"Running": true, "StartedAt": priorStart}})
+	local, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	e.Storage, e.Key, e.KeyFP, e.WorkDir = local, key, KeyFingerprint(key), t.TempDir()
+	return e, daemon
+}
+
+func restoreVolumesOf(b *store.Backup) RestoreOptions {
+	return RestoreOptions{BackupID: b.ID, NodeID: chainTestNode, TargetID: chainTestContainer, Volumes: true}
+}
+
+// A read checks the archive in one open and reads it in another. A delete landing
+// between the two takes away the copy the check has just passed.
+func TestADeleteCannotLandBetweenAReadersCheckAndItsReopen(t *testing.T) {
+	e, b := archiveWithPayload(t, []byte("payload"))
+	ctx := context.Background()
+	opens := pauseOpens(e)
+	var downloaded bytes.Buffer
+	finished := make(chan error, 1)
+	go func() { finished <- e.DecryptTo(ctx, b.ID, &downloaded) }()
+
+	opens.awaitOpen(t) // the integrity check
+	opens.letThrough()
+	opens.awaitOpen(t) // the reopen: checked, and not yet read
+	_, deleteErr := e.DeleteBackup(ctx, b)
+	opens.stopPausing()
+
+	if !errors.Is(deleteErr, ErrBackupBusy) {
+		t.Errorf("a delete between a reader's check and its reopen: err = %v, want ErrBackupBusy", deleteErr)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("the download must read the copy it checked: %v", err)
+	}
+	if downloaded.Len() == 0 {
+		t.Fatal("the download wrote nothing")
+	}
+	if deletion, err := e.DeleteBackup(ctx, b); err != nil || !deletion.Removed {
+		t.Fatalf("once the reader is done the delete must go through: %+v %v", deletion, err)
+	}
+}
+
+func TestReadersShareABackupAndADeleteWaitsForTheLastOfThem(t *testing.T) {
+	e, _, _, _ := lockTestEngine(t)
+	ctx := context.Background()
+	b := deletionTestBackup(t, e, "bk-shared", []Location{localCopy()})
+
+	first, err := e.openVerified(ctx, b, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.openVerified(ctx, b, "")
+	if err != nil {
+		t.Fatalf("a second reader must be admitted beside the first: %v", err)
+	}
+	if _, err := e.DeleteBackup(ctx, b); !errors.Is(err, ErrBackupBusy) {
+		t.Fatalf("a delete under two readers: err = %v, want ErrBackupBusy", err)
+	}
+	first.Close()
+	if _, err := e.DeleteBackup(ctx, b); !errors.Is(err, ErrBackupBusy) {
+		t.Fatalf("a delete under the reader that is left: err = %v, want ErrBackupBusy", err)
+	}
+	if !untouched(t, e, b) {
+		t.Fatal("every refused delete must leave the backup as it was")
+	}
+	second.Close()
+	if deletion, err := e.DeleteBackup(ctx, b); err != nil || !deletion.Removed {
+		t.Fatalf("once the last reader is done the delete must go through: %+v %v", deletion, err)
+	}
+}
+
+// A file read from a delta walks down its chain, so the generations under it are in
+// use from the moment the read starts, not from when it reaches them.
+func TestADeleteOfAGenerationAFileReadStillNeedsIsRefused(t *testing.T) {
+	e := synthEngine(t)
+	full, delta := chainWithAFileOnlyInItsBaseline(t, e)
+	ctx := context.Background()
+	opens := pauseOpens(e)
+	var file bytes.Buffer
+	finished := make(chan error, 1)
+	go func() { finished <- e.ExtractOne(ctx, delta, "", baselineOnlyFile, &file) }()
+
+	opens.awaitOpen(t) // the delta, which does not hold the file
+	_, deleteErr := e.DeleteBackup(ctx, full)
+	opens.stopPausing()
+
+	if !errors.Is(deleteErr, ErrBackupBusy) {
+		t.Errorf("a delete of the baseline under a read of its delta: err = %v, want ErrBackupBusy", deleteErr)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("the read must reach the baseline it started with: %v", err)
+	}
+	if file.String() != baselineOnlyContent {
+		t.Fatalf("read %q, want %q", file.String(), baselineOnlyContent)
+	}
+}
+
+func TestRetentionDoesNotPruneABackupThatIsBeingRead(t *testing.T) {
+	e, _, _, _ := lockTestEngine(t)
+	ctx := context.Background()
+	old := readableBackup(t, e, "bk-old", "", 1000)
+	readableBackup(t, e, "bk-new", "", 2000)
+	keepNewest := RetentionConfig{Generations: 1}
+
+	reader, err := e.openVerified(ctx, old, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.enforceRetention(ctx, deletionTestNode, deletionTestTarget, keepNewest)
+	if !untouched(t, e, old) {
+		t.Error("a backup that is being read must outlive the prune as it was")
+	}
+	reader.Close()
+	e.enforceRetention(ctx, deletionTestNode, deletionTestTarget, keepNewest)
+	if !gone(t, e, old) {
+		t.Fatal("the next prune must take it once nothing reads it")
+	}
+}
+
+// A delta that could not be pruned still needs what it is built on.
+func TestRetentionLeavesABaselineWhoseDeltaCouldNotBePruned(t *testing.T) {
+	e, _, _, _ := lockTestEngine(t)
+	ctx := context.Background()
+	baseline := readableBackup(t, e, "bk-baseline", "", 1000)
+	delta := readableBackup(t, e, "bk-delta", baseline.ID, 2000)
+	readableBackup(t, e, "bk-fresh", "", 3000)
+	keepNewest := RetentionConfig{Generations: 1}
+
+	reader, err := e.openVerified(ctx, delta, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.enforceRetention(ctx, deletionTestNode, deletionTestTarget, keepNewest)
+	if !untouched(t, e, delta) || !untouched(t, e, baseline) {
+		t.Error("a delta that is being read, and the baseline under it, must both outlive the prune")
+	}
+	reader.Close()
+	e.enforceRetention(ctx, deletionTestNode, deletionTestTarget, keepNewest)
+	if !gone(t, e, delta) || !gone(t, e, baseline) {
+		t.Fatal("the next prune must take the delta and then its baseline")
+	}
+}
+
+// The retry of an unfinished delete is a delete like any other: it waits for a
+// reader, and what it could not do stays on record.
+func TestAnUnfinishedDeleteWaitsForAReaderAndStaysOnRecord(t *testing.T) {
+	e, st, key, _ := lockTestEngine(t)
+	ctx := context.Background()
+	b := deletionTestBackup(t, e, "bk-read-late", []Location{localCopy(), offsiteCopy()})
+	if deletion, err := e.DeleteBackup(ctx, b); err != nil || deletion.Removed {
+		t.Fatalf("setup: the offsite copy must outlive the first delete: %+v %v", deletion, err)
+	}
+	destDir := t.TempDir()
+	lockDest(t, st, key, deletionTestDest, destDir, 0)
+	dest, err := storage.NewLocal(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dest.Put(ctx, lockArchiveKey, strings.NewReader("ciphertext")); err != nil {
+		t.Fatal(err)
+	}
+	unfinished, err := st.GetBackup(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterWait := time.Unix(e.locations(unfinished)[0].NextAttemptAt, 0).Add(time.Second)
+
+	reader, err := e.openVerified(ctx, unfinished, "")
+	if err != nil {
+		t.Fatalf("the copy that is left must still be readable: %v", err)
+	}
+	if finished := e.RetryPendingDeletions(ctx, afterWait); finished != 0 {
+		t.Errorf("a retried delete under a reader finished %d backup(s), want none", finished)
+	}
+	row, err := st.GetBackup(b.ID)
+	if err != nil || row.Status != store.BackupStatusDeleting {
+		t.Fatalf("the unfinished delete must stay on record: %+v %v", row, err)
+	}
+	if _, exists, _ := dest.Stat(ctx, lockArchiveKey); !exists {
+		t.Error("the copy being read must still be stored")
+	}
+	reader.Close()
+	if finished := e.RetryPendingDeletions(ctx, afterWait); finished != 1 {
+		t.Fatalf("finished = %d, want the delete that was waiting for the reader", finished)
+	}
+}
+
+// A restore of a delta lays every generation down in turn. One that is not there
+// has to be found out before the container is touched, not after it is stopped.
+func TestARestoreMissingAGenerationTouchesNothing(t *testing.T) {
+	e, daemon := engineWithARunningContainer(t)
+	full, delta := chainWithAFileOnlyInItsBaseline(t, e)
+	if err := e.Store.DeleteBackup(full.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.Restore(context.Background(), restoreVolumesOf(delta)); err == nil {
+		t.Fatal("a restore whose baseline is not in the catalog must fail")
+	}
+	if len(daemon.calls) != 0 {
+		t.Fatalf("the container must not be touched by a restore that cannot finish: %v", daemon.calls)
+	}
+	if holds := listHolds(t, e); len(holds) != 0 {
+		t.Fatalf("a restore that never started must leave no journal entry: %+v", holds)
+	}
+}
+
+func TestARestoreClaimsItsWholeChainBeforeItTouchesTheContainer(t *testing.T) {
+	e, daemon := engineWithARunningContainer(t)
+	full, delta := chainWithAFileOnlyInItsBaseline(t, e)
+	ctx := context.Background()
+	// The restore ends at its first destructive call, which is all this needs.
+	daemon.refuse = map[string]bool{"stop": true}
+	var deltaErr, baselineErr error
+	daemon.onPost = func(call string) {
+		if call != stopChainContainer {
+			return
+		}
+		_, deltaErr = e.DeleteBackup(ctx, delta)
+		_, baselineErr = e.DeleteBackup(ctx, full)
+	}
+
+	_ = e.Restore(ctx, restoreVolumesOf(delta))
+
+	if !slices.Contains(daemon.calls, stopChainContainer) {
+		t.Fatalf("setup: the restore never reached the container: %v", daemon.calls)
+	}
+	if !errors.Is(deltaErr, ErrBackupBusy) {
+		t.Errorf("a delete of the backup being restored: err = %v, want ErrBackupBusy", deltaErr)
+	}
+	if !errors.Is(baselineErr, ErrBackupBusy) {
+		t.Errorf("a delete of the baseline under it: err = %v, want ErrBackupBusy", baselineErr)
+	}
+	for _, generation := range []*store.Backup{delta, full} {
+		if deletion, err := e.DeleteBackup(ctx, generation); err != nil || !deletion.Removed {
+			t.Fatalf("once the restore has returned, %s must be deletable: %+v %v", generation.ID, deletion, err)
+		}
 	}
 }

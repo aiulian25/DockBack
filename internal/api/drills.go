@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/docker/docker/client"
+
+	"dockback/internal/dockercli"
 	"dockback/internal/notify"
 	"dockback/internal/store"
 )
@@ -209,6 +212,61 @@ func (s *Server) runBackupDrill(ctx context.Context, b *store.Backup) {
 	// (same band as a scrub regression), never silently.
 	s.notify(notify.KindScrubFailed, "Restore drill FAILED: "+label,
 		fmt.Sprintf("A restore drill of %s did not restore cleanly into a sandbox — do NOT assume this backup is recoverable. %s", label, summary))
+}
+
+const (
+	// How long a node is given to list its helpers. Removing one is timed by itself.
+	drillLeftoverListTimeout  = 30 * time.Second
+	drillLeftoversRemovedLine = "restore drill: removed %d container(s) that an earlier drill left on node %s, with the volumes that held their copy of the data"
+)
+
+// removeDrillLeftoversWhenOwed removes from a node that answers a refresh the
+// throwaway containers of restore drills that no drill of this process is
+// using, when the node is owed that sweep: the first time it answers in this
+// process, the first time it answers after each time it dropped out
+// (sweepDrillLeftoversOnNextAnswer), and when its inventory shows a container
+// that a drill of this process could not remove. A DockBack that is killed in
+// the middle of a drill leaves one running, with a whole copy of the restored
+// data in its volumes, and so does a drill whose own removal fails.
+//
+// A node that is up when DockBack starts first answers at the start. A node that
+// is down then first answers when it is back. The next backup on the node
+// removes such a container too (dockercli.RemoveOrphanSidecars); this is for
+// the node on which no backup is about to run.
+//
+// The refresh does not wait for it: removing a running container takes as long
+// as stopping it does.
+func (s *Server) removeDrillLeftoversWhenOwed(nodeID string, daemon *client.Client, inventory []*dockercli.Container) {
+	leftByADrillOfThisProcess := dockercli.TakeDrillsLeftBehindAmong(inventory)
+	_, alreadySwept := s.drillLeftoversSwept.LoadOrStore(nodeID, struct{}{})
+	if alreadySwept && !leftByADrillOfThisProcess {
+		return
+	}
+	go s.removeDrillLeftoversOn(nodeID, daemon)
+}
+
+// sweepDrillLeftoversOnNextAnswer has a node that dropped out swept again when
+// it is back. A drill that was running on it could not remove its own
+// container, and nothing else comes for that container before the next backup
+// on the node.
+func (s *Server) sweepDrillLeftoversOnNextAnswer(nodeID string) {
+	s.drillLeftoversSwept.Delete(nodeID)
+}
+
+// removeDrillLeftoversOn leaves a node that could not list its helpers to be
+// swept the next time it answers.
+func (s *Server) removeDrillLeftoversOn(nodeID string, daemon *client.Client) {
+	ctx, cancel := context.WithTimeout(s.rootContext(), drillLeftoverListTimeout)
+	defer cancel()
+	removed, err := dockercli.RemoveDrillLeftovers(ctx, daemon)
+	if err != nil {
+		s.drillLeftoversSwept.Delete(nodeID)
+		return
+	}
+	if removed == 0 {
+		return
+	}
+	log.Printf(drillLeftoversRemovedLine, removed, s.nodeNameOr(nodeID))
 }
 
 // handleListDrills returns every recorded drill result (backup_id → outcome) so

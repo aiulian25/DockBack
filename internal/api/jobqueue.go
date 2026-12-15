@@ -89,63 +89,192 @@ type queuedJob struct {
 	// concurrent backups of the same container.
 	stackKey string
 	ctrKey   string
+	// scheduleID is the schedule that queued the job, by its window or by hand, and
+	// queuedAt is when (SO-5): a schedule finds by them the backup of a container it
+	// queued earlier that has not started. scheduleID is empty for a backup no
+	// schedule asked for.
+	scheduleID string
+	queuedAt   time.Time
+	// endOp ends the lifecycle's count of this job. It is set when the job is
+	// claimed, and run last of all by the run that claimed it.
+	endOp func()
+}
+
+// scheduledBackup is one backup a schedule target came to.
+type scheduledBackup struct {
+	nodeName      string
+	containerName string
+	options       backup.Options
 }
 
 // enqueueBackup adds a backup to the priority queue and wakes the dispatcher.
-// Scheduled jobs are given a randomized notBefore within the jitter window so a
-// fleet-wide window doesn't start every backup at the same instant.
 // Returns the backup id (registered immediately so it is cancelable while queued).
 func (s *Server) enqueueBackup(nodeName string, opts backup.Options, priority int) string {
+	return s.enqueueJob(s.newQueuedJob(nodeName, opts, priority, s.earliestStart(priority)))
+}
+
+// earliestStart is when a job enqueued now may be dispatched. Scheduled jobs are
+// given a randomized time within the jitter window so a fleet-wide window doesn't
+// start every backup at the same instant.
+func (s *Server) earliestStart(priority int) time.Time {
 	notBefore := time.Now()
 	// Jitter is read live (env value as default) so tuning it in the UI takes
 	// effect on the next scheduled dispatch without a restart (F15).
 	if jitter := s.scheduleJitter(); priority <= prioScheduled && jitter > 0 {
 		notBefore = notBefore.Add(time.Duration(rand.Int63n(int64(jitter)+1)) * time.Second)
 	}
-	return s.enqueueBackupAt(nodeName, opts, priority, notBefore)
+	return notBefore
 }
 
-// enqueueBackupAt is enqueueBackup with an explicit earliest-dispatch time — used
-// by the auto-retry path (F26) to schedule a fresh attempt at now+backoff, and by
-// enqueueBackup after it computes the scheduled jitter window.
-func (s *Server) enqueueBackupAt(nodeName string, opts backup.Options, priority int, notBefore time.Time) string {
-	if opts.BackupID == "" {
-		opts.BackupID = backup.NewID()
-	}
-	id := opts.BackupID
-
-	// Register a cancel handle now (cancel func filled in when it actually runs),
-	// so a queued backup can be canceled before it ever starts. NodeID/NodeName
-	// let log lines for this backup be node-keyed.
-	s.jobMu.Lock()
-	s.jobs[id] = &backupJob{nodeID: opts.NodeID, nodeName: nodeName, containerID: opts.ContainerID}
-	s.jobMu.Unlock()
-
-	s.queueMu.Lock()
-	s.queueSeq++
-	seq := s.queueSeq
-	sk, ck := s.backupExclusionKeys(opts)
-	s.queue = append(s.queue, &queuedJob{
-		id: id, nodeID: opts.NodeID, nodeName: nodeName, opts: opts,
-		priority: priority, seq: seq, notBefore: notBefore,
-		stackKey: sk,
-		ctrKey:   ck,
-	})
-	s.queueMu.Unlock()
+// enqueueJob hands a job to the dispatcher and wakes it. Returns the backup id.
+// The job brings its own earliest-dispatch time: the jitter window of a scheduled
+// backup, or now+backoff for the fresh attempt of the auto-retry path (F26).
+func (s *Server) enqueueJob(job *queuedJob) string {
+	s.addToQueue(job)
 
 	// Persist so a restart resumes this job instead of dropping it.
 	// Best-effort: a persistence failure must not block the backup.
-	if b, err := json.Marshal(opts); err == nil {
-		if perr := s.store.SaveQueuedJob(store.QueuedJobRow{
-			ID: id, NodeID: opts.NodeID, NodeName: nodeName, OptsJSON: string(b),
-			Priority: priority, Seq: seq, NotBefore: notBefore.Unix(),
-		}); perr != nil {
-			log.Printf("queue: persist job %s: %v", id, perr)
+	if row, err := queuedJobRow(job); err == nil {
+		if perr := s.store.SaveQueuedJob(row); perr != nil {
+			log.Printf("queue: persist job %s: %v", job.id, perr)
 		}
 	}
 
 	s.signalQueue()
-	return id
+	return job.id
+}
+
+// enqueueOwedBackups queues the backups a fired schedule window owed for one of
+// its targets, and takes the target off what the window owes, in one catalog
+// transaction (DBC-011). The dispatcher is handed the jobs only once that has
+// committed: a job it ran before then would be queued a second time by the next
+// start, which would still find the target owed. queued is false when nothing was
+// handed over: the catalog refused the write and the target stays owed for the
+// next tick, or another start has taken the target on.
+func (s *Server) enqueueOwedBackups(scheduleID string, intent store.ScheduleIntent, backups []scheduledBackup) (queued bool) {
+	jobs := make([]*queuedJob, 0, len(backups))
+	for _, owed := range backups {
+		jobs = append(jobs, s.newScheduledJob(scheduleID, owed))
+	}
+	settled, err := s.settleIntentWithJobs(intent, jobs)
+	if err != nil {
+		s.logSink("schedule", "WARN", fmt.Sprintf("A scheduled target's backups could not be queued (%v) — the target stays owed and is tried again shortly", err))
+		return false
+	}
+	if !settled {
+		return false
+	}
+	for _, job := range jobs {
+		s.addToQueue(job)
+	}
+	s.signalQueue()
+	return true
+}
+
+func (s *Server) settleIntentWithJobs(intent store.ScheduleIntent, jobs []*queuedJob) (settled bool, err error) {
+	rows := make([]store.QueuedJobRow, 0, len(jobs))
+	for _, job := range jobs {
+		row, err := queuedJobRow(job)
+		if err != nil {
+			return false, err
+		}
+		rows = append(rows, row)
+	}
+	return s.store.SettleScheduleIntent(intent, rows)
+}
+
+// newQueuedJob gives a backup its id and its place in the queue's order. It is
+// not queued yet: addToQueue does that.
+func (s *Server) newQueuedJob(nodeName string, opts backup.Options, priority int, notBefore time.Time) *queuedJob {
+	if opts.BackupID == "" {
+		opts.BackupID = backup.NewID()
+	}
+	s.queueMu.Lock()
+	s.queueSeq++
+	sequence := s.queueSeq
+	s.queueMu.Unlock()
+	stackLock, containerLock := s.backupExclusionKeys(opts)
+	return &queuedJob{
+		id: opts.BackupID, nodeID: opts.NodeID, nodeName: nodeName, opts: opts,
+		priority: priority, seq: sequence, notBefore: notBefore,
+		stackKey: stackLock,
+		ctrKey:   containerLock,
+		queuedAt: time.Now(),
+	}
+}
+
+// newScheduledJob is the job for a backup a schedule asked for, by its window or
+// by hand. Scheduled priority and jitter: a fleet-wide window is staggered and
+// yields to interactive backups.
+func (s *Server) newScheduledJob(scheduleID string, owed scheduledBackup) *queuedJob {
+	job := s.newQueuedJob(owed.nodeName, owed.options, prioScheduled, s.earliestStart(prioScheduled))
+	job.scheduleID = scheduleID
+	return job
+}
+
+// waitingForSchedule is a backup of the same container that this schedule queued
+// and that the dispatcher has not started, or nil (SO-5). A backup no schedule
+// asked for carries no schedule and is never one.
+func (s *Server) waitingForSchedule(scheduleID string, opts backup.Options) *queuedJob {
+	if scheduleID == "" {
+		return nil
+	}
+	_, containerLock := s.backupExclusionKeys(opts)
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	for _, job := range s.queue {
+		if job.scheduleID == scheduleID && job.ctrKey == containerLock {
+			return job
+		}
+	}
+	return nil
+}
+
+// underWayForSchedule reports whether a backup of the same container that this
+// schedule queued is not over yet: it waits, or it is running (SO-3). A job is
+// registered from the moment it is queued until it ends, so one look under one
+// lock cannot miss a job the dispatcher is taking off the queue meanwhile. A
+// backup that was cancelled is over as far as its schedule is concerned.
+func (s *Server) underWayForSchedule(scheduleID string, opts backup.Options) bool {
+	if scheduleID == "" {
+		return false
+	}
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	for _, job := range s.jobs {
+		sameContainer := job.nodeID == opts.NodeID && job.containerID == opts.ContainerID
+		if job.scheduleID == scheduleID && sameContainer && !job.canceled {
+			return true
+		}
+	}
+	return false
+}
+
+// addToQueue hands a job to the dispatcher. It registers the job's cancel handle
+// first (cancel func filled in when it actually runs), so a queued backup can be
+// canceled before it ever starts. NodeID/NodeName let log lines for this backup
+// be node-keyed.
+func (s *Server) addToQueue(job *queuedJob) {
+	s.jobMu.Lock()
+	s.jobs[job.id] = &backupJob{nodeID: job.opts.NodeID, nodeName: job.nodeName, containerID: job.opts.ContainerID, scheduleID: job.scheduleID}
+	s.jobMu.Unlock()
+
+	s.queueMu.Lock()
+	s.queue = append(s.queue, job)
+	s.queueMu.Unlock()
+}
+
+// queuedJobRow is the catalog's record of a queued job.
+func queuedJobRow(job *queuedJob) (store.QueuedJobRow, error) {
+	encoded, err := json.Marshal(job.opts)
+	if err != nil {
+		return store.QueuedJobRow{}, err
+	}
+	return store.QueuedJobRow{
+		ID: job.id, NodeID: job.opts.NodeID, NodeName: job.nodeName, OptsJSON: string(encoded),
+		Priority: job.priority, Seq: job.seq, NotBefore: job.notBefore.Unix(),
+		ScheduleID: job.scheduleID,
+	}, nil
 }
 
 // activeBackup reports an already-pending backup of the same container: the id
@@ -209,15 +338,17 @@ func (s *Server) resumeQueuedJobs() {
 		}
 		opts.BackupID = r.ID
 		s.jobMu.Lock()
-		s.jobs[r.ID] = &backupJob{nodeID: r.NodeID, nodeName: r.NodeName, containerID: opts.ContainerID}
+		s.jobs[r.ID] = &backupJob{nodeID: r.NodeID, nodeName: r.NodeName, containerID: opts.ContainerID, scheduleID: r.ScheduleID}
 		s.jobMu.Unlock()
 		sk, ck := s.backupExclusionKeys(opts)
 		s.queueMu.Lock()
 		s.queue = append(s.queue, &queuedJob{
 			id: r.ID, nodeID: r.NodeID, nodeName: r.NodeName, opts: opts,
 			priority: r.Priority, seq: r.Seq, notBefore: time.Unix(r.NotBefore, 0),
-			stackKey: sk,
-			ctrKey:   ck,
+			stackKey:   sk,
+			ctrKey:     ck,
+			scheduleID: r.ScheduleID,
+			queuedAt:   time.Unix(r.QueuedAt, 0),
 		})
 		s.queueMu.Unlock()
 		if r.Seq > maxSeq {
@@ -299,27 +430,47 @@ func (s *Server) holdBackupsForRotation() (release func(), ok bool) {
 // again whether the rotation is over.
 const rotationWaitInterval = time.Second
 
+// stoppedWaitingForRotation is why a run never began when beginOutsideQueueRun
+// reports that it did not start.
+const stoppedWaitingForRotation = "it was stopped while it waited for the key rotation to finish, so nothing was changed"
+
 // beginOutsideQueueRun counts an app-consistent stack backup or a restore as in
 // flight. Both write backup archives — the snapshot itself, a restore's safety
 // snapshot — without passing through the job queue, so the dispatcher's hold
 // never reached them and a key rotation could start under one (F16). Counted, a
 // rotation refuses to start; and while a rotation holds backups, this waits the
-// way queued jobs wait. It does not watch for a cancel: a run canceled while it
-// waits stops once the rotation is over. Call end when the run is over.
-func (s *Server) beginOutsideQueueRun(logID string) (end func()) {
-	endOp := s.beginOp()
-	end = func() {
-		s.outsideQueueRuns.Add(-1)
-		endOp()
-	}
+// way queued jobs wait.
+//
+// The wait ends with ctx (DBC-009): the run's own cancel, its time limit, or
+// DockBack stopping. It used to sleep through all three, so a run that was waiting
+// held shutdown until the drain deadline. started is false when the wait ended that
+// way and the run must not begin. Otherwise call end when the run is over. The
+// caller is already admitted as owned work; this is the rotation's count only.
+func (s *Server) beginOutsideQueueRun(ctx context.Context, logID string) (end func(), started bool) {
+	end = func() { s.outsideQueueRuns.Add(-1) }
 	if s.countOutsideQueueRun() {
-		return end
+		return end, true
 	}
 	s.logSink(logID, "INFO", "Waiting for the master-key rotation to finish before starting")
-	for !s.countOutsideQueueRun() {
-		time.Sleep(rotationWaitInterval)
+	if !s.countedOnceRotationIsOver(ctx) {
+		return nil, false
 	}
-	return end
+	return end, true
+}
+
+// countedOnceRotationIsOver counts the run as soon as no rotation holds backups,
+// and reports false if ctx ends first.
+func (s *Server) countedOnceRotationIsOver(ctx context.Context) bool {
+	again := time.NewTicker(rotationWaitInterval)
+	defer again.Stop()
+	for !s.countOutsideQueueRun() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-again.C:
+		}
+	}
+	return true
 }
 
 // countOutsideQueueRun counts one more run unless a rotation holds backups. A
@@ -368,18 +519,39 @@ func (s *Server) dispatchLoop() {
 	}
 }
 
-// takeEligible selects the most urgent dispatchable job under the queue lock,
-// acquiring its per-node slot (guaranteed non-blocking — selection already
-// verified a free slot). Returns (nil, nil, wait) when nothing is runnable now,
-// where wait is the time until the next jittered job becomes due (0 = wait for a
-// completion/enqueue signal instead).
+// takeEligible claims the most urgent dispatchable job. Returns (nil, nil, wait)
+// when nothing is runnable now, where wait is the time until the next jittered job
+// becomes due (0 = wait for a completion/enqueue signal instead).
+//
+// A claimed job is owned work from this moment (DBC-009): it is admitted before it
+// leaves the queue, and its run ends that count. The count used to start inside
+// the run, so shutdown could find nothing running while a job already claimed was
+// on its way there. Once DockBack is stopping nothing is claimed, and what is
+// queued stays in the catalog for the next start.
 func (s *Server) takeEligible() (*queuedJob, *dynSem, time.Duration) {
 	// A key rotation is re-wrapping every stored data key; a backup started now
 	// would be sealed with the outgoing key and never re-wrapped, leaving it
 	// permanently "Key mismatch" (F16). Leave everything queued until it is done.
-	if s.rotating.Load() || s.isStopping() {
+	if s.rotating.Load() {
 		return nil, nil, 0
 	}
+	endOp, admitted := s.admitWork()
+	if !admitted {
+		return nil, nil, 0
+	}
+	job, slot, wait := s.claimEligible()
+	if job == nil {
+		endOp()
+		return nil, nil, wait
+	}
+	job.endOp = endOp
+	return job, slot, 0
+}
+
+// claimEligible selects the most urgent dispatchable job under the queue lock,
+// acquiring its per-node slot (guaranteed non-blocking — selection already
+// verified a free slot).
+func (s *Server) claimEligible() (*queuedJob, *dynSem, time.Duration) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	idx, wait := selectJob(s.queue, time.Now(), func(nodeID string) bool {
@@ -460,9 +632,12 @@ func moreUrgent(a, b *queuedJob) bool {
 // released here. Cancellation + metrics match the previous direct-run behavior.
 func (s *Server) runQueued(j *queuedJob, nsem *dynSem) {
 	id := j.id
-	// Registered first ⇒ runs last: the lock/slot/temp releases below unwind
-	// cleanly, then this recovers so a panicking backup fails just itself instead
-	// of crashing the daemon (PLAN §9.10).
+	// Registered first ⇒ runs last (DBC-009): shutdown waits on this count, so it
+	// must outlive everything below — the queue row's delete, the lock and slot
+	// releases, and what a panic writes. It used to end first.
+	defer j.endOp()
+	// The lock/slot/temp releases below unwind cleanly, then this recovers so a
+	// panicking backup fails just itself instead of crashing the daemon (PLAN §9.10).
 	defer guardPanic("backup job", id, func() {
 		_ = s.store.SetBackupStatus(id, "failed", "internal error (panic) during backup")
 		s.metrics.recordBackup(false)
@@ -491,7 +666,6 @@ func (s *Server) runQueued(j *queuedJob, nsem *dynSem) {
 			_ = s.store.DeleteQueuedJob(id)
 		}
 	}()
-	defer s.beginOp()()
 
 	// Generous safety cap so a large backup over a slow link can finish; the
 	// upload has its own no-progress stall guard. Background context — a user
@@ -550,7 +724,7 @@ func (s *Server) runQueued(j *queuedJob, nsem *dynSem) {
 		// F28: on a success, check this run's duration/size for drift vs the
 		// container's norm — async so it never delays the dispatcher.
 		if b.Status == "success" {
-			go s.checkBackupAnomaly(b)
+			s.checkAnomalyBesideTheRun(b)
 			// F69 ransomware tripwire: the engine flagged this run's delta as a
 			// mass-change event and froze the target's retention — alert loudly.
 			if b.Suspect != "" {
@@ -563,6 +737,22 @@ func (s *Server) runQueued(j *queuedJob, nsem *dynSem) {
 	}
 }
 
+// checkAnomalyBesideTheRun checks a finished backup for drift without holding its
+// slots (F28). It is owned work of its own (DBC-009), so shutdown waits for what it
+// writes. Once DockBack is stopping nothing is waiting for the slots, and the check
+// runs here, under the run's own count.
+func (s *Server) checkAnomalyBesideTheRun(b *store.Backup) {
+	end, admitted := s.admitWork()
+	if !admitted {
+		s.checkBackupAnomaly(b)
+		return
+	}
+	go func() {
+		defer end()
+		s.checkBackupAnomaly(b)
+	}()
+}
+
 // scheduleBackupRetry enqueues a fresh backup attempt after a transient failure
 // (F26). The retry is a NEW backup id (its own row + log) so the failed attempt
 // stays in history; the incremented Attempt rides along in the persisted opts so a
@@ -572,7 +762,11 @@ func (s *Server) scheduleBackupRetry(j *queuedJob, cause error, delay time.Durat
 	retryOpts.BackupID = "" // fresh attempt gets its own id
 	retryOpts.Attempt = j.opts.Attempt + 1
 	name := s.backupName(j)
-	newID := s.enqueueBackupAt(j.nodeName, retryOpts, j.priority, time.Now().Add(delay))
+	retry := s.newQueuedJob(j.nodeName, retryOpts, j.priority, time.Now().Add(delay))
+	// A retry is still its schedule's backup of the container: the next window
+	// finds it waiting and queues no second one (SO-5).
+	retry.scheduleID = j.scheduleID
+	newID := s.enqueueJob(retry)
 	// Note it on the failed attempt's own log so its row explains itself, and on the
 	// new attempt's log so the retry is traceable end to end.
 	msg := fmt.Sprintf("Backup of %s failed transiently (%v) — auto-retrying (attempt %d of %d) in %s",

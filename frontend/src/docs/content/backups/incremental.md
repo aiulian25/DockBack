@@ -50,6 +50,8 @@ dockback-recover.py --key @key.txt --in <newest-delta>.dback --apply-chain <fold
 
 It decrypts each generation in order, writes numbered tars, and an **`APPLY_ORDER.txt`** telling you exactly how to extract the full baseline and apply each delta over it (including which paths to remove). Running the tool on a single delta without `--apply-chain` prints a clear note that the archive alone is not a complete restore.
 
+The folder must hold what DockBack wrote beside each archive as well: its manifest, and for a readable manifest the `.sig` file that signs it. The tool follows a chain only when every manifest in the folder is DockBack's own under your key, because a delta's manifest says which paths to remove. See **Restore without DockBack** for what it does when one is not.
+
 ## When to use it
 
 Incremental capture shines for **large, slowly-changing volumes** — media-server configs, document archives, app data directories. For small volumes the savings are negligible and a plain full backup keeps every backup independently restorable. Databases don't benefit (they're always dumped in full), so a pure database container gains nothing from the toggle.

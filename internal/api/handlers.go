@@ -584,7 +584,7 @@ func (s *Server) annotateSharedMounts(nodeID, cid string, ms []backup.MountInfo)
 	}
 	sharers := map[string][]string{} // host source -> other container names
 	for _, c := range st.Containers {
-		if c == nil || c.Name == self {
+		if c == nil || c.Name == self || c.Helper {
 			continue
 		}
 		seen := map[string]bool{}
@@ -1474,14 +1474,17 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCancelBackup stops an in-flight backup. The worker marks the record as
-// "canceled" once the run unwinds.
+// "canceled" once the run unwinds. A backup that is cancelled while it still waits
+// is taken off the queue and never has a record, so the audit trail says what it
+// was (SO-5).
 func (s *Server) handleCancelBackup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	waiting := s.waitingBackupNamed(id)
 	if !s.cancelBackup(id) {
-		errJSON(w, http.StatusNotFound, "no running backup with that id")
+		errJSON(w, http.StatusNotFound, "no queued or running backup with that id")
 		return
 	}
-	_ = s.store.Audit(userFrom(r), "backup.cancel", id, "")
+	_ = s.store.Audit(userFrom(r), "backup.cancel", id, waiting)
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling"})
 }
 
@@ -1744,23 +1747,23 @@ func (s *Server) deleteBackupByID(ctx context.Context, actor, id string) (backup
 	if err != nil {
 		return backup.BackupDeletion{}, errNotFound
 	}
-	// Chain guard (F63): deleting the ancestor of a live incremental backup
-	// would strand every descendant ("backup chain is broken" on restore).
-	// Refuse with the dependent ids; cascade paths delete newest-first, so by
-	// the time each ancestor reaches this guard its children are already gone.
-	// Fail CLOSED: if the parent map can't be read, refuse the delete rather
-	// than risk orphaning a chain.
-	pm, perr := s.store.BackupParentMap(b.NodeID, b.TargetName)
-	if perr != nil {
-		return backup.BackupDeletion{}, fmt.Errorf("cannot verify incremental-chain dependents: %w", perr)
-	}
-	if deps := backup.ChainDescendants(id, pm); len(deps) > 0 {
-		return backup.BackupDeletion{}, &errHasDependents{ids: deps}
-	}
+	// What the server knows is using it: a restore, drill or offsite copy that
+	// has been admitted but may not have reached the archive yet.
 	if reader := s.backupInUse(b); reader != "" {
 		return backup.BackupDeletion{}, &errBackupInUse{reader: reader}
 	}
+	// Chain guard (F63): deleting the ancestor of a live incremental backup
+	// would strand every descendant ("backup chain is broken" on restore). The
+	// engine judges that, and whether anything is reading the archive, with the
+	// backup already taken for the delete (DBC-005), so neither can change
+	// between the check and the removal. It fails CLOSED when the chain cannot
+	// be read. Cascade paths delete newest-first, so by the time each ancestor
+	// gets there its children are already gone.
 	deletion, err := s.engine.DeleteBackup(ctx, b)
+	var dependedOn *backup.DependentsError
+	if errors.As(err, &dependedOn) {
+		return deletion, &errHasDependents{ids: dependedOn.IDs}
+	}
 	if err != nil {
 		return deletion, err
 	}
@@ -2252,7 +2255,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	// may be in one copy rather than the data), but it has to be a DECISION.
 	//
 	// Merely-unverified is deliberately NOT gated: that is what this endpoint has
-	// always allowed, an adopted backup is unverified by construction, and the UI
+	// always allowed, an adopted backup is unverified until its copy is checked, and the UI
 	// now offers to verify first rather than refusing. Only a recorded failure is
 	// refused, and only until it is acknowledged.
 	//
@@ -2726,7 +2729,6 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		// streams this restore's log on (see handleCancelRestore).
 		ctx, finish, ok := s.beginRestoreRun(context.Background(), id, b.TargetName, req.NodeID, 2*time.Hour, req.ExecutionID)
 		if !ok {
-			s.logSink(id, "ERR", "Restore failed: another restore of this backup is already running")
 			return
 		}
 		defer finish()
@@ -2775,6 +2777,9 @@ func validContainerName(s string) bool {
 	return true
 }
 
+// mirrorSendTimeout bounds one "Send offsite now".
+const mirrorSendTimeout = 6 * time.Hour
+
 // handleMirrorBackup re-runs ONLY the offsite mirror step for an existing local
 // backup — reusing the stored encrypted archive so a DEGRADED backup's 3-2-1
 // copies (or a local-only backup) can be pushed to destination(s) without a full
@@ -2802,18 +2807,27 @@ func (s *Server) handleMirrorBackup(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	// Owned work, admitted before the request is answered (DBC-009): shutdown
+	// stops the send and waits for it, and no send starts once it has begun.
+	endOp, admitted := s.admitWork()
+	if !admitted {
+		errJSON(w, http.StatusServiceUnavailable, stoppingMessage)
+		return
+	}
 	// One mirror per backup at a time.
 	if _, busy := s.mirrorInFlight.LoadOrStore(id, struct{}{}); busy {
+		endOp()
 		errJSON(w, http.StatusConflict, "this backup is already being mirrored")
 		return
 	}
 	_ = s.store.Audit(userFrom(r), "backup.mirror", id, b.TargetName)
 	go func() {
+		defer endOp()
 		defer s.mirrorInFlight.Delete(id)
 		defer guardPanic("mirror", id, func() { s.logSink(id, "ERR", "Mirror failed: internal error (panic)") })
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
+		ctx, cancel := context.WithTimeout(s.rootContext(), mirrorSendTimeout)
 		defer cancel()
-		if err := s.engine.MirrorExisting(ctx, id, req.Destinations, true); err != nil {
+		if _, err := s.engine.MirrorExisting(ctx, id, req.Destinations, true); err != nil {
 			s.logSink(id, "ERR", "Mirror failed: "+err.Error())
 		}
 	}()
@@ -3501,11 +3515,12 @@ func (s *Server) handleAdoptDestination(w http.ResponseWriter, r *http.Request) 
 	// Listing a large bucket + reading each sidecar can take a while — give it room.
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	adopted, skipped, aerr := s.engine.AdoptFromBackend(ctx, be, d.Name, d.ID, d.Type)
+	adoption, aerr := s.engine.AdoptFromBackend(ctx, be, d.Name, d.ID, d.Type)
 	if aerr != nil {
 		errJSON(w, http.StatusBadGateway, aerr.Error())
 		return
 	}
+	skipped := adoption.Skipped
 	// F102: the per-archive report goes to the operator, not the audit trail —
 	// the audit records WHAT HAPPENED (how many, and how many were foreign-key
 	// skips, the number worth noticing after a rotation), while the object keys
@@ -3517,11 +3532,15 @@ func (s *Server) handleAdoptDestination(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	_ = s.store.Audit(userFrom(r), "destination.adopt", d.Name,
-		fmt.Sprintf("adopted=%d skipped=%d foreign_key=%d", adopted, len(skipped), foreign))
+		fmt.Sprintf("adopted=%d skipped=%d foreign_key=%d behind_delete_markers=%d", adoption.Adopted, len(skipped), foreign, adoption.BehindDeleteMarkers))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"adopted": adopted,
+		"adopted": adoption.Adopted,
 		"skipped": len(skipped),
 		"skips":   skipped,
+		// Copies a delete by key had hidden on a bucket that keeps versions, and
+		// why such copies could not be looked for when they could not.
+		"behind_delete_markers": adoption.BehindDeleteMarkers,
+		"versions_unread":       adoption.VersionsUnread,
 	})
 }
 

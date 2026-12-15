@@ -15,7 +15,40 @@ import (
 
 	"dockback/internal/crypto"
 	"dockback/internal/dockercli"
+	"dockback/internal/storage"
 	"dockback/internal/store"
+)
+
+// The verification checks other code reads by name.
+const (
+	// checkArchiveComplete passes only when the archive was decrypted and every
+	// member read to its end. It is the one check that says the contents were seen.
+	checkArchiveComplete = "archive-complete"
+	// checkArchivePayload stands in for it on a write-only backup verified without
+	// its offline key: the contents could not be read, and the check says so.
+	checkArchivePayload = "archive-payload"
+	// checkCiphertextReadable fails when the stored archive could not be read at all.
+	checkCiphertextReadable = "ciphertext-readable"
+	// checkArchiveOpen fails when the archive could not be opened again to be
+	// decrypted and walked.
+	checkArchiveOpen = "archive-open"
+	// checkDecompress fails when the archive's stream could not be set up to be read.
+	checkDecompress = "decompress"
+	// checkCopyReachable fails when the copy could not be opened, or a read of it
+	// failed and the store that holds it then gave no answer about it: no reply, or
+	// "not there" from a folder that holds nothing at all, as one does when its
+	// drive is not mounted. That is not the answer that the archive is gone or
+	// damaged: a check that ends this way is no finding about the archive.
+	checkCopyReachable = "copy-reachable"
+	// checkArchiveKey fails when the archive's data key could not be unwrapped.
+	checkArchiveKey = "archive-key"
+	// checkCiphertextSHA passes when the stored archive hashes to what was recorded.
+	// Its info is the start of that hash, which is how two reports are known to be
+	// about the same bytes.
+	checkCiphertextSHA = "ciphertext-sha256"
+	// checkArchiveReadEarlier is what a write-only backup's stored-bytes check keeps
+	// of an earlier verification that read its contents (earlierread.go).
+	checkArchiveReadEarlier = "archive-read-earlier"
 )
 
 // Check is one verification step result.
@@ -48,6 +81,107 @@ func (r *VerificationReport) Summary() string {
 	return strings.Join(bad, "; ")
 }
 
+// readTheContents reports whether this verification decrypted the archive and
+// read it through, as opposed to checking only the stored bytes around it.
+func (r *VerificationReport) readTheContents() bool {
+	return r.passed(checkArchiveComplete)
+}
+
+// knowsTheContents reports whether the archive's contents have been read through:
+// by this verification, or by an earlier one whose finding this one kept because
+// the stored bytes are still the ones that were read.
+func (r *VerificationReport) knowsTheContents() bool {
+	return r.readTheContents() || r.passed(checkArchiveReadEarlier)
+}
+
+// passing returns the named check if it ran and passed.
+func (r *VerificationReport) passing(name string) (Check, bool) {
+	for _, check := range r.Checks {
+		if check.Name == name && check.OK {
+			return check, true
+		}
+	}
+	return Check{}, false
+}
+
+func (r *VerificationReport) passed(name string) bool {
+	_, found := r.passing(name)
+	return found
+}
+
+// archiveVerifies reports whether the archive itself read back intact: every check
+// passed, or the only one that did not is of the envelope a destination's copy is
+// also asked for. That envelope says whether the copy can be recovered with no
+// catalog, and says nothing of the archive beside it.
+func (r *VerificationReport) archiveVerifies() bool {
+	if r.OK {
+		return true
+	}
+	onlyTheEnvelopeFailed := false
+	for _, check := range r.Checks {
+		if check.OK {
+			continue
+		}
+		if check.Name != replicaEnvelopeCheck {
+			return false
+		}
+		onlyTheEnvelopeFailed = true
+	}
+	return onlyTheEnvelopeFailed
+}
+
+// copyUnreached reports whether the check never reached the copy it was to read.
+func (r *VerificationReport) copyUnreached() bool {
+	for _, check := range r.Checks {
+		if check.Name == checkCopyReachable && !check.OK {
+			return true
+		}
+	}
+	return false
+}
+
+// readFailure names the check a failed read of the archive fails, at whichever
+// stage it failed. The store is asked whether the archive is there (Backend.Stat).
+// Any answer leaves the failure the finding about the copy it always was: the
+// archive is gone, or it is there and does not read. No answer means the store was
+// not reached, and what the read could not get says nothing of the archive. "Not
+// there" from a folder that stands empty is no answer either (standsEmpty). A read
+// that ran out of time stays a finding too, so a store that can no longer be asked
+// on this context is not asked.
+func readFailure(ctx context.Context, be storage.Backend, key, finding string) string {
+	if ctx.Err() != nil {
+		return finding
+	}
+	_, there, err := be.Stat(ctx, key)
+	if err != nil {
+		return checkCopyReachable
+	}
+	if !there && standsEmpty(ctx, be) {
+		return checkCopyReachable
+	}
+	return finding
+}
+
+// standsEmpty reports whether the store is a folder with nothing in it at all, or
+// one that cannot say what is in it. A folder looks like that when the drive it is
+// on is not mounted, and then every archive on the drive is "not there". A folder
+// that holds anything else is taken at its word.
+func standsEmpty(ctx context.Context, be storage.Backend) bool {
+	folder, isAFolder := be.(storage.MountBacked)
+	if !isAFolder {
+		return false
+	}
+	holdsNothing, err := folder.HoldsNothing(ctx)
+	return err != nil || holdsNothing
+}
+
+// unreadReport is the report of a verification that could not read the archive.
+func unreadReport(cause error) *VerificationReport {
+	rep := &VerificationReport{OK: true, At: nowRFC3339()}
+	rep.add(checkCiphertextReadable, false, cause.Error())
+	return rep
+}
+
 func (r *VerificationReport) add(name string, ok bool, info string) {
 	r.Checks = append(r.Checks, Check{Name: name, OK: ok, Info: info})
 	if !ok {
@@ -67,32 +201,40 @@ func (r *VerificationReport) add(name string, ok bool, info string) {
 func (e *Engine) Verify(ctx context.Context, b *store.Backup, man *Manifest, source string) *VerificationReport {
 	rep := &VerificationReport{OK: true, At: nowRFC3339()}
 
+	// The archive is opened twice below, to hash it and then to walk it, and the
+	// backup is held across both (DBC-005).
+	release, lerr := e.leases.read(readerVerify, b.ID)
+	if lerr != nil {
+		return unreadReport(lerr)
+	}
+	defer release()
+
 	// F44: read from the copy named by `source` ("" / "local" → local backend; a
 	// destination ID → that destination), so a scrub can verify an offsite copy —
 	// or the ONLY copy of an adopted, destination-only backup — not just local.
 	be, _, err := e.storageFor(source, b)
 	if err != nil {
-		rep.add("ciphertext-readable", false, err.Error())
+		rep.add(checkCopyReachable, false, err.Error())
 		return rep
 	}
 
 	// 1) Ciphertext integrity (re-hash what's in storage).
 	rc, err := be.Get(ctx, b.StorageKey)
 	if err != nil {
-		rep.add("ciphertext-readable", false, err.Error())
+		rep.add(readFailure(ctx, be, b.StorageKey, checkCiphertextReadable), false, err.Error())
 		return rep
 	}
-	gotSHA, err := crypto.CipherSHA256(rc)
+	gotSHA, err := crypto.CipherSHA256(ctxReader(ctx, rc))
 	rc.Close()
 	if err != nil {
-		rep.add("ciphertext-readable", false, err.Error())
+		rep.add(readFailure(ctx, be, b.StorageKey, checkCiphertextReadable), false, err.Error())
 		return rep
 	}
 	if b.CipherSHA256 != "" && gotSHA != b.CipherSHA256 {
-		rep.add("ciphertext-sha256", false, "stored hash mismatch (corruption/tamper)")
+		rep.add(checkCiphertextSHA, false, "stored hash mismatch (corruption/tamper)")
 		return rep
 	}
-	rep.add("ciphertext-sha256", true, gotSHA[:16]+"…")
+	rep.add(checkCiphertextSHA, true, gotSHA[:16]+"…")
 
 	// 1b) Manifest tamper/confidentiality check. Either an encrypted
 	// sidecar (decrypts ⇒ confidential + GCM-authenticated) or a readable one with
@@ -132,27 +274,28 @@ func (e *Engine) Verify(ctx context.Context, b *store.Backup, man *Manifest, sou
 	// prove the archive is intact and untampered; only the decrypt-and-walk is
 	// impossible. Record that as a PASSING check with an explicit reason rather
 	// than a failure, because a write-only backup is not a broken backup — but
-	// never claim the payload was inspected, because it wasn't.
-	if IsWriteOnly(man) && e.restorePrivFor() == "" {
-		rep.add("archive-payload", true, "write-only encrypted — integrity verified from the ciphertext hash and signed manifest; the payload cannot be inspected without the offline private key")
+	// never claim the payload was inspected, because it wasn't. A key that some
+	// restore holds for another keypair is no key for this backup (sealedBeyondReach).
+	if e.sealedBeyondReach(man) {
+		rep.add(checkArchivePayload, true, "write-only encrypted — integrity verified from the ciphertext hash and signed manifest; the payload cannot be inspected without the offline private key")
 		return rep
 	}
 
 	// 2+3) Decrypt -> decompress -> walk tar.
 	rc2, err := be.Get(ctx, b.StorageKey)
 	if err != nil {
-		rep.add("archive-open", false, err.Error())
+		rep.add(readFailure(ctx, be, b.StorageKey, checkArchiveOpen), false, err.Error())
 		return rep
 	}
 	ak, err := e.archiveKey(man)
 	if err != nil {
 		rc2.Close()
-		rep.add("archive-key", false, err.Error())
+		rep.add(checkArchiveKey, false, err.Error())
 		return rep
 	}
 	stream, err := openArchiveStream(ctx, rc2, ak, man.Format.Algorithm)
 	if err != nil {
-		rep.add("decompress", false, err.Error())
+		rep.add(readFailure(ctx, be, b.StorageKey, checkDecompress), false, err.Error())
 		return rep
 	}
 	defer stream.Close()
@@ -180,7 +323,7 @@ func (e *Engine) Verify(ctx context.Context, b *store.Backup, man *Manifest, sou
 			break
 		}
 		if err != nil {
-			rep.add("archive-complete", false, err.Error())
+			rep.add(readFailure(ctx, be, b.StorageKey, checkArchiveComplete), false, err.Error())
 			return rep
 		}
 		// Read the full entry to force GCM auth + completeness. For the volume
@@ -210,7 +353,7 @@ func (e *Engine) Verify(ctx context.Context, b *store.Backup, man *Manifest, sou
 			n, err = io.Copy(io.Discard, headTee(tr, &head, 512))
 		}
 		if err != nil {
-			rep.add("archive-complete", false, fmt.Sprintf("%s: %v", hdr.Name, err))
+			rep.add(readFailure(ctx, be, b.StorageKey, checkArchiveComplete), false, fmt.Sprintf("%s: %v", hdr.Name, err))
 			return rep
 		}
 		seen[hdr.Name] = n
@@ -223,7 +366,7 @@ func (e *Engine) Verify(ctx context.Context, b *store.Backup, man *Manifest, sou
 			sqliteHeads[hdr.Name] = head.Bytes()
 		}
 	}
-	rep.add("archive-complete", true, fmt.Sprintf("%d entries, %s", rep.Entries, humanBytes(rep.Bytes)))
+	rep.add(checkArchiveComplete, true, fmt.Sprintf("%d entries, %s", rep.Entries, humanBytes(rep.Bytes)))
 
 	// Volume payload checksum matches the manifest. Only when both
 	// the manifest value and a volume payload member were present.
@@ -381,6 +524,13 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 	if reason := e.drillSkipReason(man); reason != "" {
 		return false, reason
 	}
+	// The drill reads this backup and, for a delta, every generation under it, so
+	// all of them are held until it returns (DBC-005).
+	release, lerr := e.leaseChain(readerDrill, b)
+	if lerr != nil {
+		return false, "archive unreadable: " + lerr.Error()
+	}
+	defer release()
 	// Any copy that passes its integrity check, local first: a backup adopted from a
 	// destination, or one whose local copy is gone, is as drillable as any other.
 	rc, err := e.openVerified(ctx, b, "")

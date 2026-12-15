@@ -10,6 +10,9 @@ import (
 // holding is in the hold journal, and the next start reconciles it.
 var ErrDrainDeadline = errors.New("shutdown deadline passed with work still running")
 
+// stoppingMessage is what a request for owned work is told once shutdown has begun.
+const stoppingMessage = "DockBack is shutting down — ask again once it is back"
+
 // lifecycle is what stops with the process: the work that can hold a container or
 // write to the catalog. A 202 request is no longer anything HTTP shutdown waits
 // for, so without this the process exits underneath it, and the defers that resume
@@ -40,25 +43,37 @@ func (s *Server) isStopping() bool {
 	return s.life.stopping
 }
 
-// beginOp counts one piece of owned work until the returned func runs. It never
-// refuses: work that loses the race with shutdown finds its context canceled.
-func (s *Server) beginOp() (end func()) {
+// admitWork counts one piece of owned work until end runs, or refuses it once
+// shutdown has begun (DBC-009). Refusing and counting are one step under the lock:
+// counting alone let work start in the moment after shutdown had found nothing
+// running, and write to the catalog after the drain had returned.
+//
+// The work defers end before anything else, so that it runs last: the count must
+// outlive the work's own cleanup, which is what the drain is waiting for. Work a
+// request starts is admitted before the request is answered, and runs on
+// rootContext. end counts once however often it is called.
+func (s *Server) admitWork() (end func(), admitted bool) {
 	s.life.mu.Lock()
 	defer s.life.mu.Unlock()
+	if s.life.stopping {
+		return nil, false
+	}
 	s.life.active++
-	return func() {
-		s.life.mu.Lock()
-		defer s.life.mu.Unlock()
-		s.life.active--
-		if s.life.active == 0 && s.life.idle != nil {
-			close(s.life.idle)
-			s.life.idle = nil
-		}
+	return sync.OnceFunc(s.endWork), true
+}
+
+func (s *Server) endWork() {
+	s.life.mu.Lock()
+	defer s.life.mu.Unlock()
+	s.life.active--
+	if s.life.active == 0 && s.life.idle != nil {
+		close(s.life.idle)
+		s.life.idle = nil
 	}
 }
 
-// Shutdown stops claiming work, cancels what is running, and waits for it to
-// finish cleaning up, which is when a held container is let go. It returns
+// Shutdown refuses new work, cancels what is running, and waits for it to finish
+// cleaning up, which is when a held container is let go. It returns
 // ErrDrainDeadline if ctx ends first. The catalog must stay open until it returns.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.rootContext()

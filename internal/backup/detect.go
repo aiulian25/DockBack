@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/docker/docker/api/types"
+
+	"dockback/internal/dockercli"
 )
 
 // detectDBEngine guesses the database engine from the IMAGE NAME only (PLAN
@@ -1010,19 +1012,24 @@ func backupableBind(src string) bool {
 	if src == "" {
 		return false
 	}
-	switch src {
-	case "/var/run/docker.sock", "/etc/localtime", "/etc/timezone", "/etc/hosts", "/etc/resolv.conf", "/etc/hostname":
-		return false
-	// The whole host filesystem. Monitoring agents mount it read-only as a matter
-	// of course — node-exporter's /:/rootfs:ro, cAdvisor, netdata — and it is
-	// never a container's own data: it is the machine the container runs on, which
-	// is not something a container backup has any business archiving.
+	// The Docker socket, and every folder it lies in: /var/run, /run, /var and
+	// the whole host filesystem. No helper is given a container's mount of one
+	// of them, so nothing could read it for a backup, and none is a container's
+	// own data.
 	//
-	// It matters now that read-only binds are candidates. Before, such a mount was
-	// invisible; now it would be measured, and `du` over an entire host
-	// filesystem spends the size probe's full four-minute budget on every backup
-	// of every monitoring container to arrive at "too large, skipped by default".
-	case "/":
+	// Monitoring agents mount the host's root read-only as a matter of course —
+	// node-exporter's /:/rootfs:ro, cAdvisor, netdata — and it is the machine the
+	// container runs on, which is not something a container backup has any
+	// business archiving. It matters now that read-only binds are candidates.
+	// Before, such a mount was invisible; now it would be measured, and `du` over
+	// an entire host filesystem spends the size probe's full four-minute budget
+	// on every backup of every monitoring container to arrive at "too large,
+	// skipped by default".
+	if dockercli.ReachesDaemonSocket(src) {
+		return false
+	}
+	switch src {
+	case "/etc/localtime", "/etc/timezone", "/etc/hosts", "/etc/resolv.conf", "/etc/hostname":
 		return false
 	}
 	for _, p := range []string{"/proc", "/sys", "/dev"} {

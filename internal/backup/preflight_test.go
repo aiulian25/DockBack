@@ -23,8 +23,10 @@ func TestPreflightChecks(t *testing.T) {
 		t.Fatalf("short key should fail preflight, got %v", err)
 	}
 
-	// Valid key + writable local storage, no DB engine -> passes.
-	ok := &Engine{Storage: be, Key: make([]byte, 32), Log: func(string, string, string) {}}
+	// Valid key + writable local storage, no DB engine -> passes. The engine has
+	// its catalog, as it always does: pre-flight asks it what an empty backups
+	// folder should hold (emptyfolder.go).
+	ok, _, _, _ := lockTestEngine(t)
 	fallback, err := ok.preflight(ctx, nil, Options{}, "", "id")
 	if err != nil {
 		t.Fatalf("valid key + writable storage should pass, got %v", err)

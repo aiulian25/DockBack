@@ -9,6 +9,9 @@ import { useToast } from "../components/Toast";
 import AddNodeModal from "../components/AddNodeModal";
 import { NodeLogo } from "../components/NodeAvatar";
 import ClusterBar, { ALL_CLUSTERS, clusterCounts, nodeCluster } from "../components/ClusterBar";
+import { useEventStream } from "../hooks/useEventStream";
+import { usePoll } from "../hooks/usePoll";
+import { NODE_SUMMARY_EVENT, nodeReloadInterval, withNodeSummary, type NodeSummaryEvent } from "../lib/nodeUpdates";
 
 // Width of the loading/error/empty rows. The cluster column only exists for
 // multi-cluster fleets, so the span has two values.
@@ -37,7 +40,15 @@ export default function Servers() {
   // The row's own click handler must not fire when the button inside it does.
   const remove = (n: Node, e: React.MouseEvent) => { e.stopPropagation(); forgetNode(n); };
   const reorder = (fromIndex: number, toIndex: number) => reorderNodes(filtered.map((n) => n.id), fromIndex, toIndex);
-  useEffect(() => { load(); }, []);
+  // The list follows the fleet for as long as the page stays open, as the
+  // dashboard's cards do: a node's state is put in place as the server pushes it,
+  // and the list is reloaded when the stream reconnects, when the tab comes back
+  // into view and on a slow poll.
+  const { connected } = useEventStream({
+    [NODE_SUMMARY_EVENT]: (pushed: NodeSummaryEvent) => setNodes((shown) => withNodeSummary(shown, pushed)),
+  });
+  useEffect(() => { load(); }, [connected]);
+  usePoll(load, nodeReloadInterval(connected));
   useEffect(() => { api.listClusters().then((r) => setClusters(r.clusters)).catch(() => {}); }, []);
   const clusterColors = Object.fromEntries(clusters.filter((c) => c.color).map((c) => [c.name, c.color]));
 

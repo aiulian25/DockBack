@@ -81,6 +81,12 @@ type stackService struct {
 	tierRank int
 }
 
+// hasItsBackup reports whether the service came with the backup it is restored
+// from and that backup's manifest.
+func (member *stackService) hasItsBackup() bool {
+	return member != nil && member.man != nil && member.backup != nil
+}
+
 // StackRestoreOptions controls a stack-wide restore.
 type StackRestoreOptions struct {
 	// Recreate turns the restore into a "Revert update": each service is
@@ -525,6 +531,16 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		return kerr
 	}
 
+	// DBC-005: and every backup this restore will read, for the same reason. A
+	// member deleted after the first service was restored would leave the stack
+	// half done, so all of them are held from here until the restore returns.
+	releaseMembers, lerr := e.leaseStackMembers(byService)
+	if lerr != nil {
+		e.logf(logID, "ERROR", "Stack restore refused: %v", lerr)
+		return lerr
+	}
+	defer releaseMembers()
+
 	if sopts.FilesOnly {
 		return e.restoreStackFilesOnly(ctx, targetNodeID, project, topoOrder(byService), sopts, logID)
 	}
@@ -869,20 +885,6 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 			break
 		}
 	}
-	// F230: the folder belongs to whoever the stack's data was restored for, when
-	// DockBack just created its parent. Taken from the anchor service — the
-	// members of a project share one folder, and its owner is one answer.
-	stackOwner := ""
-	for _, s := range order {
-		if s == nil || s.man == nil || s.backup == nil {
-			continue
-		}
-		u, g, pinned := e.RestoreOwnership(targetNodeID, s.backup.TargetName)
-		if o := HostFileOwner(u, g, pinned, s.man.ContainerEnvKeys); o != "" {
-			stackOwner = o
-			break
-		}
-	}
 	// F57: the project's OWN compose file(s) from the source host, taken from the
 	// same anchor member the .env came from — a compose project has one folder,
 	// and the originals in it describe that one project.
@@ -924,6 +926,12 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 	}
 	layout = e.guardReconstruction(ctx, checker, layout, envFile, project, logID)
 
+	// F230: the folder belongs to whoever the stack's data was restored for, when
+	// Docker has just created it. The members of a project share one folder, so
+	// its owner is one answer: stackFolderOwner says how the members rank. Asked
+	// here, once the restore knows it writes the folder, because the answer can
+	// cost a read of each member's container or archive.
+	stackOwner := e.stackFolderOwner(ctx, cli, targetNodeID, order, sopts, logID)
 	e.logf(logID, "INFO", "Writing the compose file for %q at %s", project, stackDir)
 	res, rerr := dockercli.ReconstructStackDirWithEnv(ctx, cli, stackDir, composeFile, layout.Primary, envFile, stackOwner, hostWritePolicy(sopts.FilesOnly), layout.Beside...)
 	if rerr != nil {
@@ -941,6 +949,7 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 		}
 	}
 	e.reportComposeCheck(ctx, cli, checker, res, layout, project, true, logID)
+	e.logFolderOwner(logID, res)
 	return errors.Join(unwrittenFiles(res), folderErr)
 }
 

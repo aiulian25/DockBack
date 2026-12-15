@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/docker/docker/api/types"
+
+	"dockback/internal/dockercli"
 )
 
 // hostRequirementsOf reads what a container needs from its host (F94).
@@ -115,7 +117,7 @@ func publishedPortsOf(insp types.ContainerJSON) []PublishedPort {
 
 // DockerSocketPath is the host path whose presence in a container means it can
 // drive the Docker daemon.
-const DockerSocketPath = "/var/run/docker.sock"
+const DockerSocketPath = dockercli.DaemonSocketPath
 
 // dockerSocketMode reports "rw", "ro", or "" for a container's Docker-socket
 // mount (F128).

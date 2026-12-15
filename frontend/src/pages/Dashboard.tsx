@@ -21,6 +21,7 @@ import { NodeAvatar } from "../components/NodeAvatar";
 import ClusterBar, { ALL_CLUSTERS, clusterCounts, nodeCluster } from "../components/ClusterBar";
 import ClusterBand, { rollupClusters } from "../components/ClusterBand";
 import { usePoll } from "../hooks/usePoll";
+import { NODE_SUMMARY_EVENT, nodeReloadInterval, withNodeSummary, type NodeSummaryEvent } from "../lib/nodeUpdates";
 
 const RING_CIRC = 2 * Math.PI * 24; // r=24 in the 64x64 viewBox
 const ringDash = (pct: number) =>
@@ -59,9 +60,7 @@ export default function Dashboard() {
   // Live node deltas over SSE (A7): merge a node's summary/health in place, so the
   // dashboard updates within a second with no full refetch or spinner.
   const { connected } = useEventStream({
-    "node.summary": (d: { node_id: string; reachable: boolean; error?: string; summary?: Node["summary"] }) => {
-      setNodes((prev) => prev && prev.map((n) => (n.id === d.node_id ? { ...n, reachable: d.reachable, error: d.error, summary: d.summary } : n)));
-    },
+    [NODE_SUMMARY_EVENT]: (pushed: NodeSummaryEvent) => { setNodes((shown) => withNodeSummary(shown, pushed)); },
     // A backup starting/finishing changes a node's running/health counts and its
     // protection coverage (B2), so refresh both.
     "backup.status": () => { load(false); loadCoverage(); },
@@ -70,7 +69,7 @@ export default function Dashboard() {
   useEffect(() => { load(false); }, [connected]);
   // Fallback poll: slow reconcile when the stream is live, original cadence when
   // it's down (mirrors Logs) — paused entirely while the tab is hidden (Fix 9).
-  usePoll(() => load(false), connected ? 60000 : 8000);
+  usePoll(() => load(false), nodeReloadInterval(connected));
 
   // Coverage is derived from cached inventory + history — cheap, so poll it slowly
   // (and on backup events above) without adding load (B2).

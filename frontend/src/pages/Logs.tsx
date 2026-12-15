@@ -7,6 +7,7 @@ import { Card } from "../components/ui";
 import { useStickyScroll } from "../hooks/useStickyScroll";
 import { api, Alert, fmtAgo } from "../api";
 import { notifyAlertsChanged } from "../lib/alertsChanged";
+import UnfinishedCleanupCard from "../components/UnfinishedCleanupCard";
 
 interface Line { time: string; backup_id: string; node_id?: string; node_name?: string; level: string; msg: string; }
 
@@ -193,6 +194,7 @@ export default function Logs() {
         </>
       ) : (
         <>
+          <UnfinishedCleanupCard />
           <div className="mb-3 flex flex-wrap items-center gap-3">
             <div className="flex gap-1">
               {(["ALL", "warning", "critical"] as const).map((f) => (
