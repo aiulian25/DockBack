@@ -6,24 +6,28 @@ set -eu
 
 # Accepted github.com/docker/docker advisories (no fixed release of that module;
 # the fixes are in the daemon module, github.com/moby/moby/v2).
-# Owner: the release maintainer. Last reviewed 2026-11-03; review again every release.
+# Owner: the release maintainer. Last reviewed 2026-12-16; review again every release.
 #
-# All five are in DAEMON code, which the DockBack client never runs:
+# All six are in DAEMON code, which the DockBack client never runs:
 #   GO-2026-5746, 5668, 5617: the daemon's container-archive (`docker cp`)
 #     handling. Not reported as reachable on 2026-11-03.
 #   GO-2026-4887, 4883: AuthZ-plugin and plugin-privilege checks. Reported as
 #     reachable only because the advisory names the whole module, not functions.
+#   GO-2026-7067 (CVE-2026-92542): frames injected into encrypted Swarm overlay
+#     networks. Reported as reachable on 2026-12-16 for the same reason; no
+#     github.com/docker/docker release from 26.0 on fixes it.
 #
 # The socket-proxy is not the reason. It passes allowed requests through, so it
 # does not protect a vulnerable daemon on a node. Each node's Docker Engine must be
-# patched: 29.5.1 fixes the archive ones, and 29.3.1 the AuthZ/plugin ones. Remove
-# an entry the moment a fixed client module ships, then bump.
+# patched: 29.5.1 fixes the archive ones, 29.3.1 the AuthZ/plugin ones, and 29.8.2
+# the overlay one. Remove an entry the moment a fixed client module ships, then bump.
 ALLOW="
 GO-2026-5746
 GO-2026-5668
 GO-2026-5617
 GO-2026-4887
 GO-2026-4883
+GO-2026-7067
 "
 
 # Exit status: 0 the scan completed and nothing unaccepted is reachable; 1 it
