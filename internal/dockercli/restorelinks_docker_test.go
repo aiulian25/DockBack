@@ -92,3 +92,61 @@ func TestRestoreDoesNotWriteThroughALinkOnTheTarget(t *testing.T) {
 		}
 	}
 }
+
+// The escape this guards against, through the real restore: the workload has
+// left "c -> /neighbour" in its own volume, and a forged archive makes "b -> c"
+// and writes "b/evil". Both busybox and GNU tar create "b -> c" at once and
+// wrote "evil" into the read-only neighbour, exiting 0.
+func TestRestoreRefusesAMemberBelowALinkTheArchiveMakes(t *testing.T) {
+	daemon := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	stamp := time.Now().Format("150405.000000")
+	dataVolume, neighbourVolume := "dockback-test-archivelink-data-"+stamp, "dockback-test-archivelink-neighbour-"+stamp
+	for _, name := range []string{dataVolume, neighbourVolume} {
+		if _, err := daemon.VolumeCreate(ctx, volume.CreateOptions{Name: name}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = daemon.VolumeRemove(context.Background(), name, true) })
+	}
+	if err := ensureSidecar(ctx, daemon); err != nil {
+		t.Fatal(err)
+	}
+	target, err := daemon.ContainerCreate(ctx,
+		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "300"}},
+		&container.HostConfig{Binds: []string{dataVolume + ":/data", neighbourVolume + ":/neighbour:ro"}},
+		nil, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removeContainer(daemon, target.ID) })
+	if err := daemon.ContainerStart(ctx, target.ID, container.StartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	before, _ := archiveOf(t, []archiveMember{
+		{name: "neighbour/canary", typeflag: tar.TypeReg, body: "canary"},
+		{name: "data/c", typeflag: tar.TypeSymlink, linkname: "/neighbour"},
+	})
+	if err := UntarToVolumes(ctx, daemon, target.ID, bytes.NewReader(before)); err != nil {
+		t.Fatalf("laying down the workload's link: %v", err)
+	}
+
+	forged, _ := archiveOf(t, []archiveMember{
+		{name: "data/", typeflag: tar.TypeDir},
+		{name: "data/b", typeflag: tar.TypeSymlink, linkname: "c"},
+		{name: "data/b/evil", typeflag: tar.TypeReg, body: "archive-written"},
+	})
+	err = UntarToVolumes(ctx, daemon, target.ID, bytes.NewReader(forged))
+	if err == nil || !strings.Contains(err.Error(), "a link the same archive creates") {
+		t.Fatalf("want the forged archive refused, got %v", err)
+	}
+	out, err := CaptureSidecarRO(ctx, daemon, target.ID, []string{"/bin/sh", "-c", "ls -A /neighbour"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "canary" {
+		t.Fatalf("the read-only neighbour now holds %q", got)
+	}
+}

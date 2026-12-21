@@ -90,17 +90,24 @@ The capture is capped at 64 MB; a bigger folder is skipped, and the backup log s
 
 If you keep each stack in its own directory — e.g. `/opt/docker/<stack>/` holding a `docker-compose.yml` and the app's config folders — a plain recreate brings the **container** back but doesn't reproduce that tidy on-host layout: Docker only makes the exact bind-mount folders it needs, and the compose file stays inside the backup.
 
-Tick **Reconstruct stack folder on host** in the restore panel to fix that. When DockBack recreates the container, it also:
+**Reconstruct stack folder on host** in the restore panel fixes that. It is ticked for you when you restore a stack, or a service of one, **to another machine**, where the folder is not there yet; untick it if you don't want it. For a restore on the same machine, tick it yourself. When DockBack recreates the container, it also:
 
 - **creates the stack directory** on the target host,
 - **writes your own compose file and `.env` from the backup** into it — or, when the backup holds no original compose file, the one DockBack rebuilds from the container's configuration — and
-- owns what it writes to **match the stack directory**, so a folder that is yours stays yours.
+- owns what it writes to **match the stack directory**, so a folder that is yours stays yours, and
+- puts back **the project's other files** the backup holds (scripts, READMEs, config), adding only what is missing.
 
-**When the folder is brand new, it isn't left to root.** A folder that is gone is created by Docker a moment before DockBack writes into it — as root, because that is what Docker does. That would hand you a stack folder you need `sudo` to edit, on the one machine where you are most likely to be editing it. So when the folder reads as root, DockBack gives it, and what it writes into it, to the first of these it knows: your pinned `uid:gid` for the container if you set one, then **the owner the folder had when the backup was made**, then the ids the image declares. A whole stack has one folder for all its services, so a restore of a whole stack asks every service for the first two before it reads the ids any of them declares, and the first service in its restore order that has an answer gives it. A backup made by a release up to v2.37.0 does not record the folder's owner. If none of the three is known, the folder stays root's and the restore log says so.
+**When the folder is brand new, it isn't left to root.** A folder that is gone is created by Docker a moment before DockBack writes into it — as root, because that is what Docker does. That would hand you a stack folder you need `sudo` to edit, on the one machine where you are most likely to be editing it. So when the folder reads as root, DockBack gives it, what it writes into it and the project files it puts back to the first of these it knows: your pinned `uid:gid` for the container if you set one, then **the owner the folder had when the backup was made**, then the ids the image declares. A whole stack has one folder for all its services, so a restore of a whole stack asks every service for the first two before it reads the ids any of them declares, and the first service in its restore order that has an answer gives it. A backup made by a release up to v2.37.0 does not record the folder's owner. If none of the three is known, the folder stays root's and the restore log says so.
 
-The helper that does this is given the stack directory and nothing else, so it cannot write to the stacks beside it. It used to be given the folder that holds them all, and matched the new folder to that folder's owner; it no longer can see who that is.
+**On another machine, the recorded owner is a number.** A user id means a user on the machine that made the backup; on the machine you restore to, the same number can belong to someone else, or to no one (compare `id -u` on both). When it differs, give the folder, its compose file and its `.env` to your user once after the restore, without `-R` (the data folders inside keep the owners their containers need):
 
-It's **opt-in** and deliberately safe:
+```bash
+sudo chown "$(id -un):$(id -gn)" <folder> <folder>/docker-compose.yml <folder>/.env
+```
+
+The helper that does this is given the stack directory and nothing else, so it cannot read or write the stacks beside it. It cannot see who owns the folder that holds them either, which is why the owner comes from the list above and not from that folder.
+
+It's deliberately safe:
 
 - It writes **the filename `docker compose` will actually read** — the name this stack was deployed from, or the one already in the folder if that differs. A file whose name has to be passed with `-f` every time is a file that quietly stops being the one anybody edits.
 - **Your own file is the one Compose runs.** When the backup holds your original compose file, it's written under that name, and DockBack's reconstruction goes beside it as `docker-compose.dockback.yml`, which Compose ignores unless you pass it with `-f`. Only when the backup has no original does the reconstruction take the name. Then read it before relying on it: it's built from the container's runtime configuration, so `env_file`, profiles and comments aren't in it, and its secrets are moved to the `.env` as `${VAR}`.
@@ -165,7 +172,7 @@ One limit worth knowing: an archive can only bring back what it captured. Backup
 
 1. Connect the new server as a **node** (*Connecting Servers*).
 2. Make sure the backup's destination is reachable from DockBack (it usually already is — your offsite copy).
-3. Restore the backup targeting the new node; DockBack recreates the container there. Tick **Reconstruct stack folder on host** to also rebuild the `‹stack›/docker-compose.yml` layout on the new machine, and **Remap machine IP** (above) if any service is pinned to the old host's address.
+3. Restore the backup targeting the new node; DockBack recreates the container there. **Reconstruct stack folder on host** is ticked for you, so the `‹stack›/docker-compose.yml` layout is rebuilt on the new machine, and **Remap machine IP** (above) if any service is pinned to the old host's address.
 
 ## Whole stacks
 

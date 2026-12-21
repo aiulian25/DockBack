@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -83,6 +84,47 @@ func jsonEmptyNotNull(v any) any {
 // errJSON writes a JSON error envelope.
 func errJSON(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// An unauthenticated request has a short while to send its body.
+//
+// The server limits how long headers may take, and readJSON how much a body may
+// hold, but nothing limited how long a body may take. Login and passkey sign-in
+// decode theirs on the request's goroutine, so a client that dripped an
+// unfinished JSON document held a connection, a file descriptor and a goroutine
+// for as long as it liked, and enough of them made DockBack unreachable (hosted
+// finding acf_74f01042e5eb044467a2bc5d1aff32f8).
+//
+// Every request now starts with a deadline for reading it. One that passes
+// auth() has it lifted, because a signed-in upload of a large backup may take
+// as long as it takes; the public routes keep it, and all they take is a small
+// JSON body. A server-wide ReadTimeout would have cut those uploads off too.
+//
+// The deadline is on the connection, so it also bounds a public handler that
+// runs past it: Go then cancels the request's context. The public handlers
+// answer in well under a second.
+const publicRequestReadTimeout = 20 * time.Second
+
+type bodyDeadlineKey struct{}
+
+// limitPublicBodyTime sets the read deadline, and leaves in the request's
+// context the function that lifts it. Only this middleware holds the writer
+// the server made, which is what the deadline is set through; the writers
+// wrapped inside it do not all lead back to it.
+func limitPublicBodyTime(timeout time.Duration, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now().Add(timeout))
+		lift := func() { _ = controller.SetReadDeadline(time.Time{}) }
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), bodyDeadlineKey{}, lift)))
+	})
+}
+
+// liftBodyDeadline lifts the read deadline of an authenticated request.
+func liftBodyDeadline(r *http.Request) {
+	if lift, ok := r.Context().Value(bodyDeadlineKey{}).(func()); ok {
+		lift()
+	}
 }
 
 // readJSON decodes a JSON request body (capped to guard against abuse).

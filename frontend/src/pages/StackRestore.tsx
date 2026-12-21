@@ -44,7 +44,8 @@ export default function StackRestore() {
   const [snapshot, setSnapshot] = useState(initial?.snapshot ?? true);
   const [group, setGroup] = useState(""); // "" = latest backup of each service
   const [groups, setGroups] = useState<{ id: string; at: number; services: string[]; complete: boolean }[]>([]);
-  const [reconstructHost, setReconstructHost] = useState(initial?.reconstructHost ?? false);
+  // null until the operator ticks or unticks it: the default follows the target.
+  const [reconstructChoice, setReconstructHost] = useState<boolean | null>(initial?.reconstructHost ?? null);
   // #8: off by default — the capture-time finding is the default behaviour.
   const [promoteRestart, setPromoteRestart] = useState(false);
   const [injectHealthchecks, setInjectHealthchecks] = useState(false);
@@ -96,6 +97,9 @@ export default function StackRestore() {
   const planSeq = useRef(0);
 
   const crossHost = targetNode !== sourceNodeID;
+  // On another machine the stack's folder, compose file and .env are not there
+  // yet, so rebuilding them is the default. It never overwrites what is there.
+  const reconstructHost = reconstructChoice ?? crossHost;
   const stackHome = `/servers/${sourceNodeID}/stacks/${encodeURIComponent(project)}`;
 
   useEffect(() => { api.nodes().then(setNodes).catch(() => setNodes([])); }, []);

@@ -11,12 +11,17 @@ VERSION ?= dev
 DIST    ?= dist
 IMG_TAR := $(DIST)/image.tar
 SBOM    := $(DIST)/sbom.spdx.json
+SBOM_OUT := $(DIST)/syft-out
 
-# Pin these for reproducibility in CI (defaults track latest).
-TRIVY_IMAGE    ?= aquasec/trivy:latest
-GRYPE_IMAGE    ?= anchore/grype:latest
-SYFT_IMAGE     ?= anchore/syft:latest
-HADOLINT_IMAGE ?= hadolint/hadolint:latest
+# The scanners, each pinned to a release and its digest. They decide whether a
+# release may ship, and Syft writes the SBOM the release workflow signs as the
+# image's attestation, so a moved `latest` tag must not be able to change what
+# runs (hosted finding acf_c34e8096d35fd0c3a5fca0ff5f987000). Renovate bumps
+# the tag and the digest together (renovate.json5).
+TRIVY_IMAGE    ?= aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+GRYPE_IMAGE    ?= anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
+SYFT_IMAGE     ?= anchore/syft:v1.58.0@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+HADOLINT_IMAGE ?= hadolint/hadolint:v2.17.0@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569
 GOVULN         ?= golang.org/x/vuln/cmd/govulncheck@v1.9.0
 
 DOCKER_RUN := docker run --rm
@@ -88,19 +93,22 @@ scan-npm:
 ## scan-image: Trivy + Grype CVE scan of the built image (HIGH/CRITICAL, fixable).
 scan-image: save
 	@echo "▶ trivy (image CVEs)"
-	$(DOCKER_RUN) -v $(PWD)/$(DIST):/dist -v $(PWD)/.trivyignore:/.trivyignore:ro $(TRIVY_IMAGE) image \
+	$(DOCKER_RUN) -v $(PWD)/$(DIST):/dist:ro -v $(PWD)/.trivyignore:/.trivyignore:ro $(TRIVY_IMAGE) image \
 		--input /dist/$(notdir $(IMG_TAR)) --ignorefile /.trivyignore \
 		--exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
 	@echo "▶ grype (image CVEs)"
-	$(DOCKER_RUN) -v $(PWD)/$(DIST):/dist -v $(PWD)/.grype.yaml:/.grype.yaml:ro $(GRYPE_IMAGE) \
+	$(DOCKER_RUN) -v $(PWD)/$(DIST):/dist:ro -v $(PWD)/.grype.yaml:/.grype.yaml:ro $(GRYPE_IMAGE) \
 		--config /.grype.yaml docker-archive:/dist/$(notdir $(IMG_TAR)) --fail-on high --only-fixed
 
-## sbom: write an SPDX SBOM with Syft.
+## sbom: write an SPDX SBOM with Syft. It reads the image read-only and writes
+## only into a folder of its own, so it can change nothing else the release uses.
 sbom: save
 	@echo "▶ syft (SBOM → $(SBOM))"
-	@mkdir -p $(DIST)
-	$(DOCKER_RUN) -v $(PWD)/$(DIST):/dist $(SYFT_IMAGE) \
-		docker-archive:/dist/$(notdir $(IMG_TAR)) -o spdx-json=/dist/$(notdir $(SBOM))
+	@rm -rf $(SBOM_OUT) && mkdir -p $(SBOM_OUT)
+	$(DOCKER_RUN) -v $(PWD)/$(IMG_TAR):/in/$(notdir $(IMG_TAR)):ro -v $(PWD)/$(SBOM_OUT):/out $(SYFT_IMAGE) \
+		docker-archive:/in/$(notdir $(IMG_TAR)) -o spdx-json=/out/$(notdir $(SBOM))
+	mv $(SBOM_OUT)/$(notdir $(SBOM)) $(SBOM)
+	@rm -rf $(SBOM_OUT)
 	@echo "  wrote $(SBOM)"
 
 ## e2e: end-to-end DR drill — backup -> verify -> restore on a throwaway stack (§9.4).

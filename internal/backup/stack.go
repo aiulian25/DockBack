@@ -944,7 +944,7 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 	var folderErr error
 	for _, s := range order {
 		if s != nil && s.man != nil && s.man.ProjectFolder != nil && s.man.ProjectFolder.Entries > 0 {
-			folderErr = e.restoreProjectFolder(ctx, cli, s.backup, s.man, sopts.Source, logID, res.Dir)
+			folderErr = e.restoreProjectFolder(ctx, cli, s.backup, s.man, sopts.Source, logID, res.Dir, res.Owner)
 			break
 		}
 	}

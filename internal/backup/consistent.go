@@ -325,7 +325,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	e.resolveExclusions(&sopts, man, insp.Config.Image, name, id)
 	dumpedDataDir := ""
 	if engineKind != "" {
-		dumpedDataDir = dockercli.DBDataDir(engineKind)
+		dumpedDataDir = dockercli.DatabaseDataDir(engineKind, insp.Config.Env)
 	}
 	// F126: an embedded server keeps its data where the APPLICATION puts it.
 	if embedded != nil && embedded.DataDir != "" {

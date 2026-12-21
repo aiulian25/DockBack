@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"dockback/internal/dockercli"
 )
 
 // Incremental volume backups (F61). An opt-in per container: after a FULL
@@ -137,11 +139,16 @@ func inventoryCmd(dests, excludes []string, marker string) []string {
 
 // parseInventory reads inventoryCmd's output into entries named as the archive
 // names them, without the leading slash. Any record it cannot read, or a missing
-// end, refuses the whole listing: one that is not complete must not be used. Pure.
-func parseInventory(out []byte, marker string) (map[string]walkEntry, int64, error) {
+// end, refuses the whole listing: one that is not complete must not be used. A
+// listing of more than maxEntries files is refused before anything is built from
+// it, because building is what costs the memory. Pure.
+func parseInventory(out []byte, marker string, maxEntries int) (map[string]walkEntry, int64, error) {
 	body, complete := bytes.CutSuffix(out, []byte(marker+walkEndSuffix+"\n"))
 	if !complete {
 		return nil, 0, errWalkIncomplete
+	}
+	if records := bytes.Count(body, []byte(marker)); records > maxEntries {
+		return nil, 0, fmt.Errorf("%w: %d files, at most %d", dockercli.ErrListingTooLarge, records, maxEntries)
 	}
 	chunks := bytes.Split(body, []byte(marker))
 	walkedAt, err := strconv.ParseInt(strings.TrimSpace(string(chunks[0])), 10, 64)

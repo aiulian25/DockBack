@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -91,7 +92,7 @@ func (s *SMB) session() (*smb2.Share, net.Conn, func(), error) {
 	if err := egress.Default().Enforce(s.addr); err != nil { // F207
 		return nil, nil, nil, err
 	}
-	conn, err := net.DialTimeout("tcp", s.addr, 12*time.Second)
+	conn, err := egress.DialTimeout("tcp", s.addr, 12*time.Second)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("smb dial %s: %w", s.addr, err)
 	}
@@ -353,6 +354,36 @@ func recoverListing(dir string, list func() ([]fs.FileInfo, error)) (entries []f
 	return list()
 }
 
+// readSMBFolder reads one folder in batches, counting each entry against the
+// listing's budget as it arrives, sorted by name as Share.ReadDir sorts it.
+// Share.ReadDir reads the whole folder before returning, however large the
+// server makes it.
+func readSMBFolder(share *smb2.Share, dir string, budget *listingBudget) ([]fs.FileInfo, error) {
+	folder, err := share.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer folder.Close()
+	var entries []fs.FileInfo
+	for {
+		batch, err := folder.Readdir(smbListingBatch)
+		for range batch {
+			if takeErr := budget.take(); takeErr != nil {
+				return nil, takeErr
+			}
+		}
+		entries = append(entries, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
+}
+
 // List returns object keys directly under prefix (non-recursive, files only).
 func (s *SMB) List(ctx context.Context, prefix string) ([]string, error) {
 	return runCtx(ctx, func() ([]string, error) {
@@ -365,13 +396,17 @@ func (s *SMB) List(ctx context.Context, prefix string) ([]string, error) {
 		// matching the S3/local backends — a uniform "every object under prefix"
 		// contract (F20 adopt). A flat prefix still returns just its files.
 		out := []string{}
+		var budget listingBudget
 		queue := []string{strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/")}
 		for len(queue) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			rel := queue[0]
 			queue = queue[1:]
 			dir := s.full(rel)
-			des, derr := recoverListing(dir, func() ([]fs.FileInfo, error) { return share.ReadDir(dir) })
-			if errors.Is(derr, errMalformedListing) {
+			des, derr := recoverListing(dir, func() ([]fs.FileInfo, error) { return readSMBFolder(share, dir, &budget) })
+			if errors.Is(derr, errMalformedListing) || errors.Is(derr, ErrListingTooLong) {
 				return nil, derr
 			}
 			if derr != nil {

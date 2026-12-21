@@ -46,6 +46,10 @@
 #   FAILURE_MATRIX_CASES="restore-targets" ./scripts/failure-matrix.sh data-proof
 #   FAILURE_MATRIX_RUN_DIRECTORY=/var/tmp/matrix ./scripts/failure-matrix.sh
 #   FAILURE_MATRIX_KEEP=1 ./scripts/failure-matrix.sh    # leave the daemons up, to run a case again
+#   FAILURE_MATRIX_DAEMON_DNS="<server> [<server>…]" ./scripts/failure-matrix.sh
+#       on a network that blocks public DNS: the run's daemons are on a network of
+#       their own, so the containers they run cannot reach its resolver and fall
+#       back to 8.8.8.8. Name a server that answers here; nothing is written down.
 #   ./scripts/failure-matrix.sh remove <run directory>   # remove what a kept or killed run left
 #
 # Needs a Docker daemon that may start privileged containers, and network access for
@@ -123,6 +127,8 @@ FIRST_HOST_PROCESSORS="${FAILURE_MATRIX_FIRST_PROCESSORS:-4}"
 FIRST_HOST_MEMORY="${FAILURE_MATRIX_FIRST_MEMORY:-8g}"
 SECOND_HOST_PROCESSORS="${FAILURE_MATRIX_SECOND_PROCESSORS:-2}"
 SECOND_HOST_MEMORY="${FAILURE_MATRIX_SECOND_MEMORY:-2g}"
+# Resolvers the run's daemons give their containers, each passed as `--dns`.
+DAEMON_DNS_SERVERS="${FAILURE_MATRIX_DAEMON_DNS:-}"
 CASE_TIME_LIMIT_SECONDS="${FAILURE_MATRIX_CASE_SECONDS:-1800}"
 # A data-proof row may build a release as well as the working tree before it starts.
 DATA_PROOF_CASE_TIME_LIMIT_SECONDS="${FAILURE_MATRIX_CASE_SECONDS:-3600}"
@@ -229,7 +235,11 @@ ensure_network() {
 # start_isolated_host <name> <address> <processors> <memory>
 start_isolated_host() {
   local host="$1" address="$2" processors="$3" memory="$4"
-  local data_volume="$host-data"
+  local data_volume="$host-data" server
+  local daemon_dns_arguments=()
+  for server in $DAEMON_DNS_SERVERS; do
+    daemon_dns_arguments+=(--dns "$server")
+  done
   if claim "$KIND_VOLUME" "$data_volume"; then
     docker volume create --label "$RUN_LABEL" "$data_volume" >/dev/null
   fi
@@ -239,7 +249,7 @@ start_isolated_host() {
       --network "$NETWORK" --ip "$address" \
       --cpus "$processors" --memory "$memory" \
       --volume "$data_volume:$DAEMON_DATA_INSIDE" \
-      "$ISOLATED_DAEMON_IMAGE" >/dev/null
+      "$ISOLATED_DAEMON_IMAGE" "${daemon_dns_arguments[@]}" >/dev/null
   fi
   wait_for_daemon "$host"
 }

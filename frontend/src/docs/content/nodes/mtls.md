@@ -35,4 +35,4 @@ Setting up TLS on the daemon is a host-side task (see the Docker documentation f
 
 5. **Test Connection** → **Add Node**.
 
-The bundle is encrypted at rest. When editing the node later, leave the field blank to keep the stored bundle.
+The bundle is encrypted at rest. When editing the node later, leave the field blank to keep the stored bundle, unless you change the address: then paste the bundle again.

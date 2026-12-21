@@ -168,11 +168,19 @@ async function elsewhere(desk, page, address) {
   return { page_address: new URL(page.url()).origin, offered, ...byHand, signed_in_as: await whoIsSignedIn(page) };
 }
 
+// Removing a passkey asks for the password again, as adding one does: a session
+// alone could otherwise strip the owner's passkeys.
 async function removesThePasskey(desk, page, name) {
   await openTheSecurityTab(page);
   await page.getByRole("button", { name: `Remove ${name}`, exact: true }).click();
+  const asked = page.locator(PASSWORD_ASKED_AGAIN);
+  const passwordAskedAgain = Boolean(await within(OFFERED_WITHIN, async () => (await asked.count()) === 1));
+  if (passwordAskedAgain) {
+    await asked.fill(PASSWORD);
+    await asked.press("Enter");
+  }
   await within(REMOVED_WITHIN, async () => (await namesTheServerLists(desk)).length === 0);
-  return { server_lists: await namesTheServerLists(desk) };
+  return { password_asked_again: passwordAskedAgain, server_lists: await namesTheServerLists(desk) };
 }
 
 await walk(JOURNEY, async (desk) => {

@@ -29,9 +29,9 @@ tailscale ip -4      # e.g. 100.101.102.103
 tailscale status     # see all your machines
 ```
 
-### 2. (Recommended) lock it down with ACLs
+### 2. Lock it down with ACLs
 
-In the Tailscale admin console → **Access Controls**, restrict who can reach a node. Example: only the DockBack host may reach the Docker port on nodes tagged `tag:docker`:
+Required if you use the socket-proxy: its port is root on the node, and without an ACL every device on your tailnet can reach it. In the Tailscale admin console → **Access Controls**, let only DockBack reach the Docker port on nodes tagged `tag:docker`:
 
 ```jsonc
 {
@@ -44,6 +44,8 @@ In the Tailscale admin console → **Access Controls**, restrict who can reach a
 ```
 
 Tag a node from its shell: `sudo tailscale up --advertise-tags=tag:docker`.
+
+A rule can only add access, never take it away. Tailscale's default policy lets every device reach every port (`"dst": ["*:*"]`), so replace that rule with rules that list what each device needs, or the rule above protects nothing.
 
 ### 3. Use it (see "Connect over the overlay" below)
 
@@ -144,7 +146,7 @@ Run the proxy on the node but **bind it to the overlay IP only**, so the plainte
       - "10.10.0.2:2375:2375"        # WireGuard IP  (or "100.101.102.104:2375:2375" for Tailscale)
 ```
 
-The binding is what protects it. UFW rules for this port don't help much, because Docker's rules for published ports skip UFW's usual ones ([Docker and ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)). Check instead: from another machine on the LAN, `curl -s -m 5 http://<server-lan-ip>:2375/version` must fail, while the same request to the overlay address from the DockBack host answers. With Tailscale, also limit port `2375` to the DockBack host in your ACLs.
+The binding keeps the port off your LAN, not off the overlay, so also let only DockBack reach it: with the Tailscale ACL above, or on WireGuard with the firewall rule in *A remote Linux server (no SSH)*, step 2. UFW rules for this port don't help, because Docker's rules for published ports skip UFW's usual ones ([Docker and ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)). Then check: from another machine on the LAN, `curl -s -m 5 http://<server-lan-ip>:2375/version` must fail; from another device on the overlay, `curl -s -m 5 http://10.10.0.2:2375/version` must fail too; from the DockBack host, the same request to the overlay address answers.
 
 Add the node:
 
@@ -152,13 +154,13 @@ Add the node:
 2. **Address** — `tcp://10.10.0.2:2375` (or the Tailscale IP).
 3. **Test Connection** → **Add Node**.
 
-Now you get the proxy's endpoint filtering **and** encrypted, authenticated transport — and the Docker port is unreachable from anywhere except the overlay.
+Now you get the proxy's endpoint filtering **and** encrypted, authenticated transport — and the Docker port is unreachable from anywhere except the DockBack host.
 
 ---
 
 ## Do / don't
 
 - **Do** bind the socket-proxy to the overlay IP (or `127.0.0.1` + overlay), never `0.0.0.0`.
-- **Do** firewall the SSH port to the `wg0` / `tailscale0` interface. For the socket-proxy, rely on the binding and check it from a machine that must be refused: Docker's published-port rules skip UFW's usual ones.
+- **Do** firewall the SSH port to the `wg0` / `tailscale0` interface. For the socket-proxy, bind it to the overlay, let only DockBack reach it, and check from a LAN machine and from another device on the overlay, which must both be refused: Docker's published-port rules skip UFW's usual ones.
 - **Don't** publish a plaintext `2375` proxy on the LAN or internet — that's unauthenticated host root in the clear. The overlay exists precisely to avoid that.
 - **Don't** forget the overlay is reachable only while it's up; `PersistentKeepalive` (WireGuard) and the Tailscale daemon keep it alive across reboots.

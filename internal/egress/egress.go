@@ -13,9 +13,11 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	neturl "net/url"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // Policy is an immutable set of allow-list rules. The zero value (and a Policy
@@ -260,23 +262,118 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 // the TCP layer — catching redirects and DNS rebinds that bypass the
 // construction-time Check. A nil base falls back to a default dialer.
 func (p *Policy) GuardDial(base DialFunc) DialFunc {
-	if base == nil {
-		var d net.Dialer
-		base = d.DialContext
-	}
+	base = orDefaultDialer(base)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		if p.Enabled() {
-			// F207: Enforce, not Check — in audit mode this records the host and
-			// lets the dial through. This is the site that catches redirects and
-			// DNS rebinds, so it is also the one whose observations may name a
-			// host the operator never configured; the recorder marks those rather
-			// than presenting them as safe to allow-list.
-			if err := p.Enforce(address); err != nil {
-				return nil, err
-			}
+		return p.dial(ctx, base, network, address)
+	}
+}
+
+func orDefaultDialer(base DialFunc) DialFunc {
+	if base != nil {
+		return base
+	}
+	var d net.Dialer
+	return d.DialContext
+}
+
+// Resolving here (hosted finding acf_e65e792c84704bbe5681ba54b51bf2be).
+//
+// The guard approved the NAME and handed it to the dialer, which resolved it
+// afterwards. A name the operator allowed, or any name under an allowed domain,
+// could therefore resolve to 127.0.0.1, to 169.254.169.254 (a cloud's metadata
+// service), or to a private address, and DockBack connected there. When the list
+// is enforced, the guard now resolves the name itself and dials one of the
+// addresses it approved: a public address, or one the list names by IP or CIDR.
+// An operator whose allowed name lives on a private network lists that network
+// too. An IP literal is matched by the list as written, as before.
+
+// lookupIP resolves a name; a variable so a test can answer for DNS.
+var lookupIP = net.DefaultResolver.LookupIPAddr
+
+// carrierGradeNAT is 100.64.0.0/10, shared address space no public host uses;
+// Tailscale hands out addresses from it.
+var carrierGradeNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// isPublic reports whether ip is an address of the public internet: not
+// loopback, link-local, private, carrier-grade NAT, unspecified or multicast.
+func isPublic(ip net.IP) bool {
+	internal := ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		carrierGradeNAT.Contains(ip)
+	return !internal
+}
+
+// listsIP reports whether the list names ip itself, by IP or by CIDR.
+func (p *Policy) listsIP(ip net.IP) bool {
+	if _, ok := p.hosts[ip.String()]; ok {
+		return true
+	}
+	for _, network := range p.cidrs {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// allowsResolved reports whether a name the list allows may be reached at ip.
+func (p *Policy) allowsResolved(ip net.IP) bool { return isPublic(ip) || p.listsIP(ip) }
+
+// dial enforces the list on address and connects. A name is resolved here and
+// only the addresses the list allows are dialed, each in turn.
+func (p *Policy) dial(ctx context.Context, base DialFunc, network, address string) (net.Conn, error) {
+	if !p.Enabled() {
+		return base(ctx, network, address)
+	}
+	// F207: Enforce, not Check — in audit mode this records the host and lets
+	// the dial through. This is the site that catches redirects and DNS
+	// rebinds, so it is also the one whose observations may name a host the
+	// operator never configured; the recorder marks those rather than
+	// presenting them as safe to allow-list.
+	if p.Check(address) != nil {
+		if err := p.Enforce(address); err != nil {
+			return nil, err
 		}
 		return base(ctx, network, address)
 	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || net.ParseIP(host) != nil {
+		return base(ctx, network, address)
+	}
+	addresses, err := lookupIP(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	allowed, refused := p.splitResolved(addresses)
+	if len(allowed) == 0 && auditMode.Load() {
+		note(refused[0].String())
+		return base(ctx, network, address)
+	}
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("egress denied: %q resolves only to %v, which the egress allow-list (DOCKBACK_EGRESS_ALLOW) does not name; list the address or its network to allow it", host, refused)
+	}
+	var lastErr error
+	for _, ip := range allowed {
+		conn, dialErr := base(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+// splitResolved sorts a name's addresses into those the list allows and those
+// it does not.
+func (p *Policy) splitResolved(addresses []net.IPAddr) (allowed, refused []net.IP) {
+	for _, address := range addresses {
+		if p.allowsResolved(address.IP) {
+			allowed = append(allowed, address.IP)
+			continue
+		}
+		refused = append(refused, address.IP)
+	}
+	return allowed, refused
 }
 
 // defaultPolicy is the process-wide policy, configured once at startup from the
@@ -306,18 +403,35 @@ func Default() *Policy {
 // from Settings, and a captured pointer keeps enforcing the list the operator
 // has already replaced.
 func GuardDialDefault(base DialFunc) DialFunc {
-	if base == nil {
-		var d net.Dialer
-		base = d.DialContext
-	}
+	base = orDefaultDialer(base)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		p := Default()
-		if p.Enabled() {
-			if err := p.Enforce(address); err != nil {
-				return nil, err
-			}
+		return Default().dial(ctx, base, network, address)
+	}
+}
+
+// DialTimeout connects to address through the process-wide policy, for the
+// clients that dial for themselves: SFTP, SMB and SMTP. They checked only the
+// name before, and their own dial resolved it.
+func DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	dialer := net.Dialer{Timeout: timeout}
+	return Default().dial(ctx, dialer.DialContext, network, address)
+}
+
+// ProxyFunc matches http.Transport.Proxy.
+type ProxyFunc func(*http.Request) (*neturl.URL, error)
+
+// GuardProxy checks each request's own host against the process-wide policy
+// before handing it to proxy. Through a proxy, the dial guard sees only the
+// proxy's address, so the host the request is really for went unchecked. The
+// proxy resolves that host, so the name is what DockBack can check there.
+func GuardProxy(proxy ProxyFunc) ProxyFunc {
+	return func(request *http.Request) (*neturl.URL, error) {
+		if err := Default().Enforce(request.URL.Host); err != nil {
+			return nil, err
 		}
-		return base(ctx, network, address)
+		return proxy(request)
 	}
 }
 

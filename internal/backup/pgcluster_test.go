@@ -346,12 +346,16 @@ func TestPGLibNameRejectsAnythingThatCouldEscapeTheProbe(t *testing.T) {
 }
 
 func TestPGDataDirPrefersTheApplicationsOwnDirectory(t *testing.T) {
-	if got := pgDataDir(&EmbeddedDump{DataDir: "/config/database"}); got != "/config/database" {
+	if got := pgDataDir(&EmbeddedDump{DataDir: "/config/database"}, []string{"PGDATA=/elsewhere"}); got != "/config/database" {
 		t.Errorf("embedded cluster data dir = %q, want the profile's", got)
 	}
 	// The standalone restore path passes nil; the rescue still has to find
 	// postgresql.auto.conf or it cannot un-strand the container.
-	if got := pgDataDir(nil); got != "/var/lib/postgresql/data" {
+	if got := pgDataDir(nil, nil); got != "/var/lib/postgresql/data" {
 		t.Errorf("standalone data dir = %q, want the engine default", got)
+	}
+	// PostgreSQL 18's image names its own, under the /var/lib/postgresql mount.
+	if got := pgDataDir(nil, []string{"PG_MAJOR=18", "PGDATA=/var/lib/postgresql/18/docker"}); got != "/var/lib/postgresql/18/docker" {
+		t.Errorf("standalone data dir on PostgreSQL 18 = %q, want the PGDATA the container declares", got)
 	}
 }

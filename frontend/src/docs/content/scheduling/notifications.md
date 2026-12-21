@@ -110,13 +110,14 @@ Uptime Kuma has a **Push** monitor built for exactly this: it expects your servi
 
 **Two things that quietly break it:**
 
-- **Use the full Push URL, not Kuma's base address.** A bare `http://<kuma-host>:<port>` is the web UI — it redirects, so *Send test* can look like it passed while no monitor ever receives the ping. The URL must contain `/api/push/<token>`. Pasting the full Push URL into a browser should return `{"ok":true}`.
+- **Use the full Push URL, not Kuma's base address.** A bare `http://<kuma-host>:<port>` is the web UI — it redirects, and DockBack does not follow redirects, so *Send test* fails with "the service answered with a redirect". The URL must contain `/api/push/<token>`. Pasting the full Push URL into a browser should return `{"ok":true}`.
 - **Egress allow-list.** If you've set `DOCKBACK_EGRESS_ALLOW` (default-deny outbound), the heartbeat is refused unless Kuma's host is covered — add its hostname, IP, or a CIDR (e.g. `10.168.1.0/24`) to that list and recreate the container. If `DOCKBACK_EGRESS_ALLOW` is unset, any host is allowed. See *Security & Operations → Egress allow-list (outbound control)*.
 
 The `<token>` is effectively a secret — anyone who can reach the URL can send or spoof a heartbeat — so keep it private. DockBack stores it encrypted with the other notification settings and never sends it back: the webhook and heartbeat URLs show only their host once saved. Leave the box blank to keep the saved URL, paste a new one to replace it, or use **Remove saved URL**.
 
 ## Security & behaviour
 
-- **Secrets** (the Gotify token, SMTP password) are **encrypted at rest** with your master key and are never sent back to the browser — the field shows as stored; leave it blank to keep the existing value.
+- **Secrets** (the Gotify token, SMTP password) are **encrypted at rest** with your master key and are never sent back to the browser — the field shows as stored; leave it blank to keep the existing value. A stored token or password is only sent to the server it was saved for: **change the Gotify server or the mail server's host or port and you enter it again**.
 - Notifications are **best-effort and asynchronous** — a slow or down notifier never delays or fails a backup; a delivery error is logged.
 - Notification endpoints are **outbound connections** you configure. Point them only at servers you trust.
+- **Redirects are not followed.** A heartbeat, Gotify or webhook request goes to the address you set and nowhere else. A service that answers with a redirect gets the error "the service answered with a redirect": put its final address in, for example `https://` where you typed `http://`. Followed, a redirect could send DockBack's request to any address the service names, including the Docker socket proxy beside DockBack.

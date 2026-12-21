@@ -236,10 +236,11 @@ func scopeSet(csv string) map[string]bool {
 // validScopes are the only scopes a token may hold.
 var validScopes = map[string]bool{"read": true, "backup": true, "metrics": true, "widget": true}
 
-// tokenGETExfiltrates reports whether a GET path streams decrypted backup data or
-// the whole (encrypted) control-plane. These are denied to EVERY token scope — a
-// status/dashboard token must never be able to exfiltrate backup contents, even
-// though the scope is nominally "read". (Hardening beyond the base read allow-list.)
+// tokenGETExfiltrates reports whether a GET path streams decrypted backup data,
+// the whole (encrypted) control-plane, a log, or makes DockBack list a remote
+// destination. These are denied to EVERY token scope — a status/dashboard token
+// must never be able to exfiltrate backup contents, even though the scope is
+// nominally "read". (Hardening beyond the base read allow-list.)
 func tokenGETExfiltrates(path string) bool {
 	if path == "/api/app-backup/download" {
 		return true // the entire encrypted control-plane (all secrets)
@@ -249,7 +250,48 @@ func tokenGETExfiltrates(path string) bool {
 		(strings.HasSuffix(path, "/download") || strings.HasSuffix(path, "/extract")) {
 		return true
 	}
-	return false
+	return tokenGETReadsALog(path) || tokenGETListsADestination(path)
+}
+
+// The one GET that has DockBack connect to a destination and list it: the app
+// backups kept on an app-backup destination.
+const (
+	appDestinationPathPrefix  = "/api/app-backup/destinations/"
+	appDestinationListingPart = "/backups"
+)
+
+// tokenGETListsADestination reports whether a GET path makes DockBack connect to
+// a configured destination and walk it. Every other GET a token may make reads
+// DockBack's own catalog. This one spends a connection, a walk of whatever the
+// server returns, and a goroutine for as long as the server holds it, at the
+// asking of a token delegated to monitoring (hosted finding
+// acf_3426d59a7c5835e798864abb935ff85e). The signed-in Settings page lists them.
+func tokenGETListsADestination(path string) bool {
+	return strings.HasPrefix(path, appDestinationPathPrefix) && strings.HasSuffix(path, appDestinationListingPart)
+}
+
+// Logs a token may not read: the live stream, the fleet's activity logs, and each
+// run's log, as lines or as the text download.
+const (
+	liveLogStreamPath     = "/api/logs/stream"
+	activityLogPathPrefix = "/api/ops-log/"
+	runLogPathPrefix      = "/api/backups/"
+	runLogPathSuffix      = "/log"
+	runLogDownloadSuffix  = "/log/download"
+)
+
+// tokenGETReadsALog reports whether a GET path returns log lines. A run's log holds
+// the restored container's own output in full, because the operator diagnoses from
+// it, and that output routinely carries passwords, tokens and connection strings;
+// the live stream carries the same lines as they are written. A token is delegated
+// to monitoring or backup automation, so it reads status and never a log (hosted
+// finding acf_3acac6793e495fb3a358cec9cf66b454).
+func tokenGETReadsALog(path string) bool {
+	if path == liveLogStreamPath || strings.HasPrefix(path, activityLogPathPrefix) {
+		return true
+	}
+	isRunLog := strings.HasSuffix(path, runLogPathSuffix) || strings.HasSuffix(path, runLogDownloadSuffix)
+	return strings.HasPrefix(path, runLogPathPrefix) && isRunLog
 }
 
 // backupPostAllowed is the explicit POST allow-list the "backup" scope grants —
@@ -966,6 +1008,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 				return
 			}
 			_ = s.store.TouchAPIToken(t.ID)
+			liftBodyDeadline(r)
 			ctx := context.WithValue(r.Context(), userKey, "token:"+t.Name)
 			ctx = context.WithValue(ctx, tokenAuthKey, true)
 			next.ServeHTTP(w, r.WithContext(ctx))
@@ -982,6 +1025,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			errJSON(w, http.StatusUnauthorized, "session expired")
 			return
 		}
+		liftBodyDeadline(r)
 		ctx := context.WithValue(r.Context(), userKey, username)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

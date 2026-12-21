@@ -132,6 +132,13 @@ func (e *Engine) copyFrozen(ctx context.Context, cli *client.Client, containerID
 	if live == nil {
 		return nil
 	}
+	// ponytail: the slot covers this copy; the walk it keeps in live outlives it
+	// until the backup ends. Hold the slot to the end if a live copy ever OOMs.
+	release, err := dockercli.HoldListingSlot(ctx)
+	if err != nil {
+		return nil
+	}
+	defer release()
 	walk, walkedAt, err := walkInventory(ctx, cli, containerID, dests, excludes)
 	if err != nil {
 		e.logf(id, "WARN", "Could not list the files while the container was held (%v), so everything is copied again now", err)
@@ -227,7 +234,7 @@ func walkInventory(ctx context.Context, cli *client.Client, containerID string, 
 	if err != nil {
 		return nil, 0, err
 	}
-	return parseInventory(out, marker)
+	return parseInventory(out, marker, dockercli.MaxListingEntries())
 }
 
 // pruneExpression is find's "( -path A -o -path B ) -prune -o" for the

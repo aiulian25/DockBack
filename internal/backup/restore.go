@@ -2587,7 +2587,7 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 		return fmt.Errorf("the stack folder %s was not written: %w", stackDir, rerr)
 	}
 	e.logStackFolder(b.ID, res, layout, movedSecrets)
-	folderErr := e.restoreProjectFolder(ctx, cli, b, man, opts.Source, b.ID, res.Dir)
+	folderErr := e.restoreProjectFolder(ctx, cli, b, man, opts.Source, b.ID, res.Dir, res.Owner)
 	e.reportComposeCheck(ctx, cli, checker, res, layout, project, b.Stack != "", b.ID)
 	e.logFolderOwner(b.ID, res)
 	return errors.Join(unwrittenFiles(res), folderErr)
@@ -2882,6 +2882,10 @@ func (e *Engine) layGenerationPayload(ctx context.Context, generation *store.Bac
 // since the parent, and laying each generation's consistent SQLite snapshot back —
 // so the container ends at the exact state of the chosen generation.
 func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions) error {
+	if err := capturedThroughAnOption(man); opts.Volumes && err != nil {
+		e.logf(b.ID, "ERROR", "%v", err)
+		return err
+	}
 	insp, ierr := cli.ContainerInspect(ctx, opts.TargetID)
 	wasRunning := ierr == nil && insp.State != nil && insp.State.Running
 	// What the backup holds where this container mounts something no helper is
@@ -3572,7 +3576,11 @@ func (e *Engine) restoreDatabaseFromDump(ctx context.Context, cli *client.Client
 	if subset := cleanDBNames(man.Databases[0].Databases); len(subset) > 0 {
 		return e.restoreDatabaseSubset(ctx, cli, b, man, opts, eng, subset)
 	}
-	dataDir := dockercli.DBDataDir(eng)
+	var targetEnv []string
+	if target, ierr := cli.ContainerInspect(ctx, opts.TargetID); ierr == nil && target.Config != nil {
+		targetEnv = target.Config.Env
+	}
+	dataDir := dockercli.DatabaseDataDir(eng, targetEnv)
 	e.logf(b.ID, "INFO", "Database container — restoring from a consistent %s dump (not raw files)", eng)
 
 	// F174: this restore is about to EMPTY the data directory so the engine
@@ -3584,17 +3592,13 @@ func (e *Engine) restoreDatabaseFromDump(ctx context.Context, cli *client.Client
 	// Checked BEFORE the wipe, because after it the container is dead and its
 	// data is gone, and this path returns before the health gate, so nothing
 	// rolls it back.
-	if dataDir != "" {
-		if insp, ierr := cli.ContainerInspect(ctx, opts.TargetID); ierr == nil && insp.Config != nil {
-			if ok, missing := dbInitPossible(eng, insp.Config.Env); !ok {
-				return fmt.Errorf("this restore would empty the database's data directory so the engine can re-initialise, "+
-					"and %s cannot initialise an empty directory without %s in its environment — it would exit immediately, "+
-					"after the data had already been deleted. Nothing has been changed. "+
-					"Add that variable to the container (any value; it only sets the new root password) and restore again. "+
-					"The container has been running without it because its data directory was initialised before, which is exactly why this only shows up now",
-					eng, missing)
-			}
-		}
+	if ok, missing := dbInitPossible(eng, targetEnv); dataDir != "" && targetEnv != nil && !ok {
+		return fmt.Errorf("this restore would empty the database's data directory so the engine can re-initialise, "+
+			"and %s cannot initialise an empty directory without %s in its environment — it would exit immediately, "+
+			"after the data had already been deleted. Nothing has been changed. "+
+			"Add that variable to the container (any value; it only sets the new root password) and restore again. "+
+			"The container has been running without it because its data directory was initialised before, which is exactly why this only shows up now",
+			eng, missing)
 	}
 
 	if dataDir != "" {
@@ -3673,10 +3677,14 @@ func (e *Engine) restoreDatabaseFromDump(ctx context.Context, cli *client.Client
 // carries raw data files must never land them on the imported database.
 // Best-effort: the database itself is already restored.
 func (e *Engine) restoreDatabaseSideMounts(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions, dataDir string) {
-	if dataDir == "" || man.Incremental || !hasMountsBesides(man, dataDir) {
+	dataPrefix, any := sideMountsAfterImport(man, dataDir)
+	if !any {
 		return
 	}
-	dataPrefix := strings.Trim(dataDir, "/")
+	if err := capturedThroughAnOption(man); err != nil {
+		e.logf(b.ID, "ERROR", "%v", err)
+		return
+	}
 	var kept int
 	err := e.streamArchive(ctx, b, opts.Source, func(tr *tar.Reader, hdr *tar.Header) (bool, error) {
 		if hdr.Name != "volumes.tar" {
@@ -3699,6 +3707,37 @@ func (e *Engine) restoreDatabaseSideMounts(ctx context.Context, cli *client.Clie
 	if kept > 0 {
 		e.logf(b.ID, "INFO", "Restored the database container's other mounts (init scripts, configuration): %d entries", kept)
 	}
+}
+
+// capturedThroughAnOption refuses the files of a backup that captured a mount
+// whose destination tar read as an option (dockercli.ErrMountReadsAsOption).
+// Such an archive can hold another folder's files under a mount's name, written
+// by the workload, and nothing in it tells them apart. Nil for every other
+// backup. Pure.
+func capturedThroughAnOption(man *Manifest) error {
+	if man == nil {
+		return nil
+	}
+	for _, volume := range man.Volumes {
+		if dockercli.MemberReadsAsOption(volume.Destination) {
+			return fmt.Errorf("this backup's files are not restored: it captured the mount %s, which tar read as an option, so its archive may hold files from elsewhere under another mount's name: %w", volume.Destination, dockercli.ErrMountReadsAsOption)
+		}
+	}
+	return nil
+}
+
+// sideMountsAfterImport decides what a restore from a dump puts back after the
+// import: everything the backup recorded except the mount the data lives in. It
+// returns that mount as an archive prefix to leave out, and whether anything is
+// left to put back. The whole mount is left out, not only the data directory: on
+// PostgreSQL 18 the data is a folder inside the mount, and a backup taken before
+// this was understood carries the live cluster's raw files there. Pure.
+func sideMountsAfterImport(man *Manifest, dataDir string) (dataPrefix string, anyLeft bool) {
+	dataMount := dataMountFor(dataDir, recordedDestinations(man))
+	if dataMount == "" || man.Incremental || !hasMountsBesides(man, dataMount) {
+		return "", false
+	}
+	return strings.Trim(dataMount, "/"), true
 }
 
 // hasMountsBesides reports whether the backup recorded a mount other than the

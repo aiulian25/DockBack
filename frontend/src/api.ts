@@ -1063,7 +1063,8 @@ export const api = {
     throw httpError(res, data);
   },
   twofaStatus: () => req<{ enabled: boolean; recovery_remaining: number }>("GET", "/api/account/2fa"),
-  twofaBegin: () => req<{ secret: string; otpauth_uri: string }>("POST", "/api/account/2fa/begin", {}),
+  // A fresh password (and code) first: a session left open can't enrol its own authenticator.
+  twofaBegin: (creds: StepUpCreds) => req<{ secret: string; otpauth_uri: string }>("POST", "/api/account/2fa/begin", creds),
   twofaEnable: (code: string) => req<{ recovery_codes: string[] }>("POST", "/api/account/2fa/enable", { code }),
   // Both factors: the code being removed has to confirm its own removal.
   twofaDisable: (password: string, code: string) =>
@@ -1082,7 +1083,8 @@ export const api = {
     req<Passkey>("POST", "/api/account/passkeys/finish", { ceremony, credential, name }),
   renamePasskey: (id: string, name: string) =>
     req<{ name: string }>("PATCH", `/api/account/passkeys/${encodeURIComponent(id)}`, { name }),
-  removePasskey: (id: string) => req<unknown>("DELETE", `/api/account/passkeys/${encodeURIComponent(id)}`),
+  // A fresh password (and code) too, as adding one takes.
+  removePasskey: (id: string, creds: StepUpCreds) => req<unknown>("DELETE", `/api/account/passkeys/${encodeURIComponent(id)}`, creds),
   logout: () => req<unknown>("POST", "/api/logout", {}),
 
   // Application (whole-app) backup & restore — distinct from container backups.

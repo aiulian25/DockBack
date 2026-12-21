@@ -90,9 +90,10 @@ type Engine struct {
 	// F70: small bounded cache of parsed volume file indexes (backup id → index)
 	// so repeated file searches / generation diffs don't re-decrypt the archive
 	// member every time. Guarded by idxMu; evicted oldest-first at the cap.
-	idxMu    sync.Mutex
-	idxCache map[string]VolIndex
-	idxOrder []string
+	idxMu          sync.Mutex
+	idxCache       map[string]VolIndex
+	idxOrder       []string
+	idxCachedFiles int
 
 	// #29: what a registry last said a tag resolves to, so the question is asked
 	// at most once per reference per TTL. Docker Hub rate-limits anonymous
@@ -903,7 +904,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 		// capture (PLAN §4.1).
 		dumpedDataDir := ""
 		if engineKind != "" {
-			dumpedDataDir = dockercli.DBDataDir(engineKind)
+			dumpedDataDir = dockercli.DatabaseDataDir(engineKind, insp.Config.Env)
 			// F126: an embedded server keeps its data wherever the APP puts it
 			// (Guacamole: /config/postgres), not at the engine image's default —
 			// so exclude the declared path, or the raw datadir ships alongside
@@ -2644,10 +2645,16 @@ func sameDestSet(want map[string]bool, vols []VolumeRef) bool {
 
 // buildVolIndex builds the current volume file index via the read-only sidecar (F61).
 func (e *Engine) buildVolIndex(ctx context.Context, cli *client.Client, containerID string, volDests, excludes []string, image string) (VolIndex, error) {
+	release, err := dockercli.HoldListingSlot(ctx)
+	if err != nil {
+		return VolIndex{}, err
+	}
+	defer release()
 	// Once more on a failure: a file that vanishes between find and stat reports an
 	// error, and one running application is enough to make that an ordinary event.
+	// A listing too large for the memory limit is as large the second time.
 	walk, walkedAt, err := walkInventory(ctx, cli, containerID, volDests, excludes)
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, dockercli.ErrListingTooLarge) {
 		walk, walkedAt, err = walkInventory(ctx, cli, containerID, volDests, excludes)
 	}
 	if err != nil {
@@ -2704,37 +2711,66 @@ func (e *Engine) VolIndexCached(ctx context.Context, b *store.Backup) (VolIndex,
 	if err != nil {
 		return VolIndex{}, false
 	}
+	e.cacheVolIndex(b.ID, idx, dockercli.MaxListingEntries())
+	return idx, true
+}
+
+// filesIn is how many entries an index holds, which is what it costs in memory.
+func filesIn(idx VolIndex) int { return len(idx.Entries) + len(idx.Others) }
+
+// cacheVolIndex keeps idx, then drops the oldest until at most volIndexCacheCap
+// indexes and maxFiles entries in all are kept. Thirty-two indexes of the
+// largest size allowed would be several times DockBack's memory limit, so the
+// cache holds about one listing's worth however many backups it serves.
+func (e *Engine) cacheVolIndex(id string, idx VolIndex, maxFiles int) {
 	e.idxMu.Lock()
+	defer e.idxMu.Unlock()
 	if e.idxCache == nil {
 		e.idxCache = map[string]VolIndex{}
 	}
-	if _, dup := e.idxCache[b.ID]; !dup {
-		e.idxCache[b.ID] = idx
-		e.idxOrder = append(e.idxOrder, b.ID)
-		if len(e.idxOrder) > volIndexCacheCap {
-			delete(e.idxCache, e.idxOrder[0])
-			e.idxOrder = e.idxOrder[1:]
-		}
+	if _, dup := e.idxCache[id]; dup {
+		return
 	}
-	e.idxMu.Unlock()
-	return idx, true
+	e.idxCache[id] = idx
+	e.idxOrder = append(e.idxOrder, id)
+	e.idxCachedFiles += filesIn(idx)
+	for len(e.idxOrder) > volIndexCacheCap || e.idxCachedFiles > maxFiles {
+		oldest := e.idxOrder[0]
+		e.idxCachedFiles -= filesIn(e.idxCache[oldest])
+		delete(e.idxCache, oldest)
+		e.idxOrder = e.idxOrder[1:]
+	}
 }
 
 // loadVolIndex reads and decodes a backup's stored file index (F61) from the copy
 // named by source; "" is auto, the same as every other archive read.
 func (e *Engine) loadVolIndex(ctx context.Context, b *store.Backup, source string) (VolIndex, error) {
+	release, err := dockercli.HoldListingSlot(ctx)
+	if err != nil {
+		return VolIndex{}, err
+	}
+	defer release()
 	data, err := e.extractEntry(ctx, b, source, volumeIndexMember)
 	if err != nil {
 		return VolIndex{}, err
 	}
+	return decodeVolIndex(data, dockercli.MaxStoredIndexBytes())
+}
+
+// decodeVolIndex decompresses and decodes a stored index, refusing one whose
+// JSON passes maxJSON bytes before more than that is read. Pure.
+func decodeVolIndex(data []byte, maxJSON int64) (VolIndex, error) {
 	zr, err := zstd.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return VolIndex{}, err
 	}
 	defer zr.Close()
-	raw, err := io.ReadAll(zr)
+	raw, err := io.ReadAll(io.LimitReader(zr, maxJSON+1))
 	if err != nil {
 		return VolIndex{}, err
+	}
+	if int64(len(raw)) > maxJSON {
+		return VolIndex{}, fmt.Errorf("%w: the stored index passed %d MiB", dockercli.ErrListingTooLarge, maxJSON>>20)
 	}
 	var idx VolIndex
 	if err := json.Unmarshal(raw, &idx); err != nil {

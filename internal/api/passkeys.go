@@ -616,9 +616,19 @@ func (s *Server) handleRenamePasskey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "renamed", "name": name})
 }
 
-// handleRemovePasskey removes one of the signed-in account's passkeys. The
-// password still signs in, so even the last one needs no extra check.
+// handleRemovePasskey removes one of the signed-in account's passkeys, after a
+// fresh password (and code), as adding one takes.
+//
+// The password still signs in after the last passkey goes, but a session alone
+// could remove every passkey the owner has and, with an authenticator of its
+// own enrolled, leave the owner a password that no longer signs them in
+// (hosted finding acf_f4d89381678d57e2d9d7452500461337).
 func (s *Server) handleRemovePasskey(w http.ResponseWriter, r *http.Request) {
+	var body stepUpBody
+	_ = readJSON(r, &body)
+	if !s.requireFreshAuth(w, r, body) {
+		return
+	}
 	u, ok := s.currentUser(r)
 	if !ok {
 		errJSON(w, http.StatusUnauthorized, "session expired")

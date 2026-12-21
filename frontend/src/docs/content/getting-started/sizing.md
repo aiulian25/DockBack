@@ -128,7 +128,7 @@ runtime: heap target 1740 MiB of 2048 MiB container memory
 
 **Memory matters for breadth, not size.** The backup spool is written to disk, so a 500 GB volume does not need 500 GB of RAM. What wants headroom is:
 
-- the **volume file index** — a volume with millions of files builds a large in-memory index;
+- the **volume file index** — a volume with many files builds a large in-memory index. DockBack lets each index use a fifth of its memory and holds at most three at once, so at the default 1 GiB a volume of up to about 200,000 files is indexed (fewer with very long paths), about 400,000 at 2 GiB and 800,000 at 4 GiB. A larger volume is backed up in full each time instead of incrementally, and browsing it reads the archive; the backup log says *too many files to list within DockBack's memory limit*;
 - **compression buffers** — one window per concurrent backup;
 - **concurrent backups** — each one carries its own set of both.
 

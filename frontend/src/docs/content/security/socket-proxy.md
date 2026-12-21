@@ -39,7 +39,7 @@ It does **not** stop the proxy from being host root. `CONTAINERS` and `POST` tog
 - The raw socket is mounted **read-only** into the proxy only, never into DockBack.
 - **Keep Docker Engine patched on every node: 29.5.1 or later.** The proxy chooses which API calls get through, but it passes those calls to the daemon unchanged, so a daemon bug reachable through them is not stopped by it. 29.5.1 fixes the `docker cp` archive flaws (CVE-2026-41567, CVE-2026-41568, CVE-2026-42306), and 29.3.1 the AuthZ and plugin-privilege ones (CVE-2026-34040, CVE-2026-33997). Check a node with `docker version --format '{{.Server.Version}}'`.
 - DockBack talks to the local proxy over a **private, internal-only** Docker network.
-- For remote proxies, **bind the port to a private overlay address** (WireGuard or Tailscale), never to all interfaces, and check that other machines are refused (*Connecting Servers → A remote Linux server*). A host firewall is not enough on its own: Docker's rules for published ports skip UFW's usual ones.
+- For remote proxies, **bind the port to a private overlay address** (WireGuard or Tailscale), never to all interfaces, **and let only DockBack reach it** with a Tailscale ACL or a WireGuard firewall rule: the binding keeps the port off the LAN, not off the rest of the overlay. Then check that other machines are refused (*Connecting Servers → A remote Linux server*). UFW is not enough: Docker's rules for published ports skip UFW's usual ones.
 - The DockBack app container itself runs **non-root, read-only rootfs, all Linux capabilities dropped, `no-new-privileges`**, and under a **custom seccomp allow-list** (`deploy/seccomp.json`) that permits only the syscalls a static Go/SQLite server needs — stricter than Docker's default. Remove that one `security_opt` line to fall back to the default profile.
 
 ## Ready-to-use compose for a remote node
@@ -49,7 +49,7 @@ Run this on any host (or NAS) you want DockBack to manage, then add it as a *Rem
 ```yaml
 services:
   socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+    image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     restart: unless-stopped
     ports:
       - "<overlay-ip>:2375:2375"
@@ -76,7 +76,7 @@ networks:
     driver: bridge
 ```
 
-> This port is root on that host. Before adding the node, check it from a machine other than the DockBack host and make sure the connection is refused (*A remote Linux server → Check who can reach it*). No overlay? Use SSH or daemon mTLS instead.
+> This port is root on that host, and every device on the overlay can reach it until you let only DockBack in (*A remote Linux server → Let only DockBack reach the port*). Before adding the node, check from another device on the overlay and from another machine on your LAN that the connection is refused (*A remote Linux server → Check who can reach it*). No overlay, or can't limit it? Use SSH or daemon mTLS instead.
 
 This file leaves `DISTRIBUTION` out. A node set up from it works in full, except that DockBack cannot ask a registry on its behalf: before a restore there it can only say whether the image is already on that machine. Add `DISTRIBUTION: 1` to the list to have the registry asked too.
 

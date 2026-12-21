@@ -19,9 +19,11 @@ const transports = [
 // exactly what DockBack needs, which is root on that host, so the port is bound
 // to an overlay address the operator must fill in: Compose refuses the
 // placeholder, and a firewall such as UFW does not filter Docker-published ports.
+// The binding keeps the port off the LAN but not off the overlay, and the proxy
+// cannot check who connects, so the operator must also let only DockBack reach it.
 const SOCKET_PROXY_COMPOSE = `services:
   socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+    image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     restart: unless-stopped
     ports:
       - "<overlay-ip>:2375:2375"
@@ -47,6 +49,9 @@ networks:
   dback_internal:
     driver: bridge`;
 
+// The help article with the Tailscale ACL and the WireGuard rule for that step.
+const REMOTE_LINUX_GUIDE = "/docs/nodes/remote-linux";
+
 function ComposeSnippet() {
   const [copied, setCopied] = useState(false);
   const copy = () => {
@@ -69,7 +74,9 @@ function ComposeSnippet() {
           </button>
         </div>
         <pre className="max-h-56 overflow-auto rounded bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-on-surface-variant">{SOCKET_PROXY_COMPOSE}</pre>
-        <p className="mt-1 text-on-surface-variant">This port is root on that host. Replace <span className="font-mono">&lt;overlay-ip&gt;</span> with its WireGuard or Tailscale address, run <span className="font-mono">docker compose up -d</span>, and check that another machine on your LAN is refused. Then set the address to <span className="font-mono">tcp://&lt;overlay-ip&gt;:2375</span>. No overlay? Use SSH or Daemon mTLS.</p>
+        <p className="mt-1 text-on-surface-variant">This port is root on that host. Replace <span className="font-mono">&lt;overlay-ip&gt;</span> with its WireGuard or Tailscale address and run <span className="font-mono">docker compose up -d</span>.</p>
+        <p className="mt-1 text-on-surface-variant">Then let only DockBack reach the port: every other device on the overlay can reach it too. Use a Tailscale ACL or, on WireGuard, a firewall rule (<a href={REMOTE_LINUX_GUIDE} target="_blank" rel="noreferrer" className="text-docker-blue hover:underline">the steps</a>). Check that another device on the overlay and another machine on your LAN are both refused, then set the address to <span className="font-mono">tcp://&lt;overlay-ip&gt;:2375</span>.</p>
+        <p className="mt-1 text-on-surface-variant">No overlay, or can't limit it? Use SSH or Daemon mTLS.</p>
       </div>
     </details>
   );

@@ -225,6 +225,51 @@ func TestALinkWhereTheBackupHoldsADirectoryIsRemovedBeforeThatDirectory(t *testi
 	}
 }
 
+func symlinkMember(name, target string) *tar.Header {
+	return &tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target}
+}
+
+// An archive of a real folder never holds a member below one of its own links. A
+// forged one does, and with the workload's "c -> /host-folder" already in its
+// volume, "b -> c" then "b/file" wrote into the host folder through both tars.
+func TestAMemberBelowALinkTheSameArchiveMakesIsRefused(t *testing.T) {
+	for _, below := range []*tar.Header{fileMember("data/b/evil"), directoryMember("data/b/"), fileMember("data/b/deeper/evil")} {
+		target := &fakeTarget{linksByMount: map[string][]string{"/data": {"/data/c"}}}
+		guard := target.guard("/data")
+		for _, member := range []*tar.Header{directoryMember("data/"), symlinkMember("data/b", "c")} {
+			if err := guard.check(member); err != nil {
+				t.Fatalf("%s: %v", member.Name, err)
+			}
+		}
+		err := guard.check(below)
+		if err == nil || !strings.Contains(err.Error(), "a link the same archive creates") {
+			t.Errorf("%s: want the archive refused, got %v", below.Name, err)
+		}
+		if len(target.removed) != 0 {
+			t.Errorf("%s: a link the archive makes is never removed, it races tar: removed %v", below.Name, target.removed)
+		}
+	}
+}
+
+// What a real folder's archive does with links still restores: a link, a file
+// that replaces it under the same name, and members beside it.
+func TestLinksAnArchiveOfARealFolderHoldsStillRestore(t *testing.T) {
+	guard := (&fakeTarget{}).guard("/data")
+	for _, member := range []*tar.Header{
+		directoryMember("data/"),
+		symlinkMember("data/current", "releases/2"),
+		directoryMember("data/releases/"),
+		fileMember("data/releases/2"),
+		symlinkMember("data/was-a-link", "x"),
+		fileMember("data/was-a-link"),
+		fileMember("data/currently"),
+	} {
+		if err := guard.check(member); err != nil {
+			t.Fatalf("%s: %v", member.Name, err)
+		}
+	}
+}
+
 func TestALinkAboveAFileIsRemovedEvenWithoutADirectoryMember(t *testing.T) {
 	// An archive that names only files, as a filtered or incremental one may.
 	for _, memberName := range []string{"data/dir/inner/file", "./data/dir/inner/file", "/data/dir/inner/file", "data//dir/inner/file"} {

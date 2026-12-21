@@ -123,7 +123,18 @@ func (s *Server) handleTOTPStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleTOTPBegin starts enrolment: generate + stash a pending secret, return the
 // otpauth URI + secret for the authenticator app (QR rendered client-side).
+//
+// It takes a fresh password first. With the session alone, whoever held a
+// session could enrol an authenticator of their own and keep its recovery
+// codes, and from then on the owner's own password no longer signed them in
+// (hosted finding acf_f4d89381678d57e2d9d7452500461337). Enabling needs a code
+// from the secret shown here, so gating this step gates enrolment.
 func (s *Server) handleTOTPBegin(w http.ResponseWriter, r *http.Request) {
+	var body stepUpBody
+	_ = readJSON(r, &body)
+	if !s.requireFreshAuth(w, r, body) {
+		return
+	}
 	u, ok := s.currentUser(r)
 	if !ok {
 		errJSON(w, http.StatusUnauthorized, "not authenticated")

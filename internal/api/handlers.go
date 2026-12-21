@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -233,6 +234,48 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, n)
 }
 
+// A saved credential goes only to the address it was saved for.
+//
+// An edit form leaves a secret blank to keep the stored one, so the secret never
+// has to come back to the browser. Combined with an address the caller chooses,
+// that let a signed-in session, without the password, send a node's SSH key or
+// password, a destination's credentials, the Gotify token or the SMTP password
+// to a server of its own, and keep using them after the session was revoked.
+// Changing where a secret goes now takes typing the secret again.
+const (
+	errNodeSecretMoves = "enter this node's credentials again: a saved credential is only used with the address it was saved for"
+	errDestSecretMoves = "enter this destination's credentials again (%s): a saved credential is only used with the address it was saved for, and this changes %s"
+)
+
+// storedNodeSecretWouldMove reports whether an edit or a test would use the
+// node's stored credential at an address other than the one it was saved for.
+func (s *Server) storedNodeSecretWouldMove(req addNodeReq, existing *store.Node) bool {
+	if existing == nil || existing.Transport != req.Transport {
+		return false
+	}
+	if strings.TrimSpace(req.Address) == strings.TrimSpace(existing.Address) {
+		return false
+	}
+	stored := OpenNodeSecret(existing.SecretEnc, s.cfg.EncryptionKey)
+	if len(stored) == 0 {
+		return false
+	}
+	return !nodeCredentialTyped(req, dockercli.ParseSSHCreds(stored))
+}
+
+// nodeCredentialTyped reports whether the request carries the credential its
+// transport and SSH method will use, rather than leaving it to the stored one.
+// The rule resolveEditSecret applies, read from the other side. Pure.
+func nodeCredentialTyped(req addNodeReq, stored dockercli.SSHCreds) bool {
+	if req.Transport != dockercli.TransportSSH {
+		return req.Secret != ""
+	}
+	if sshAuthMethodFor(req.AuthMethod, req.Secret, req.Password, stored) == "password" {
+		return req.Password != ""
+	}
+	return req.Secret != ""
+}
+
 // handleUpdateNode edits an existing node connection (PLAN §5.4 edit action).
 // A blank secret preserves the stored credential so users needn't re-paste keys.
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
@@ -249,6 +292,10 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name == "" || req.Transport == "" || req.Address == "" {
 		errJSON(w, http.StatusBadRequest, "name, transport and address are required")
+		return
+	}
+	if s.storedNodeSecretWouldMove(req, existing) {
+		errJSON(w, http.StatusBadRequest, errNodeSecretMoves)
 		return
 	}
 	cluster, err := s.resolveNodeCluster(req.Cluster) // F104: canonicalize + register
@@ -291,6 +338,10 @@ func (s *Server) handleTestNode(w http.ResponseWriter, r *http.Request) {
 		if n, gerr := s.store.GetNode(req.ID); gerr == nil {
 			existing = n
 		}
+	}
+	if s.storedNodeSecretWouldMove(req, existing) {
+		errJSON(w, http.StatusBadRequest, errNodeSecretMoves)
+		return
 	}
 	secret := s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, existing)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -3337,6 +3388,49 @@ var secretDestKeys = map[string]bool{"password": true, "secret_key": true,
 	// behind the operator, for nothing: the edit form never needed it back.
 	"access_key": true}
 
+// destAuthorityKeys are the fields that decide where a destination's
+// credentials are sent, and whether over verified TLS.
+var destAuthorityKeys = []string{"host", "port", "url", "endpoint", "insecure"}
+
+// destPinKey is the pinned SFTP host key: stored like a secret, but a pin and
+// not a credential, and never typed in, so it is never asked for again.
+const destPinKey = "host_key"
+
+// destSecretsMoved names the stored secrets an edit would keep, and the fields
+// it changes that decide where they go. Both empty when nothing is moved:
+// every kept secret still goes where it was saved for. Pure.
+func destSecretsMoved(cur, in map[string]string) (kept, changed []string) {
+	for _, key := range destAuthorityKeys {
+		value, given := in[key]
+		if given && strings.TrimSpace(value) != strings.TrimSpace(cur[key]) {
+			changed = append(changed, key)
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	for key := range secretDestKeys {
+		keptFromStorage := cur[key] != "" && strings.TrimSpace(in[key]) == ""
+		if key != destPinKey && keptFromStorage {
+			kept = append(kept, key)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, nil
+	}
+	slices.Sort(kept)
+	return kept, changed
+}
+
+// destSecretsMovedError is the refusal for an edit that moves stored secrets.
+func destSecretsMovedError(cur, in map[string]string) error {
+	kept, changed := destSecretsMoved(cur, in)
+	if len(kept) == 0 {
+		return nil
+	}
+	return fmt.Errorf(errDestSecretMoves, strings.Join(kept, ", "), strings.Join(changed, ", "))
+}
+
 // mergeDestConfig overlays submitted fields onto the stored config, keeping the
 // stored secret whenever a secret field is left blank — so the credential never
 // has to leave the server to edit a destination.
@@ -3416,6 +3510,10 @@ func (s *Server) handleUpdateDestination(w http.ResponseWriter, r *http.Request)
 		errJSON(w, http.StatusInternalServerError, "could not read destination")
 		return
 	}
+	if err := destSecretsMovedError(cur, req.Config); err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	merged := mergeDestConfig(cur, req.Config)
 	normalizeSealManifests(merged) // F78
 	normalizeDestMbps(merged)      // F76
@@ -3463,6 +3561,10 @@ func (s *Server) handleTestDestinationByID(w http.ResponseWriter, r *http.Reques
 	cur, err := s.decryptDestConfig(d)
 	if err != nil {
 		errJSON(w, http.StatusInternalServerError, "could not read destination")
+		return
+	}
+	if err := destSecretsMovedError(cur, req.Config); err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	merged := mergeDestConfig(cur, req.Config)

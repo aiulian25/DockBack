@@ -111,11 +111,19 @@ var openToEveryone = map[string]string{
 // which takes a backup's log as a file for one: that leaves a token with less than
 // the documentation says, and never with more.
 var readScopeNeverGets = map[string]string{
-	"/api/app-backup/download":       "the app's own backup, which holds every secret",
-	"/api/backups/{id}/download":     "a decrypted archive",
-	"/api/backups/{id}/extract":      "one file out of a decrypted archive",
-	"/api/security/tokens":           "tokens are listed for a session only",
-	"/api/backups/{id}/log/download": "a backup's log as a file; the log itself is read at /api/backups/{id}/log",
+	"/api/app-backup/download":   "the app's own backup, which holds every secret",
+	"/api/backups/{id}/download": "a decrypted archive",
+	"/api/backups/{id}/extract":  "one file out of a decrypted archive",
+	"/api/security/tokens":       "tokens are listed for a session only",
+	// Logs hold the restored container's own output in full, credentials included
+	// (hosted finding acf_3acac6793e495fb3a358cec9cf66b454).
+	"/api/backups/{id}/log":          "a run's log, which holds a failed restore's container output in full",
+	"/api/backups/{id}/log/download": "the same log as a file",
+	"/api/logs/stream":               "the live log stream, which carries those lines as they are written",
+	"/api/ops-log/{source}":          "the activity logs",
+	// A remote listing spends a connection and a walk of whatever the server
+	// returns (hosted finding acf_3426d59a7c5835e798864abb935ff85e).
+	"/api/app-backup/destinations/{id}/backups": "a listing DockBack fetches from a remote destination",
 }
 
 // aboutTheSessionItself are the routes that answer for the caller's own session. A

@@ -12,6 +12,7 @@ import StackRestore from "./StackRestore";
 // what reaches the wire, because that request is the only thing that matters.
 
 const NODE = "n1";
+const OTHER_NODE = "n2";
 const PROJECT = "blog";
 const RESTORE_PATH = `/api/nodes/${NODE}/stacks/${PROJECT}/restore`;
 const PLAN_DEBOUNCE_MS = 300;
@@ -55,7 +56,7 @@ async function serveFakeApi(path: string, init?: RequestInit): Promise<Response>
     restoreRequests.push({ params: url.searchParams, body: JSON.parse(String(init?.body ?? "{}")) });
     return restoreReplies.shift() ?? reply(202, { status: "started" });
   }
-  if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true }]);
+  if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true }, { id: OTHER_NODE, name: "other-node", reachable: true }]);
   if (url.pathname === `/api/nodes/${NODE}/containers`) return reply(200, { containers: [], stacks: [] });
   if (url.pathname.endsWith("/restore-plan")) return reply(200, TWO_SERVICE_PLAN);
   if (url.pathname.endsWith("/restore-defaults")) return reply(200, {});
@@ -108,6 +109,7 @@ function buttonLabelled(label: string): HTMLButtonElement {
 }
 
 const restoreButton = () => buttonLabelled("Restore stack");
+const rebuildBox = () => [...holder.querySelectorAll("label")].find((label) => label.textContent?.includes("Reconstruct stack folder on host"))?.querySelector("input");
 const passwordField = () => holder.querySelector<HTMLInputElement>('input[type="password"]');
 
 function sourcePicker(): HTMLSelectElement {
@@ -314,6 +316,40 @@ describe("StackRestore submits what the operator reviewed", () => {
       await clickAndSettle(restoreButton());
 
       expect(restoreRequests[0].params.get("source")).toBe(NAS_COPY);
+    });
+  });
+
+  // A cross-host restore left Wiki.js without its compose file and .env: the
+  // backup held both, and the box that writes them back was off by default.
+  describe("rebuilding the stack folder", () => {
+    it("is on for a restore to another machine", async () => {
+      writeStackRestoreSeed({ nodeID: NODE, project: PROJECT, targetNode: OTHER_NODE });
+      await openPage();
+      expect(rebuildBox()?.checked).toBe(true);
+
+      await clickAndSettle(restoreButton());
+
+      expect(restoreRequests[0].params.get("target_node")).toBe(OTHER_NODE);
+      expect(restoreRequests[0].params.get("reconstruct_host")).toBe("true");
+    });
+
+    it("is off for a restore in place", async () => {
+      await openPage();
+      expect(rebuildBox()?.checked).toBe(false);
+
+      await clickAndSettle(restoreButton());
+
+      expect(restoreRequests[0].params.has("reconstruct_host")).toBe(false);
+    });
+
+    it("stays off on another machine when the operator unticks it", async () => {
+      writeStackRestoreSeed({ nodeID: NODE, project: PROJECT, targetNode: OTHER_NODE });
+      await openPage();
+      await clickAndSettle(rebuildBox() as HTMLInputElement);
+
+      await clickAndSettle(restoreButton());
+
+      expect(restoreRequests[0].params.has("reconstruct_host")).toBe(false);
     });
   });
 });

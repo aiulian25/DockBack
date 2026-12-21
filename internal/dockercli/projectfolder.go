@@ -173,9 +173,10 @@ func (a *abortingWriter) Write(p []byte) (int, error) {
 // keeps each entry's owner and mode. BusyBox tar's own -k gives up at the first
 // file that exists, so it cannot do this. It prints how many files were already
 // there and kept.
-const projectRestoreScript = `target="$1"; staging="$2"
+const projectRestoreScript = `target="$1"; staging="$2"; owner="$3"
 rm -rf "$staging" && mkdir -p "$staging" || exit 1
 tar -xf - -C "$staging" || { rm -rf "$staging"; exit 1; }
+[ -z "$owner" ] || chown -R "$owner" "$staging" || { rm -rf "$staging"; exit 1; }
 kept=$(cd "$staging" && find . ! -type d | while IFS= read -r f; do [ -e "$target/$f" ] && echo x; done | wc -l)
 for e in "$staging"/* "$staging"/.[!.]* "$staging"/..?*; do
   [ -e "$e" ] || [ -L "$e" ] || continue
@@ -185,12 +186,17 @@ rm -rf "$staging"
 echo "kept=$kept"`
 
 // RestoreProjectFolder extracts a captured project folder into dir, writing only
-// what is missing: an existing file is the operator's and is never replaced. It
-// returns how many existing files were kept as they were.
-func RestoreProjectFolder(ctx context.Context, c *client.Client, dir string, archive io.Reader) (int, error) {
+// what is missing: an existing file is the operator's and is never replaced. The
+// files it adds belong to owner, the folder's owner on this machine, when one is
+// given: the numbers they carried on the source machine can name someone else
+// here. It returns how many existing files were kept as they were.
+func RestoreProjectFolder(ctx context.Context, c *client.Client, dir, owner string, archive io.Reader) (int, error) {
 	parent, base, err := validateHostStackDir(dir)
 	if err != nil {
 		return 0, err
+	}
+	if owner != "" && !ownerRe.MatchString(owner) {
+		return 0, fmt.Errorf("refusing to give the project folder's files to %q: not a uid:gid", owner)
 	}
 	ctx, cancel := context.WithTimeout(ctx, projectSidecarTimeout)
 	defer cancel()
@@ -209,7 +215,7 @@ func RestoreProjectFolder(ctx context.Context, c *client.Client, dir string, arc
 	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		return 0, fmt.Errorf("project restore sidecar start: %w", err)
 	}
-	out, err := ExecStdinCapture(ctx, c, created.ID, []string{"sh", "-c", projectRestoreScript, "sh", hostReconstructMount, projectStagingDir}, archive)
+	out, err := ExecStdinCapture(ctx, c, created.ID, []string{"sh", "-c", projectRestoreScript, "sh", hostReconstructMount, projectStagingDir, owner}, archive)
 	if err != nil {
 		return 0, fmt.Errorf("extracting the project folder into %s: %w", dir, err)
 	}

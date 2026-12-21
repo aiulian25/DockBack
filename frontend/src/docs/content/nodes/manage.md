@@ -6,7 +6,7 @@ Every Add/Edit Node form has a **Test Connection** button. It performs a real re
 
 ## Editing a node
 
-Open the node and choose **Edit**. You can change the name, cluster, transport, and address. For SSH/mTLS nodes, **leave the credential fields blank to keep what's stored** — only fill them to replace the key/bundle/passphrase.
+Open the node and choose **Edit**. You can change the name, cluster, transport, and address. For SSH/mTLS nodes, **leave the credential fields blank to keep what's stored** — only fill them to replace the key/bundle/passphrase. Changing the **address** takes the credential again: a stored one is only used with the address it was saved for.
 
 The **Cluster** field is a picker over your existing clusters; typing a name that doesn't exist yet offers to create it. See **Clusters — grouping your servers** for what a cluster does and how backup policy inherits through it.
 

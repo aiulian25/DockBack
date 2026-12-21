@@ -136,8 +136,22 @@ func Probe(ctx context.Context, b Backend) error {
 	if err != nil {
 		return fmt.Errorf("read-back failed: %w", err)
 	}
-	got, _ := io.ReadAll(rc)
+	// The destination decides what it sends back. Reading it whole let one that
+	// answered a 14-byte marker with an endless stream fill DockBack's memory, and
+	// one that stopped answering hold the test for as long as it liked: an SFTP
+	// download outlives its call and its request. One byte more than the marker
+	// tells a match from anything else, and the stream is closed when the request
+	// ends, which unblocks a read the server is holding.
+	stopWatching := context.AfterFunc(ctx, func() { rc.Close() })
+	got, readErr := io.ReadAll(io.LimitReader(rc, int64(len(payload))+1))
+	stopWatching()
 	rc.Close()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("read-back failed: %w", err)
+	}
+	if readErr != nil {
+		return fmt.Errorf("read-back failed: %w", readErr)
+	}
 	if !bytes.Equal(got, payload) {
 		return fmt.Errorf("read-back mismatch")
 	}

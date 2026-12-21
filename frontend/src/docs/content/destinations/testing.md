@@ -44,7 +44,7 @@ Because the forecast trends *measured* usage, it already accounts for retention 
 
 ## Editing a destination
 
-Use **Edit** on a destination card to change its URL, path, username or password in place — no need to remove and re-add it. For example, point a Nextcloud destination at a new URL, or rotate a password. **Secret fields (password, secret key) show blank — leave them blank to keep the stored secret**, or type a new value to change it. The stored secret is never sent back to your browser. **Test Connection** in the edit dialog verifies the change (reusing the saved secret if you left it blank) before you save.
+Use **Edit** on a destination card to change its URL, path, username or password in place — no need to remove and re-add it. For example, point a Nextcloud destination at a new URL, or rotate a password. **Secret fields (password, secret key) show blank — leave them blank to keep the stored secret**, or type a new value to change it. **Changing where it goes** (the host, port, URL or endpoint, or turning off the TLS certificate check) **takes the secrets again**: a stored secret is only sent to the server it was saved for, so nobody signed in to DockBack can point it at a server of their own. The stored secret is never sent back to your browser. **Test Connection** in the edit dialog verifies the change (reusing the saved secret if you left it blank) before you save.
 
 ## After it's added
 

@@ -1243,6 +1243,22 @@ func TarVolumesFrom(ctx context.Context, c *client.Client, targetID string, path
 	return TarVolumesExcluding(ctx, c, targetID, paths, nil)
 }
 
+// ErrMountReadsAsOption refuses a mount whose destination tar would read as an
+// option.
+//
+// A capture names each mount to tar by its destination, without the leading
+// slash. A container defines its own destinations, so one mounted at /-C made
+// tar change directory and archive another folder's files under the next
+// mount's name. DockBack's own archive then carried them, authenticated, and a
+// restore wrote them into that mount, a read-only host bind included.
+var ErrMountReadsAsOption = errors.New("this mount's destination would be read by tar as an option, so it is never captured")
+
+// MemberReadsAsOption reports whether a mount destination, named to tar as a
+// member the way a capture names it, begins like an option. Pure.
+func MemberReadsAsOption(destination string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(destination, "/"), "-")
+}
+
 // tarWithExcludes builds a tar invocation that leaves sub-paths out, and FALLS
 // BACK to a full capture when the sidecar's tar does not understand --exclude.
 //
@@ -1296,6 +1312,11 @@ func tarWithExcludes(paths, excludes []string) []string {
 func TarVolumesExcluding(ctx context.Context, c *client.Client, targetID string, paths, excludes []string) (io.ReadCloser, error) {
 	if len(paths) == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	for _, p := range paths {
+		if MemberReadsAsOption(p) {
+			return nil, fmt.Errorf("%w: %s", ErrMountReadsAsOption, p)
+		}
 	}
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err

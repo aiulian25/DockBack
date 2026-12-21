@@ -4,7 +4,7 @@ Add a second factor to the admin login: a time-based one-time code (TOTP) from a
 
 ## Enable it
 
-1. **Settings → Two-Factor Authentication → Enable 2FA.**
+1. **Settings → Two-Factor Authentication → Enable 2FA**, and confirm your password.
 2. Scan the QR code with an authenticator app — Google Authenticator, Microsoft Authenticator, Aegis, 1Password, Bitwarden, etc. (or type the manual key).
 3. Enter the current 6-digit code to confirm and activate.
 4. **Save your recovery codes.** Ten one-time codes are shown **once** — store them somewhere safe (password manager). Each works a single time if you lose your authenticator.
@@ -45,7 +45,8 @@ Being signed in lets you look around and run backups. A few actions ask you to c
 - **Choosing what runs against your data:** changing the volume sidecar image, and re-pinning it on a server.
 - **Taking ransomware protection off:** clearing a container's hold, and switching the tripwire off.
 - **Taking protection off a restore:** switching off "ask for the password before restoring" for a container, or removing the mark (critical database, write-only required) that turned it on.
-- **Reading or replacing secrets and data:** revealing or rotating the encryption key, downloading a decrypted backup, creating an API token, adding a passkey, changing the sign-in policy, restoring DockBack itself, and restoring a protected container or a whole server.
+- **Reading or replacing secrets and data:** revealing or rotating the encryption key, downloading a decrypted backup, creating an API token, changing the sign-in policy, restoring DockBack itself, and restoring a protected container or a whole server.
+- **Changing how you sign in:** turning on 2FA, adding a passkey, and removing one. A copied session could otherwise enrol an authenticator of its own, take its recovery codes and remove your passkeys, so that your own password would no longer let you in.
 
 ## Locked out (no app, no recovery codes)
 

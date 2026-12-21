@@ -59,10 +59,12 @@ services:
 
   # DockBack itself: non-root, read-only rootfs, no host socket.
   dockback:
-    # `latest` moves with every release. To run one release you have verified, or
-    # to go back to one, set DOCKBACK_IMAGE in .env to its digest (README, "Verify
-    # a release, pin it, and roll back").
-    image: ${DOCKBACK_IMAGE:-ghcr.io/aiulian25/dockback:latest}
+    # One release, named by its digest: a tag that moved, or an image swapped in
+    # the registry, is refused instead of run. The digest is the one DockBack's
+    # release workflow signed, and each release moves this line forward, so
+    # `git pull` is how you upgrade. To run another release, or `latest`, set
+    # DOCKBACK_IMAGE in .env (README, "Verify a release, pin it, and roll back").
+    image: ${DOCKBACK_IMAGE:-ghcr.io/aiulian25/dockback:v2.38.0@sha256:89159ea78ac7cafd112039031fe8e875aa9e3e1f3f003647089057e712275c49}
     container_name: DockBack
     restart: always
     depends_on:

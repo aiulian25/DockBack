@@ -9,10 +9,12 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/smtp"
 	"net/url"
@@ -343,8 +345,21 @@ func New(load func() (Config, error), log func(level, msg string)) *Dispatcher {
 	// Resolved at dial time, not here: this Dispatcher is built once at boot and
 	// outlives every live allow-list change made in Settings (F39).
 	tr.DialContext = egress.GuardDialDefault(tr.DialContext)
-	return &Dispatcher{Load: load, Log: log, hc: &http.Client{Timeout: 15 * time.Second, Transport: tr}}
+	tr.Proxy = egress.GuardProxy(tr.Proxy)
+	return &Dispatcher{Load: load, Log: log, hc: &http.Client{Timeout: 15 * time.Second, Transport: tr, CheckRedirect: refuseRedirect}}
 }
+
+// ErrRedirectRefused is what a notification service that answers with a
+// redirect gets.
+//
+// The service is outside DockBack's trust, and Go replays a POST on a 307 or a
+// 308 at whatever address it names. With the shipped empty egress allow-list
+// the dial guard lets every host through, so a Gotify server or a webhook could
+// send DockBack's own request to socket-proxy:2375/containers/<name>/stop. The
+// address the operator configured is the only one a notification goes to.
+var ErrRedirectRefused = errors.New("the service answered with a redirect, which DockBack does not follow; set its final address instead")
+
+func refuseRedirect(*http.Request, []*http.Request) error { return ErrRedirectRefused }
 
 func (d *Dispatcher) logf(level, format string, a ...any) {
 	if d == nil || d.Log == nil {
@@ -514,13 +529,13 @@ func (d *Dispatcher) sendGotify(g GotifyConfig, title, message string, priority 
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return withoutURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Gotify-Key", g.Token)
 	resp, err := d.hc.Do(req)
 	if err != nil {
-		return err
+		return withoutURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
@@ -620,7 +635,74 @@ func (d *Dispatcher) sendEmail(e EmailConfig, sev Severity, title, message strin
 	}
 	to := splitAddrs(e.To)
 	msg := buildMessage(e.From, to, sev.subjectPrefix()+title, message)
-	return smtp.SendMail(addr, auth, e.From, to, msg)
+	conn, err := egress.DialTimeout("tcp", addr, smtpTimeout)
+	if err != nil {
+		return err
+	}
+	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+	return sendMailOver(conn, e.Host, auth, e.From, to, msg)
+}
+
+// smtpTimeout bounds one email, from the dial to QUIT.
+const smtpTimeout = 60 * time.Second
+
+// sendMailOver is smtp.SendMail on a connection the egress guard made.
+// smtp.SendMail dials for itself, and its dial resolved the mail server's name
+// after the guard had approved only the name. Same steps in the same order: no
+// line breaks in an address, STARTTLS when offered before any credential is
+// sent, AUTH only when the server offers it.
+func sendMailOver(conn net.Conn, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
+	for _, address := range append([]string{from}, to...) {
+		if strings.ContainsAny(address, "\r\n") {
+			conn.Close()
+			return errors.New("smtp: an address contains a line break")
+		}
+	}
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer client.Close()
+	if offered, _ := client.Extension("STARTTLS"); offered {
+		if err := client.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return err
+		}
+	}
+	if err := authenticate(client, auth); err != nil {
+		return err
+	}
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	for _, recipient := range to {
+		if err := client.Rcpt(recipient); err != nil {
+			return err
+		}
+	}
+	body, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := body.Write(msg); err != nil {
+		return err
+	}
+	if err := body.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
+}
+
+// authenticate signs in when there are credentials, and refuses a server that
+// offers no AUTH rather than sending the mail unauthenticated.
+func authenticate(client *smtp.Client, auth smtp.Auth) error {
+	if auth == nil {
+		return nil
+	}
+	if offered, _ := client.Extension("AUTH"); !offered {
+		return errors.New("smtp: server doesn't support AUTH")
+	}
+	return client.Auth(auth)
 }
 
 func splitAddrs(s string) []string {

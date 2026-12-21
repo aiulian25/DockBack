@@ -269,8 +269,35 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// DBDataDir returns the conventional data directory for a database engine,
-// which is wiped before a dump-based restore.
+// postgresDataEnv names the variable the official PostgreSQL image keeps its data
+// directory in. From PostgreSQL 18 it is /var/lib/postgresql/<major>/docker, under
+// a mount of /var/lib/postgresql, no longer /var/lib/postgresql/data.
+const postgresDataEnv = "PGDATA"
+
+// DatabaseDataDir is where this database container keeps its data: for PostgreSQL
+// the PGDATA its environment names, and otherwise, or without one, the engine's
+// conventional location. A dump-based restore wipes it, and neither a capture nor
+// a restore may copy raw files into or out of it, so it has to be the real one: on
+// PostgreSQL 18 the conventional path does not exist, and raw files of a live
+// cluster were written over a freshly imported one.
+func DatabaseDataDir(engine string, env []string) string {
+	if engine != "postgres" {
+		return DBDataDir(engine)
+	}
+	declared := ""
+	for _, entry := range env {
+		if name, value, ok := strings.Cut(entry, "="); ok && name == postgresDataEnv {
+			declared = value
+		}
+	}
+	if !path.IsAbs(declared) {
+		return DBDataDir(engine)
+	}
+	return path.Clean(declared)
+}
+
+// DBDataDir returns the conventional data directory for a database engine. Use
+// DatabaseDataDir when the container's environment is at hand.
 func DBDataDir(engine string) string {
 	switch engine {
 	case "mysql":

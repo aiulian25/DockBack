@@ -15,7 +15,7 @@ DockBack reads each service's backups from the **source node's catalog** and rec
 
 Two options in the stack-restore / per-backup dialog are especially useful when the target is a fresh machine:
 
-- **Reconstruct stack folder on host** — rebuild the project's on-host directory and drop the reconstructed `docker-compose.yml` back into place (see *Disaster recovery*).
+- **Reconstruct stack folder on host** — rebuild the project's on-host directory and put your own compose file, `.env` and the project's other files back into it, owned by the user id the backup recorded; if your user id differs on the new machine, see *Disaster recovery* for the one `chown` that fixes it. It is ticked for you when the target is another machine (see *Disaster recovery*).
 - **Remap machine IP** — rewrite the old host's IP to the new host's IP in the recreated config, so a service pinned to the old address doesn't fail to bind.
 - **Remap stack paths** — move every service's bind-mount folders, the reconstructed compose file, and the stack folder from the old machine's base directory (e.g. `/opt/docker`) to this machine's (e.g. `/opt/stacks`), so the stack lands where your other stacks live instead of recreating the old layout (see *Disaster recovery*).
 

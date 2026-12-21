@@ -149,30 +149,88 @@ func (s *SFTP) sshDial() (*ssh.Client, error) {
 	if s.pass != "" {
 		auth = append(auth, ssh.Password(s.pass))
 	}
-	conn, err := ssh.Dial("tcp", s.addr, &ssh.ClientConfig{
+	// Through the egress guard, which resolves the name and dials only an
+	// address the allow-list allows; ssh.Dial would resolve it on its own.
+	tcpConn, err := egress.DialTimeout("tcp", s.addr, sftpDialTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("sftp connect %s: %w", s.addr, err)
+	}
+	_ = tcpConn.SetDeadline(time.Now().Add(sftpDialTimeout))
+	sshConn, channels, requests, err := ssh.NewClientConn(tcpConn, s.addr, &ssh.ClientConfig{
 		User:            s.user,
 		Auth:            auth,
 		HostKeyCallback: s.hostKeyCallback(),
 		Timeout:         sftpDialTimeout,
 	})
 	if err != nil {
+		tcpConn.Close()
 		return nil, fmt.Errorf("sftp connect %s: %w", s.addr, err)
 	}
+	_ = tcpConn.SetDeadline(time.Time{})
+	conn := ssh.NewClient(sshConn, channels, requests)
 	return conn, nil
 }
 
-// session dials one SSH+SFTP session for one operation.
-func (s *SFTP) session() (*sftp.Client, func(), error) {
+// session opens an SFTP client that is closed when ctx ends.
+//
+// runCtx stops waiting when the caller's context ends, but the work it ran went
+// on: a server that stopped answering kept the goroutine, the SSH connection
+// and its socket for as long as it liked, and a caller that asked again opened
+// another. Closing the connection unblocks that work at once. Get is the one
+// operation whose stream outlives its call, so it passes a context that does
+// not end.
+func (s *SFTP) session(ctx context.Context) (*sftp.Client, func(), error) {
+	cli, _, cleanup, err := s.sessionReading(ctx, 0)
+	return cli, cleanup, err
+}
+
+// sessionReading is session with what is read from the server capped at
+// readLimit bytes, when readLimit is above zero. The capped reader says whether
+// the cap was what broke the session: the client reports only a lost connection.
+func (s *SFTP) sessionReading(ctx context.Context, readLimit int64) (*sftp.Client, *cappedReader, func(), error) {
 	conn, err := s.sshDial()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	cli, err := sftp.NewClient(conn)
+	var closeOnce sync.Once
+	closeConn := func() { closeOnce.Do(func() { conn.Close() }) }
+	stopWatching := context.AfterFunc(ctx, closeConn)
+	fail := func(err error) (*sftp.Client, *cappedReader, func(), error) {
+		stopWatching()
+		closeConn()
+		return nil, nil, nil, fmt.Errorf("sftp subsystem: %w", err)
+	}
+	channel, err := conn.NewSession()
 	if err != nil {
-		conn.Close()
-		return nil, nil, fmt.Errorf("sftp subsystem: %w", err)
+		return fail(err)
 	}
-	return cli, func() { cli.Close(); conn.Close() }, nil
+	if err := channel.RequestSubsystem("sftp"); err != nil {
+		return fail(err)
+	}
+	toServer, err := channel.StdinPipe()
+	if err != nil {
+		return fail(err)
+	}
+	fromServer, err := channel.StdoutPipe()
+	if err != nil {
+		return fail(err)
+	}
+	var reader io.Reader = fromServer
+	var capped *cappedReader
+	if readLimit > 0 {
+		capped = &cappedReader{reader: fromServer, left: readLimit}
+		reader = capped
+	}
+	cli, err := sftp.NewClientPipe(reader, toServer)
+	if err != nil {
+		return fail(err)
+	}
+	cleanup := func() {
+		stopWatching()
+		cli.Close()
+		closeConn()
+	}
+	return cli, capped, cleanup, nil
 }
 
 // full confines a key under the base directory (validateKey already rejected
@@ -191,11 +249,11 @@ func (s *SFTP) Put(ctx context.Context, key string, r io.Reader) (int64, error) 
 	if err := validateKey(key); err != nil {
 		return 0, err
 	}
-	return runCtx(ctx, func() (int64, error) { return s.put(key, r) })
+	return runCtx(ctx, func() (int64, error) { return s.put(ctx, key, r) })
 }
 
-func (s *SFTP) put(key string, r io.Reader) (int64, error) {
-	cli, cleanup, err := s.session()
+func (s *SFTP) put(ctx context.Context, key string, r io.Reader) (int64, error) {
+	cli, cleanup, err := s.session(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -240,7 +298,7 @@ func (s *SFTP) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 }
 
 func (s *SFTP) get(key string) (io.ReadCloser, error) {
-	cli, cleanup, err := s.session()
+	cli, cleanup, err := s.session(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +328,7 @@ func (s *SFTP) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	_, err := runCtx(ctx, func() (struct{}, error) {
-		cli, cleanup, err := s.session()
+		cli, cleanup, err := s.session(ctx)
 		if err != nil {
 			return struct{}{}, err
 		}
@@ -316,7 +374,7 @@ func (s *SFTP) LockUntil(ctx context.Context, key string, _ time.Time) error {
 		return err
 	}
 	_, err := runCtx(ctx, func() (struct{}, error) {
-		cli, cleanup, err := s.session()
+		cli, cleanup, err := s.session(ctx)
 		if err != nil {
 			return struct{}{}, err
 		}
@@ -369,7 +427,7 @@ func (s *SFTP) Stat(ctx context.Context, key string) (int64, bool, error) {
 		exists bool
 	}
 	r, err := runCtx(ctx, func() (sr, error) {
-		cli, cleanup, err := s.session()
+		cli, cleanup, err := s.session(ctx)
 		if err != nil {
 			return sr{}, err
 		}
@@ -393,21 +451,28 @@ func (s *SFTP) Stat(ctx context.Context, key string) (int64, bool, error) {
 // the uniform Lister contract adopt/backfill rely on (F20/F51).
 func (s *SFTP) List(ctx context.Context, prefix string) ([]string, error) {
 	return runCtx(ctx, func() ([]string, error) {
-		cli, cleanup, err := s.session()
+		cli, capped, cleanup, err := s.sessionReading(ctx, maxListingResponseBytes)
 		if err != nil {
 			return nil, err
 		}
 		defer cleanup()
 		out := []string{}
+		var budget listingBudget
 		queue := []string{strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/")}
 		for len(queue) > 0 {
 			rel := queue[0]
 			queue = queue[1:]
-			des, derr := cli.ReadDir(s.full(rel))
+			des, derr := cli.ReadDirContext(ctx, s.full(rel))
+			if err := sftpListingBroken(ctx, capped, derr); err != nil {
+				return nil, err
+			}
 			if derr != nil {
 				continue // missing/inaccessible dir → skip (empty for the start prefix)
 			}
 			for _, de := range des {
+				if err := budget.take(); err != nil {
+					return nil, err
+				}
 				child := de.Name()
 				if rel != "" {
 					child = rel + "/" + de.Name()
@@ -421,6 +486,22 @@ func (s *SFTP) List(ctx context.Context, prefix string) ([]string, error) {
 		}
 		return out, nil
 	})
+}
+
+// sftpListingBroken tells a listing that cannot go on from a folder that is
+// missing or unreadable, which is skipped. Skipping a lost connection too would
+// return what was listed so far as if it were everything.
+func sftpListingBroken(ctx context.Context, capped *cappedReader, err error) error {
+	if capped.exceeded {
+		return fmt.Errorf("%w: more than %d MiB from the server", ErrListingTooLong, maxListingResponseBytes>>20)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+		return err
+	}
+	return nil
 }
 
 // FreeBytes / TotalBytes report the remote filesystem's space via the SFTP
@@ -438,7 +519,7 @@ func (s *SFTP) TotalBytes(ctx context.Context) (uint64, error) {
 func (s *SFTP) statVFS(ctx context.Context) (free, total uint64, err error) {
 	type vfs struct{ free, total uint64 }
 	r, err := runCtx(ctx, func() (vfs, error) {
-		cli, cleanup, err := s.session()
+		cli, cleanup, err := s.session(ctx)
 		if err != nil {
 			return vfs{}, err
 		}
@@ -459,7 +540,7 @@ func (s *SFTP) statVFS(ctx context.Context) (free, total uint64, err error) {
 // Ping verifies dial+auth+subsystem (and, implicitly, the host-key pin).
 func (s *SFTP) Ping(ctx context.Context) error {
 	_, err := runCtx(ctx, func() (struct{}, error) {
-		_, cleanup, err := s.session()
+		_, cleanup, err := s.session(ctx)
 		if err != nil {
 			return struct{}{}, err
 		}

@@ -1,6 +1,6 @@
 // Passkeys: sign in with the device's own lock (fingerprint, face, PIN) instead
-// of the password and code. Adding one needs a fresh password (and code); the
-// passkey names itself after the password manager that keeps it.
+// of the password and code. Adding or removing one needs a fresh password (and
+// code); the passkey names itself after the password manager that keeps it.
 import { useEffect, useState } from "react";
 import { KeyRound, Loader2, Pencil, Trash2 } from "lucide-react";
 import { api, Passkey, PasskeyStatus, StepUpError } from "../api";
@@ -21,16 +21,24 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Passkey; onChanged: () =>
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(passkey.name);
   const [err, setErr] = useState("");
+  const [stepUp, setStepUp] = useState<{ totp: boolean; err: string } | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const rename = async () => {
     setErr("");
     try { await api.renamePasskey(passkey.id, name.trim()); setEditing(false); onChanged(); }
     catch (e) { setErr((e as Error).message); }
   };
-  const remove = async () => {
-    if (!window.confirm(`Remove ${passkey.name}? You can still sign in with your password.`)) return;
-    try { await api.removePasskey(passkey.id); onChanged(); }
-    catch (e) { setErr((e as Error).message); }
+  // Removing asks for the password first; the prompt retries with it.
+  const remove = async (password?: string, code?: string) => {
+    const asked = password !== undefined;
+    if (!asked && !window.confirm(`Remove ${passkey.name}? You can still sign in with your password.`)) return;
+    setErr(""); setBusy(true);
+    try { await api.removePasskey(passkey.id, asked ? { password, code } : {}); setStepUp(null); onChanged(); }
+    catch (e) {
+      if (e instanceof StepUpError) setStepUp({ totp: e.totp_required, err: asked ? e.message : "" });
+      else setErr((e as Error).message);
+    } finally { setBusy(false); }
   };
 
   return (
@@ -58,8 +66,13 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Passkey; onChanged: () =>
           </div>
           <div className="flex shrink-0 gap-1">
             <Button variant="ghost" title="Rename" aria-label={`Rename ${passkey.name}`} onClick={() => setEditing(true)}><Pencil size={14} /></Button>
-            <Button variant="ghost" title="Remove" aria-label={`Remove ${passkey.name}`} onClick={remove}><Trash2 size={14} /></Button>
+            <Button variant="ghost" title="Remove" aria-label={`Remove ${passkey.name}`} disabled={busy} onClick={() => remove()}><Trash2 size={14} /></Button>
           </div>
+        </div>
+      )}
+      {stepUp && (
+        <div className="mt-2">
+          <StepUpPrompt totp={stepUp.totp} busy={busy} error={stepUp.err} confirmLabel="Confirm removal" onConfirm={(p, c) => remove(p, c)} />
         </div>
       )}
       {err && <p role="alert" className="mt-1 text-xs text-error">{err}</p>}

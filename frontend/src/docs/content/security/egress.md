@@ -52,7 +52,7 @@ Set `DOCKBACK_EGRESS_ALLOW` to a comma-separated list of permitted hosts. **Leav
 ```env
 # Allow only these outbound hosts. Empty = unrestricted (default).
 # This is the BOOT DEFAULT — the in-app "Egress allow-list" setting overrides it.
-DOCKBACK_EGRESS_ALLOW=s3.us-west-002.backblazeb2.com,*.my-nextcloud.example,nas.lan,gotify.lan
+DOCKBACK_EGRESS_ALLOW=s3.us-west-002.backblazeb2.com,*.my-nextcloud.example,nas.lan,gotify.lan,10.168.1.0/24
 ```
 
 Each entry may be:
@@ -66,12 +66,27 @@ Each entry may be:
 
 Matching is case-insensitive and ignores the port. A pasted URL or `host:port` is tolerated — only the host part is used.
 
+### A name reaches public addresses only, unless you list the network
+
+A name on the list is allowed for whatever **public** address it resolves to. To reach an **internal** address by name, list that address or its network as well:
+
+- loopback (`127.0.0.0/8`, `::1`)
+- link-local, including a cloud's metadata service at `169.254.169.254`
+- private (the three RFC 1918 ranges, such as `10.0.0.0/8`, and `fc00::/7`)
+- carrier-grade NAT (`100.64.0.0/10`, which Tailscale uses)
+
+So `nas.lan` alone is not enough for a NAS at `10.168.1.20`; add `10.168.1.0/24` (or the single address) next to it, as in the example above.
+
+Without this, any name the list allowed, and any name under an allowed `*.domain`, could be pointed by its DNS at DockBack's own machine or its network, and DockBack would connect there. DockBack now resolves the name itself and connects only to an address the list allows. In **audit mode** a refused address is recorded under its IP, so you can see which network to add.
+
 ## What it protects
 
 When the allow-list is set, the policy is enforced in two places:
 
 1. **When you add or test a destination** (and when notifications send) — you get an immediate, clear error (`egress denied: "host" is not in the egress allow-list`) instead of a silent failure mid-backup.
-2. **At the actual TCP dial** for every storage and notification connection — so an HTTP redirect or a DNS rebind to a host that is *not* on the list is also refused, not just the host you typed.
+2. **At the actual TCP dial** for every storage and notification connection (S3, WebDAV, SFTP, SMB, email, Gotify, webhooks and heartbeats) — so an HTTP redirect or a DNS rebind to a host that is *not* on the list is also refused, not just the host you typed. The name is resolved here and only an address the list allows is dialed (above).
+
+Through an HTTP proxy (`HTTPS_PROXY`), DockBack connects only to the proxy, so the proxy must be on the list, and each request's own host is checked against the list before it is handed to the proxy. The proxy resolves that host, so behind a proxy the check is by name.
 
 The **Local** destination makes no outbound connection and is always available regardless of the allow-list.
 

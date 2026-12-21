@@ -225,7 +225,7 @@ func recordedFolderOwner(man *Manifest) string {
 // restoreProjectFolder puts the captured project folder back into dir, filling
 // in only what is missing. Best-effort and logged: the containers and their data
 // are back either way.
-func (e *Engine) restoreProjectFolder(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, source, logID, dir string) error {
+func (e *Engine) restoreProjectFolder(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, source, logID, dir, owner string) error {
 	if man == nil || man.ProjectFolder == nil || man.ProjectFolder.Entries == 0 {
 		return nil
 	}
@@ -237,7 +237,7 @@ func (e *Engine) restoreProjectFolder(ctx context.Context, cli *client.Client, b
 		}
 		found = true
 		var rerr error
-		kept, rerr = dockercli.RestoreProjectFolder(ctx, cli, dir, tr)
+		kept, rerr = dockercli.RestoreProjectFolder(ctx, cli, dir, owner, tr)
 		return false, rerr
 	})
 	switch {

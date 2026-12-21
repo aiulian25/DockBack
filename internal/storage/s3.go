@@ -60,6 +60,7 @@ func NewS3(cfg map[string]string) (*S3, error) {
 	// minio keeps its sane HTTP/2, keep-alive and timeout defaults.
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = egress.Default().GuardDial(tr.DialContext)
+	tr.Proxy = egress.GuardProxy(tr.Proxy)
 
 	cl, err := minio.New(endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg["access_key"], cfg["secret_key"], ""),
@@ -445,9 +446,13 @@ func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {
 	defer cancel()
 	full := s.objKey(prefix)
 	out := []string{}
+	var budget listingBudget
 	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: full, Recursive: true}) {
 		if obj.Err != nil {
 			return nil, obj.Err
+		}
+		if err := budget.take(); err != nil {
+			return nil, err
 		}
 		out = append(out, s.logicalKey(obj.Key))
 	}

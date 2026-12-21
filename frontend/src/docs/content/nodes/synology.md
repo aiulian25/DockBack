@@ -4,7 +4,7 @@ You can manage the containers on a Synology NAS **without ever turning on SSH**.
 
 The proxy passes on only the Docker API calls DockBack needs, never a shell. Those calls are still enough to create a container that mounts the NAS's root filesystem, so **the proxy port is root on the NAS**, with no password and no encryption. It must be reachable from the DockBack host and nothing else.
 
-That takes a private overlay. Install **Tailscale** from Package Center (or set up WireGuard; see *Reach nodes over Tailscale / WireGuard*), then bind the proxy to that address only. DSM's firewall is not a substitute: Docker manages its own rules for published ports, so don't assume a DSM firewall rule blocks one. Step 2 checks the result instead.
+That takes a private overlay. Install **Tailscale** from Package Center (or set up WireGuard; see *Reach nodes over Tailscale / WireGuard*), then bind the proxy to that address only. The binding keeps the port off your LAN, not off the overlay, so you must also let only DockBack reach it (step 2). DSM's firewall is not a substitute: Docker manages its own rules for published ports, so don't assume a DSM firewall rule blocks one. Step 3 checks the result instead.
 
 ## 1. Create the proxy: Container Manager → Project
 
@@ -13,7 +13,7 @@ On DSM 7.2+, in **Container Manager → Project → Create**, give it a name and
 ```yaml
 services:
   socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+    image: tecnativa/docker-socket-proxy:0.3.0@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
     restart: unless-stopped
     ports:
       - "<overlay-ip>:2375:2375"
@@ -42,9 +42,15 @@ networks:
 
 > `EXEC` and `POST` are what let DockBack take consistent database dumps and perform restores. Leave them off and you'll only get read-only inventory.
 
-Prefer the Project route to the container wizard: here the address the port is published on is written down explicitly. If you build the container in the wizard instead, publish port `2375` on the overlay address only, never on all interfaces, and check it with step 2.
+Prefer the Project route to the container wizard: here the address the port is published on is written down explicitly. If you build the container in the wizard instead, publish port `2375` on the overlay address only, never on all interfaces, and check it with step 3.
 
-## 2. Check who can reach it
+## 2. Let only DockBack reach the port
+
+Every other device on your tailnet can reach the overlay address too, and any one of them could take over the NAS. In the Tailscale admin console, tag the NAS and the DockBack host and add an ACL that allows only DockBack on port `2375`, as in *A remote Linux server (no SSH)*, step 2. Tailscale's default policy lets every device reach every port, so that rule must go, or the ACL protects nothing.
+
+On WireGuard, the firewall rule from the same step needs a root shell on the NAS. If you won't enable one, run Tailscale on the NAS instead, or use *Daemon mTLS*.
+
+## 3. Check who can reach it
 
 Before adding the node:
 
@@ -60,9 +66,11 @@ Before adding the node:
    curl -s -m 5 http://<synology-lan-ip>:2375/version
    ```
 
-If the second one answers, the port is open to your whole network: stop the project and fix the binding before going on. With Tailscale, also limit port `2375` to the DockBack host in your ACLs.
+3. From another device on the overlay that is not the DockBack host (a laptop or phone on the same tailnet), the first request must fail too.
 
-## 3. Add the node in DockBack
+If the second one answers, the port is open to your whole network: stop the project and fix the binding before going on. If the third one answers, the ACL in step 2 is not in force yet.
+
+## 4. Add the node in DockBack
 
 1. **Servers → Add Node**.
 2. **Name** — e.g. `synology-nas01`.

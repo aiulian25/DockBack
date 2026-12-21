@@ -3,8 +3,9 @@
 // (or a recovery code, for a lost authenticator). PLAN §10.2.
 import { useEffect, useRef, useState } from "react";
 import { ShieldCheck, ShieldOff, Loader2, Copy, Check } from "lucide-react";
-import { api } from "../api";
+import { api, StepUpError } from "../api";
 import { Button, Card, Input, Label } from "./ui";
+import StepUpPrompt from "./StepUpPrompt";
 
 type Stage = "idle" | "enrolling" | "codes" | "disabling";
 
@@ -19,26 +20,31 @@ export default function TwoFactorCard() {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [stepUp, setStepUp] = useState<{ totp: boolean; err: string } | null>(null);
   const reset = useRef(() => {});
 
   const load = () => api.twofaStatus().then(setStatus).catch(() => setStatus(null));
   useEffect(() => { load(); }, []);
 
   reset.current = () => {
-    setStage("idle"); setSecret(""); setQr(""); setCode(""); setPassword(""); setRecovery([]); setMsg(null);
+    setStage("idle"); setSecret(""); setQr(""); setCode(""); setPassword(""); setRecovery([]); setMsg(null); setStepUp(null);
   };
 
-  const begin = async () => {
+  // Starting enrolment asks for the password first; the prompt retries with it.
+  const begin = async (stepPassword?: string, stepCode?: string) => {
     setBusy(true); setMsg(null);
     try {
-      const r = await api.twofaBegin();
+      const r = await api.twofaBegin(stepPassword ? { password: stepPassword, code: stepCode } : {});
+      setStepUp(null);
       setSecret(r.secret);
       // qrcode loads on demand (perf Fix 3): ~70 KB that only 2FA enrolment needs.
       const { toDataURL } = await import("qrcode");
       setQr(await toDataURL(r.otpauth_uri, { margin: 1, width: 200 }));
       setStage("enrolling");
-    } catch (e) { setMsg({ ok: false, text: (e as Error).message }); }
-    finally { setBusy(false); }
+    } catch (e) {
+      if (e instanceof StepUpError) setStepUp({ totp: e.totp_required, err: stepPassword ? e.message : "" });
+      else setMsg({ ok: false, text: (e as Error).message });
+    } finally { setBusy(false); }
   };
 
   const enable = async () => {
@@ -89,7 +95,8 @@ export default function TwoFactorCard() {
       {status && !status.enabled && stage === "idle" && (
         <div className="space-y-3">
           <p className="text-sm text-on-surface-variant">Require a time-based code from an authenticator app in addition to your password.</p>
-          <Button variant="primary" disabled={busy} onClick={begin}>{busy ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />} Enable 2FA</Button>
+          {!stepUp && <Button variant="primary" disabled={busy} onClick={() => begin()}>{busy ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />} Enable 2FA</Button>}
+          {stepUp && <StepUpPrompt totp={stepUp.totp} busy={busy} error={stepUp.err} confirmLabel="Enable 2FA" onConfirm={(p, c) => begin(p, c)} />}
         </div>
       )}
 

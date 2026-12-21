@@ -91,7 +91,7 @@ func NewWebDAV(cfg map[string]string) (*WebDAV, error) {
 	// nginx/Cloudflare in front of Nextcloud are a common source of spurious 502s
 	// over h2; HTTP/1.1 is more robust for big uploads (PLAN §4.5).
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 egress.GuardProxy(http.ProxyFromEnvironment),
 		DialContext:           egress.Default().GuardDial(nil), // PLAN §3.10 default-deny (catches redirects)
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   16,
@@ -101,7 +101,7 @@ func NewWebDAV(cfg map[string]string) (*WebDAV, error) {
 		ForceAttemptHTTP2:     false,
 		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{}, // disable h2
 	}
-	c.SetTransport(tr)
+	c.SetTransport(cappedListingTransport{base: tr})
 	// Send Basic credentials preemptively. gowebdav's default "auto" auth probes
 	// with an unauthenticated request first (a wasted 401 round-trip on every new
 	// client); setting the header up front skips that. Nextcloud accepts Basic
@@ -631,15 +631,25 @@ func (w *WebDAV) List(ctx context.Context, prefix string) ([]string, error) {
 		// matching the S3/local backends — a uniform "every object under prefix"
 		// contract (F20 adopt). A flat prefix still returns just its files.
 		out := []string{}
+		var budget listingBudget
 		queue := []string{strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/")}
 		for len(queue) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			rel := queue[0]
 			queue = queue[1:]
 			fis, err := w.client.ReadDir(w.full(rel))
+			if errors.Is(err, ErrListingTooLong) {
+				return nil, err
+			}
 			if err != nil {
 				continue // missing/inaccessible dir → skip (empty for the start prefix)
 			}
 			for _, fi := range fis {
+				if err := budget.take(); err != nil {
+					return nil, err
+				}
 				child := fi.Name()
 				if rel != "" {
 					child = rel + "/" + fi.Name()
@@ -653,6 +663,30 @@ func (w *WebDAV) List(ctx context.Context, prefix string) ([]string, error) {
 		}
 		return out, nil
 	})
+}
+
+// cappedListingTransport caps the answer to a PROPFIND, which is how gowebdav
+// lists a folder and which it decodes whole. The server decides how long that
+// answer is. Uploads and downloads go through the base transport untouched.
+type cappedListingTransport struct{ base http.RoundTripper }
+
+const propfindMethod = "PROPFIND"
+
+func (transport cappedListingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := transport.base.RoundTrip(request)
+	if err != nil || request.Method != propfindMethod {
+		return response, err
+	}
+	response.Body = cappedBody{
+		Reader: &cappedReader{reader: response.Body, left: maxListingResponseBytes},
+		Closer: response.Body,
+	}
+	return response, nil
+}
+
+type cappedBody struct {
+	io.Reader
+	io.Closer
 }
 
 // Connect verifies the connection (used by Test Connection).

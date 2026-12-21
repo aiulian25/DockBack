@@ -2,10 +2,13 @@ package backup
 
 import (
 	"bytes"
+	"dockback/internal/dockercli"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -13,6 +16,9 @@ import (
 )
 
 const testMarker = "DOCKBACK-test"
+
+// maxTestEntries is a file-count cap none of these listings reaches.
+const maxTestEntries = 1000
 
 // inventoryOutput is what inventoryCmd prints for these records.
 func inventoryOutput(records ...string) []byte {
@@ -43,7 +49,7 @@ func TestParseInventoryReadsAnyName(t *testing.T) {
 		records = append(records, fmt.Sprintf("|%d|20|81a4|30|1000|1001|%s", i, name))
 	}
 	records = append(records, "|4096|20|41ed|30|0|0|/data")
-	walk, walkedAt, err := parseInventory(inventoryOutput(records...), testMarker)
+	walk, walkedAt, err := parseInventory(inventoryOutput(records...), testMarker, len(records))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +79,7 @@ func TestParseInventoryRefusesWhatIsNotWhole(t *testing.T) {
 		"no clock":         []byte(testMarker + walkEndSuffix + "\n"),
 	}
 	for name, out := range cases {
-		if _, _, err := parseInventory(out, testMarker); !errors.Is(err, errWalkIncomplete) {
+		if _, _, err := parseInventory(out, testMarker, maxTestEntries); !errors.Is(err, errWalkIncomplete) {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}
@@ -363,5 +369,64 @@ func TestChainRetentionNeverOrphans(t *testing.T) {
 				cur = parentOf[cur]
 			}
 		}
+	}
+}
+
+// A workload decides how many files it holds. A listing of more than the cap is
+// refused before a map or an index is built from it, and says why.
+func TestParseInventoryRefusesMoreFilesThanTheCap(t *testing.T) {
+	out := inventoryOutput("|1|20|81a4|30|0|0|/data/a", "|1|20|81a4|30|0|0|/data/b", "|1|20|81a4|30|0|0|/data/c")
+	if _, _, err := parseInventory(out, testMarker, 2); !errors.Is(err, dockercli.ErrListingTooLarge) {
+		t.Fatalf("three files under a cap of two: want ErrListingTooLarge, got %v", err)
+	}
+	if walk, _, err := parseInventory(out, testMarker, 3); err != nil || len(walk) != 3 {
+		t.Fatalf("three files under a cap of three: %v, %d entries", err, len(walk))
+	}
+}
+
+func indexOfFiles(files int) VolIndex { return VolIndex{Entries: make([]FileEntry, files)} }
+
+// Thirty-two indexes of the largest size allowed would be several times
+// DockBack's memory limit. The cache keeps about one listing's worth of files.
+func TestTheIndexCacheIsBoundedByFiles(t *testing.T) {
+	const maxFiles = 100
+	e := &Engine{}
+	e.cacheVolIndex("a", indexOfFiles(60), maxFiles)
+	e.cacheVolIndex("b", indexOfFiles(30), maxFiles)
+	e.cacheVolIndex("c", indexOfFiles(30), maxFiles)
+	if _, kept := e.idxCache["a"]; kept {
+		t.Error("the oldest index was kept past the file budget")
+	}
+	if len(e.idxCache) != 2 || e.idxCachedFiles != 60 {
+		t.Errorf("want b and c, 60 files, got %d indexes and %d files", len(e.idxCache), e.idxCachedFiles)
+	}
+	e.cacheVolIndex("huge", indexOfFiles(maxFiles+1), maxFiles)
+	if len(e.idxCache) != 0 || e.idxCachedFiles != 0 {
+		t.Errorf("an index past the whole budget is not kept: %d indexes, %d files", len(e.idxCache), e.idxCachedFiles)
+	}
+}
+
+// A stored index compresses about fifty to one, so a small member can decode to
+// more than the memory limit allows. It is refused once past the cap, before
+// the rest is read.
+func TestAStoredIndexPastTheCapIsRefused(t *testing.T) {
+	work := t.TempDir()
+	idx := indexOfFiles(1000)
+	for i := range idx.Entries {
+		idx.Entries[i].Path = fmt.Sprintf("data/file-%06d", i)
+	}
+	if err := writeVolIndex(work, idx); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(work, volumeIndexMember))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeVolIndex(data, int64(len(data))); !errors.Is(err, dockercli.ErrListingTooLarge) {
+		t.Fatalf("an index decoding past the cap: want ErrListingTooLarge, got %v", err)
+	}
+	loaded, err := decodeVolIndex(data, 1<<20)
+	if err != nil || len(loaded.Entries) != 1000 {
+		t.Fatalf("an index within the cap: %v, %d entries", err, len(loaded.Entries))
 	}
 }

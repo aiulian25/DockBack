@@ -1419,7 +1419,7 @@ function SettingsInner() {
                 <Label>Scopes</Label>
                 <div className="flex flex-col gap-1.5">
                   {[
-                    { key: "read", label: "Read-only", desc: "GET status/inventory (never downloads decrypted backup data)" },
+                    { key: "read", label: "Read-only", desc: "GET status/inventory (never decrypted backup data or logs)" },
                     { key: "backup", label: "Trigger backups", desc: "Read, plus start/verify/mirror backups (no config or restore)" },
                     { key: "metrics", label: "Metrics only", desc: "Only /metrics — and, once one exists, /metrics requires it" },
                     { key: "widget", label: "Homepage widget", desc: "Only /api/widget — the counts a dashboard such as Homepage shows (see Docs → Homepage widget)" },

@@ -85,7 +85,30 @@ func TestCheckExtractsHost(t *testing.T) {
 	}
 }
 
+// answerDNS makes the guard's lookups answer from names, for the test.
+func answerDNS(t *testing.T, names map[string][]string) {
+	t.Helper()
+	previous := lookupIP
+	lookupIP = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		addresses, known := names[host]
+		if !known {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		var out []net.IPAddr
+		for _, address := range addresses {
+			out = append(out, net.IPAddr{IP: net.ParseIP(address)})
+		}
+		return out, nil
+	}
+	t.Cleanup(func() { lookupIP = previous })
+}
+
+// A public address the tests' names resolve to: TEST-NET-3, which no network
+// range in Go's IsPrivate covers.
+const publicAddress = "203.0.113.10"
+
 func TestGuardDialRefusesNonAllowed(t *testing.T) {
+	answerDNS(t, map[string][]string{"allowed.host": {publicAddress}})
 	p := Parse([]string{"allowed.host"})
 	var dialed string
 	base := func(_ context.Context, _, address string) (net.Conn, error) {
@@ -107,8 +130,8 @@ func TestGuardDialRefusesNonAllowed(t *testing.T) {
 	if _, err := guard(context.Background(), "tcp", "allowed.host:443"); err == nil || err.Error() != "base reached" {
 		t.Errorf("guard should pass allowed.host to base, err=%v", err)
 	}
-	if dialed != "allowed.host:443" {
-		t.Errorf("base should have been dialed, got %q", dialed)
+	if dialed != publicAddress+":443" {
+		t.Errorf("base should have been dialed at the address the guard approved, got %q", dialed)
 	}
 }
 
@@ -118,6 +141,7 @@ func TestGuardDialRefusesNonAllowed(t *testing.T) {
 // could not provide.
 func TestGuardDialDefaultFollowsLiveSwap(t *testing.T) {
 	t.Cleanup(func() { Configure(nil) })
+	answerDNS(t, map[string][]string{"a.host": {publicAddress}, "b.host": {publicAddress}})
 
 	var dialed string
 	base := func(_ context.Context, _, address string) (net.Conn, error) {
@@ -147,7 +171,7 @@ func TestGuardDialDefaultFollowsLiveSwap(t *testing.T) {
 	if _, err := guard(context.Background(), "tcp", "b.host:443"); err == nil || err.Error() != "base reached" {
 		t.Errorf("b.host should be allowed after the live swap, err=%v", err)
 	}
-	if dialed != "b.host:443" {
+	if dialed != publicAddress+":443" {
 		t.Errorf("base should have been dialed for b.host, got %q", dialed)
 	}
 	dialed = ""

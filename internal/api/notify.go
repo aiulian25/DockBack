@@ -3,9 +3,12 @@ package api
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"dockback/internal/crypto"
@@ -73,16 +76,60 @@ func urlHost(raw string) string {
 	return parsed.Host
 }
 
+// The refusals for a blank secret whose destination changed. A saved credential
+// goes only to the address it was saved for (see storedNodeSecretWouldMove).
+var (
+	errGotifyTokenMoves   = errors.New("enter the Gotify token again: a saved token is only sent to the Gotify server it was saved for")
+	errEmailPasswordMoves = errors.New("enter the SMTP password again: a saved password is only sent to the mail server it was saved for")
+)
+
+// urlOrigin is the scheme and host a URL sends to, lowercased, or "" when it
+// names no host. Pure.
+func urlOrigin(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	return strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+}
+
+// movesStoredSecret reports whether a blank secret would be filled from storage
+// and sent to a destination other than the one it was saved for. Pure.
+func movesStoredSecret(typed, stored, destination, storedDestination string) bool {
+	keepsStored := strings.TrimSpace(typed) == "" && stored != ""
+	sendsSomewhere := destination != ""
+	return keepsStored && sendsSomewhere && destination != storedDestination
+}
+
 // keepStoredSecrets fills every blank secret in c from what is stored, trimming first:
 // a field holding only whitespace is the user clearing it or a stray paste, not a new
 // secret, and a token with a trailing space or newline is the commonest cause of an
-// authentication failure that looks exactly like a wrong token. Pure.
-func keepStoredSecrets(c *notify.Config, stored notify.Config) {
+// authentication failure that looks exactly like a wrong token. It refuses to fill
+// the Gotify token or the SMTP password for a server other than the one they were
+// saved for. The webhook and heartbeat URLs are their own destinations. Pure.
+func keepStoredSecrets(c *notify.Config, stored notify.Config) error {
 	c.Gotify.URL = strings.TrimSpace(c.Gotify.URL)
+	if movesStoredSecret(c.Gotify.Token, stored.Gotify.Token, urlOrigin(c.Gotify.URL), urlOrigin(stored.Gotify.URL)) {
+		return errGotifyTokenMoves
+	}
+	if movesStoredSecret(c.Email.Password, stored.Email.Password, mailServer(c.Email), mailServer(stored.Email)) {
+		return errEmailPasswordMoves
+	}
 	c.Gotify.Token = cmp.Or(strings.TrimSpace(c.Gotify.Token), stored.Gotify.Token)
 	c.Email.Password = cmp.Or(strings.TrimSpace(c.Email.Password), stored.Email.Password)
 	c.Webhook.URL = cmp.Or(strings.TrimSpace(c.Webhook.URL), stored.Webhook.URL)
 	c.Heartbeat.URL = cmp.Or(strings.TrimSpace(c.Heartbeat.URL), stored.Heartbeat.URL)
+	return nil
+}
+
+// mailServer is the host and port an email setting sends its password to, or ""
+// when it names no host. Pure.
+func mailServer(e notify.EmailConfig) string {
+	host := strings.ToLower(strings.TrimSpace(e.Host))
+	if host == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(e.Port))
 }
 
 // handleGetNotify returns the config with every secret MASKED: the gotify token, the
@@ -121,7 +168,10 @@ func (s *Server) handleSetNotify(w http.ResponseWriter, r *http.Request) {
 	}
 	in := req.Config
 	cur, _ := s.loadNotifyConfig()
-	keepStoredSecrets(&in, cur)
+	if err := keepStoredSecrets(&in, cur); err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if slices.Contains(req.ClearSecrets, clearWebhookURL) {
 		in.Webhook.URL = ""
 	}
@@ -177,7 +227,10 @@ func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cur, _ := s.loadNotifyConfig()
-	keepStoredSecrets(&req.Config, cur)
+	if err := keepStoredSecrets(&req.Config, cur); err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := s.notifier.TestChannel(req.Config, req.Channel); err != nil {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return

@@ -1630,7 +1630,7 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	// gzip sits INSIDE securityHeaders (headers land on the shared map before
 	// the body writer is wrapped) and outside the mux so assets + API JSON both
 	// compress; the SSE/download/share skip list lives in the middleware.
-	return s.recoverer(s.securityHeaders(gzipMiddleware(mux)))
+	return limitPublicBodyTime(publicRequestReadTimeout, s.recoverer(s.securityHeaders(gzipMiddleware(mux))))
 }
 
 // backupJob is an in-flight backup the user can cancel.

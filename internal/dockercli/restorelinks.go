@@ -155,24 +155,36 @@ func forwardCheckedMembersBuffered(destination io.Writer, archive io.Reader, che
 // symbolic link on the target that stands where the backup holds a directory.
 //
 // A mount's links are listed once, when the first member lands in it, so a
-// mount the archive never writes into is never walked. Links tar creates from
-// the archive itself are not added: an archive made from a real tree holds
-// nothing below one of its own links.
+// mount the archive never writes into is never walked.
+//
+// A link the archive itself creates is never removed: tar may not have made it
+// yet when the next header is read, so removing it would race tar. A member
+// that needs one as a directory refuses the archive instead. An archive made
+// from a real tree holds nothing below one of its own links, so only a forged
+// one does, and it is how a forged one escapes. Both GNU tar and busybox hold
+// back a link that points away (absolute, or through ".."), but create one like
+// "b -> c" at once. With the workload's own "c -> /host-folder" already in its
+// volume, "b/file" landed in the host folder, and tar reported success.
 type restoreLinkGuard struct {
-	mountRoots  []string
-	listLinks   func(mountRoot string) ([]string, error)
-	removeLink  func(linkPath string) error
-	listedRoots map[string]bool
-	links       map[string]bool
+	mountRoots   []string
+	listLinks    func(mountRoot string) ([]string, error)
+	removeLink   func(linkPath string) error
+	listedRoots  map[string]bool
+	links        map[string]bool
+	archiveLinks map[string]bool
 }
+
+// errBelowAnArchiveLink refuses an archive that writes below a link it made.
+const errBelowAnArchiveLink = "this archive writes %s below %s, a link the same archive creates: no archive of a real folder does that, so it is not restored"
 
 func newRestoreLinkGuard(mountRoots []string, listLinks func(string) ([]string, error), removeLink func(string) error) *restoreLinkGuard {
 	return &restoreLinkGuard{
-		mountRoots:  mountRoots,
-		listLinks:   listLinks,
-		removeLink:  removeLink,
-		listedRoots: map[string]bool{},
-		links:       map[string]bool{},
+		mountRoots:   mountRoots,
+		listLinks:    listLinks,
+		removeLink:   removeLink,
+		listedRoots:  map[string]bool{},
+		links:        map[string]bool{},
+		archiveLinks: map[string]bool{},
 	}
 }
 
@@ -234,6 +246,10 @@ func (guard *restoreLinkGuard) check(header *tar.Header) error {
 	if mountRoot == "" {
 		return nil
 	}
+	if err := guard.refuseBelowArchiveLinks(memberPath, header); err != nil {
+		return err
+	}
+	guard.noteArchiveLink(memberPath, header)
 	if err := guard.listOnce(mountRoot); err != nil {
 		return err
 	}
@@ -250,4 +266,25 @@ func (guard *restoreLinkGuard) check(header *tar.Header) error {
 		delete(guard.links, directory)
 	}
 	return nil
+}
+
+// refuseBelowArchiveLinks refuses a member that needs, as a directory, a path
+// where this archive made a link.
+func (guard *restoreLinkGuard) refuseBelowArchiveLinks(memberPath string, header *tar.Header) error {
+	for _, directory := range directoriesNeededBy(memberPath, header.Typeflag == tar.TypeDir) {
+		if guard.archiveLinks[directory] {
+			return fmt.Errorf(errBelowAnArchiveLink, memberPath, directory)
+		}
+	}
+	return nil
+}
+
+// noteArchiveLink records a link the archive makes, and forgets one that a
+// later member of its own name replaces.
+func (guard *restoreLinkGuard) noteArchiveLink(memberPath string, header *tar.Header) {
+	if header.Typeflag == tar.TypeSymlink {
+		guard.archiveLinks[memberPath] = true
+		return
+	}
+	delete(guard.archiveLinks, memberPath)
 }

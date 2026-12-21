@@ -516,11 +516,11 @@ func clusterSetting(cfg *ClusterConfig, name string) string {
 // pgDataDir is where this cluster keeps postgresql.auto.conf: the application's
 // own data directory when the database is embedded in one, the engine's standard
 // location when the container IS the database.
-func pgDataDir(d *EmbeddedDump) string {
+func pgDataDir(d *EmbeddedDump, env []string) string {
 	if d != nil && d.DataDir != "" {
 		return d.DataDir
 	}
-	return dockercli.DBDataDir("postgres")
+	return dockercli.DatabaseDataDir("postgres", env)
 }
 
 // replayPGPreload reproduces the source's preloaded libraries, but only the ones
@@ -589,7 +589,11 @@ func (e *Engine) verifyPGPreload(ctx context.Context, cli *client.Client, b *sto
 		return
 	}
 
-	dataDir := pgDataDir(d)
+	var targetEnv []string
+	if target, ierr := cli.ContainerInspect(ctx, opts.TargetID); ierr == nil && target.Config != nil {
+		targetEnv = target.Config.Env
+	}
+	dataDir := pgDataDir(d, targetEnv)
 	e.logf(b.ID, "ERROR", "The database did not come back after being told to preload %s, so that setting is being removed and the restore continues without it. The libraries are present but at least one of them cannot be preloaded in this image.", list)
 	if err := dockercli.StripAutoConfSetting(ctx, cli, opts.TargetID, dataDir, pgPreloadSetting); err != nil {
 		e.logf(b.ID, "ERROR", "Could not remove it automatically (%v). This container will not start until it is gone: delete the %s line from %s/%s and start the container again.", err, pgPreloadSetting, dataDir, dockercli.AutoConfFile)

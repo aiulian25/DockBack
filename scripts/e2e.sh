@@ -296,6 +296,9 @@ IMG_BEFORE="$(mktemp)"
 # What the cases themselves run. Fetched before the baseline, so only what
 # DockBack pulls can count as left behind. A case adds its own before the start.
 FIXTURE_IMAGES=(alpine:latest alpine:3.20 postgres:16-alpine)
+# postgres18-layout's own: the image whose data lives inside the mount it declares.
+POSTGRES_18_IMAGE="postgres:18"
+POSTGRES_18_MOUNT="/var/lib/postgresql"
 snapshot_images() {
   for ref in "${FIXTURE_IMAGES[@]}"; do
     docker image inspect "$ref" >/dev/null 2>&1 || docker pull -q "$ref" >/dev/null 2>&1 || true
@@ -1133,6 +1136,7 @@ case "$E2E_CASE" in
   "$RELEASE_FIXTURE_PREFIX"*) selected_destination ;;
   disk-full) small_backup_store "$SMALL_STORE_MEGABYTES" ;;
   object-lock|adopted-versions) FIXTURE_IMAGES+=("$S3_SERVER_IMAGE" "$S3_CLIENT_IMAGE") ;;
+  postgres18-layout) FIXTURE_IMAGES+=("$POSTGRES_18_IMAGE") ;;
   "$JOURNEY_CASE_PREFIX"*) browser_fixtures ;;
 esac
 
@@ -2809,6 +2813,75 @@ EOF
   docker compose -p "$PROJ" --project-directory "$HOSTDIR" -f "$HOSTDIR/docker-compose.yml" down -v >/dev/null 2>&1 || true
   docker image rm "$IMAGE" >/dev/null 2>&1 || true
   printf '\033[1;32mE2E PASSED (stack-parity): a stack snapshot kept every saved choice it could, and said which it could not.\033[0m\n'
+}
+
+# ── case: postgres18-layout ───────────────────────────────────────────────────
+
+# PostgreSQL 18's image keeps its data in /var/lib/postgresql/18/docker, under the
+# /var/lib/postgresql mount it declares, not in /var/lib/postgresql/data. A
+# recovery imported the dump and then wrote the source cluster's raw files over it.
+case_postgres18_layout() {
+  local READY_ATTEMPTS=60 RESTART_SECONDS=60 ROWS=500
+  local CID RAW_BID CLEAN_BID LOGS EXPECTED SINCE
+  docker volume create "$VOL" >/dev/null
+  # psql_in <sql> — one value back from the database, as the image's own superuser.
+  psql_in() { docker exec "$TARGET" psql -U postgres -d e2e -tAc "$1"; }
+  await_ready() {
+    local attempt
+    for attempt in $(seq 1 "$READY_ATTEMPTS"); do
+      psql_in 'select 1' >/dev/null 2>&1 && return 0
+      sleep 1
+    done
+    return 1
+  }
+  # damage_since <time> — what PostgreSQL said about unreadable or missing files since then.
+  damage_since() {
+    docker logs --since "$1" "$TARGET" 2>&1 | grep -E 'could not read blocks|could not open file|could not access status of transaction|unexpected data beyond EOF|invalid page' || true
+  }
+  # the_rows — what a reader of the restored data gets: the table, read in full, and the catalog.
+  the_rows() { psql_in "select count(*), sum(length(body)) from notes" && psql_in "select count(*) > 0 from pg_class"; }
+
+  step "A PostgreSQL 18 container on the mount its image declares, with rows in it"
+  docker run -d --name "$TARGET" -e POSTGRES_PASSWORD=e2e -e POSTGRES_DB=e2e -v "$VOL:$POSTGRES_18_MOUNT" "$POSTGRES_18_IMAGE" >/dev/null
+  await_ready || fail "PostgreSQL 18 never became ready"
+  [ "$(docker exec "$TARGET" sh -c 'echo $PGDATA')" = "$POSTGRES_18_MOUNT/18/docker" ] || fail "this image does not keep its data where this case expects"
+  psql_in "create table notes(id serial primary key, body text); insert into notes(body) select repeat(md5(i::text), 4) from generate_series(1, $ROWS) i" >/dev/null
+  EXPECTED="$(the_rows)"
+  CID="$(find_container "$TARGET")"
+
+  step "Backed up as DockBack chooses: the dump, and not the live cluster's raw files"
+  CLEAN_BID="$(verified_backup local "$CID")"
+  case "$(run_log "$CLEAN_BID")" in
+    *"Skipping raw DB data dir $POSTGRES_18_MOUNT"*) ;;
+    *) fail "the data mount $POSTGRES_18_MOUNT was not left to the dump" ;;
+  esac
+
+  step "Backed up with the data mount forced in, as backups taken before this fix were"
+  RAW_BID="$(verified_backup local "$CID" "\"mounts\":[\"$POSTGRES_18_MOUNT\"]")"
+  [ "$(catalog_field "$RAW_BID" '[v["destination"] for v in json.loads(d["manifest_json"]).get("volumes",[])]')" = "['$POSTGRES_18_MOUNT']" ] \
+    || fail "this backup should carry the raw cluster, to prove the restore leaves it out"
+  psql_in "insert into notes(body) values ('written after the backups')" >/dev/null
+
+  for BID in "$RAW_BID" "$CLEAN_BID"; do
+    step "Lose the container and its data, then recover it from backup $BID"
+    docker rm -f "$TARGET" >/dev/null
+    docker volume rm "$VOL" >/dev/null
+    SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    finished_restore "$BID" "\"node_id\":\"local\",\"target_id\":\"$CID\",\"volumes\":true,\"database\":true,\"snapshot\":false,\"recreate\":true"
+    await_ready || fail "the recovered PostgreSQL 18 is not answering"
+    [ "$(the_rows)" = "$EXPECTED" ] || fail "the recovered data is not the backup's: '$(the_rows)', want '$EXPECTED'"
+
+    step "It survives a restart and a full read, with nothing unreadable in its log"
+    docker restart -t "$RESTART_SECONDS" "$TARGET" >/dev/null
+    await_ready || fail "the recovered PostgreSQL 18 did not come back after a restart"
+    psql_in "checkpoint" >/dev/null
+    [ "$(the_rows)" = "$EXPECTED" ] || fail "after a restart the data is '$(the_rows)', want '$EXPECTED'"
+    LOGS="$(damage_since "$SINCE")"
+    [ -z "$LOGS" ] || fail "PostgreSQL reports damage after the recovery: $(echo "$LOGS" | head -3)"
+    CID="$(find_container "$TARGET")"
+  done
+
+  printf '\033[1;32mE2E PASSED (postgres18-layout): a PostgreSQL 18 cluster came back from its dump alone, whether or not the backup carried its raw files.\033[0m\n'
 }
 
 # ── case: pg-hash ────────────────────────────────────────────────────────────
@@ -5888,7 +5961,9 @@ OFFENDERS_SHOWN = 8
 READ_WRITE, READ_ONLY = "read-write", "read-only"
 # The kernel's numbers for the capabilities a helper is given back (linux/capability.h).
 CAPABILITY_NUMBERS = {"CHOWN": 0, "DAC_OVERRIDE": 1, "FOWNER": 3, "FSETID": 4, "MKNOD": 27, "SETFCAP": 31}
-SETS_THAT_HOLD_THEM = ("CapPrm", "CapEff", "CapBnd")
+SET_THAT_BOUNDS_THEM = "CapBnd"
+# A helper that runs as a user other than root, such as the restore's write probe, holds fewer of them, or none.
+SETS_THAT_HOLD_AT_MOST_THEM = ("CapPrm", "CapEff")
 SETS_THAT_HOLD_NONE = ("CapInh", "CapAmb")
 NO_PRIVILEGE_TO_GAIN = "1"
 # How the daemon records a container that runs as root: no user named, or root's.
@@ -5947,14 +6022,15 @@ def kernel_held(r):
 
 
 def kernel_differs(r):
-    """True when the kernel holds other capabilities than the daemon was asked for,
-    or leaves the helper a privilege to gain."""
+    """True when the kernel bounds the helper by other capabilities than the daemon was asked for,
+    lets it hold one it was not asked for, or leaves it a privilege to gain."""
     numbers = [CAPABILITY_NUMBERS.get(name) for name in capabilities(r)]
     if None in numbers:
         return True
     asked_for = sum(1 << number for number in numbers)
     held = kernel_held(r)
-    return (any(int(held[name], 16) != asked_for for name in SETS_THAT_HOLD_THEM)
+    return (int(held[SET_THAT_BOUNDS_THEM], 16) != asked_for
+            or any(int(held[name], 16) & ~asked_for for name in SETS_THAT_HOLD_AT_MOST_THEM)
             or any(int(held[name], 16) for name in SETS_THAT_HOLD_NONE)
             or held["NoNewPrivs"] != NO_PRIVILEGE_TO_GAIN)
 
@@ -6393,7 +6469,7 @@ case_helper_authority() {
   cell "$backups" "are given nothing they can write to" no_helper_that 'is_backup(h) and any(m["RW"] for m in mounts(h))'
   [ "$(made_count read_by_the_kernel)" -gt 0 ] || fail "the test is void: no helper ran long enough for the kernel to be asked about it"
   echo "  the kernel was asked about $(made_count read_by_the_kernel) of the $(made_count looked_at) helpers while they ran"
-  cell "$kernel" "holds for a helper that drops every capability only the six it is given back, and leaves it no privilege to gain" \
+  cell "$kernel" "bounds a helper that drops every capability by the six it is given back, lets it hold no other, and leaves it no privilege to gain" \
     no_helper_that 'kernel_held(h) and host(h)["CapDrop"] == ["ALL"] and kernel_differs(h)'
   [ "$(made_count '[h for h in looked_at if looks_only(h)]')" -gt 0 ] || fail "the test is void: no helper was given a path only to look at it"
   cell "$every" "that is given a path only to look at it holds no capability and does not run as root" \
@@ -6710,8 +6786,8 @@ case_journey_passkeys() {
   cell "$elsewhere" "at the server's bare address the page does not offer it, and the browser will not use it" \
     shown_holds 'not f["at_the_bare_address"]["offered"] and f["at_the_bare_address"]["browser_said"] != "" and f["at_the_bare_address"]["signed_in_as"] == ""' \
     at_the_bare_address
-  cell "$removing" "the page removes it" \
-    shown_holds 'f["signed_in_before_removing"]["signed_in_as"] == '"$administrator"' and f["removed"]["server_lists"] == []' signed_in_before_removing removed
+  cell "$removing" "the page asks for the password again, and then removes it" \
+    shown_holds 'f["signed_in_before_removing"]["signed_in_as"] == '"$administrator"' and f["removed"]["password_asked_again"] and f["removed"]["server_lists"] == []' signed_in_before_removing removed
   cell "$removing" "and it signs nobody in, although the authenticator still holds it" \
     shown_holds 'f["authenticator_holds_at_the_end"] == 1 and f["after_removing"]["signed_in_as"] == "" and f["after_removing"]["server_answered"] != 200' \
     after_removing authenticator_holds_at_the_end
@@ -6727,6 +6803,7 @@ snapshot_images
 case "$E2E_CASE" in
   sentinel) case_sentinel ;;
   pg-hash)  case_pg_hash ;;
+  postgres18-layout) case_postgres18_layout ;;
   deleted-binds) case_deleted_binds ;;
   moved-bind) case_moved_bind ;;
   stack-folder) case_stack_folder ;;
@@ -6770,5 +6847,5 @@ case "$E2E_CASE" in
   helper-authority) case_helper_authority ;;
   archive-names) case_archive_names ;;
   journey-passkeys) case_journey_passkeys ;;
-  *) fail "unknown E2E_CASE '$E2E_CASE' (known: password-gates, delete-incomplete, offsite-envelope, offsite-window, restore-outcome, clone-redaction, stack-parity, sentinel, pg-hash, deleted-binds, moved-bind, stack-folder, files-only, stack-selection, clone-ownership, clone-sandbox, revert-rollback, shutdown-holds, hook-cleanup, hold-required, incremental-fidelity, shared-writers, restore-crash, drill-killed, rollback-interrupted, create-refused, special-entries, disk-full, cancellation, two-hosts, mutual-tls-host, object-lock, fixtures-<release>, adopted-versions, restore-targets, journey-backup, journey-restore, journey-schedules, journey-node, shipped-limits, shipped-topology, proxy-trust, helper-authority, archive-names, journey-passkeys)" ;;
+  *) fail "unknown E2E_CASE '$E2E_CASE' (known: postgres18-layout, password-gates, delete-incomplete, offsite-envelope, offsite-window, restore-outcome, clone-redaction, stack-parity, sentinel, pg-hash, deleted-binds, moved-bind, stack-folder, files-only, stack-selection, clone-ownership, clone-sandbox, revert-rollback, shutdown-holds, hook-cleanup, hold-required, incremental-fidelity, shared-writers, restore-crash, drill-killed, rollback-interrupted, create-refused, special-entries, disk-full, cancellation, two-hosts, mutual-tls-host, object-lock, fixtures-<release>, adopted-versions, restore-targets, journey-backup, journey-restore, journey-schedules, journey-node, shipped-limits, shipped-topology, proxy-trust, helper-authority, archive-names, journey-passkeys)" ;;
 esac

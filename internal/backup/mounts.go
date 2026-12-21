@@ -195,7 +195,7 @@ func snapshotCapableFS(fs string) bool {
 func candidateMounts(mounts []types.MountPoint) []MountInfo {
 	var out []MountInfo
 	for _, m := range mounts {
-		if m.Destination == "" {
+		if m.Destination == "" || dockercli.MemberReadsAsOption(m.Destination) {
 			continue
 		}
 		switch string(m.Type) {
@@ -414,7 +414,7 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 	// raw copy — so show it unselected with that reason (unless the user has
 	// explicitly kept it in a remembered selection).
 	eng := detectDBEngine(insp.Config.Image, insp.Config.Env)
-	dir := dockercli.DBDataDir(eng)
+	dir := dockercli.DatabaseDataDir(eng, insp.Config.Env)
 	// F126: an all-in-one image keeps its bundled server's data wherever the APP
 	// puts it, not at the engine image's default — so the picker has to name the
 	// declared path, or the operator sees a large "postgres" folder with no
@@ -425,6 +425,11 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 		}
 	}
 	if eng != "" && dir != "" {
+		destinations := make([]string, 0, len(cands))
+		for _, candidate := range cands {
+			destinations = append(destinations, candidate.Destination)
+		}
+		dir = dataMountFor(dir, destinations)
 		for i := range cands {
 			if cands[i].Destination == dir && !selSet[dir] {
 				cands[i].Selected = false
@@ -565,6 +570,29 @@ func (e *Engine) captureBindRoots(ctx context.Context, cli *client.Client, insp 
 		man.Format.Layout += ", " + bindFileArchivePrefix + "*"
 	}
 	return volDests, refs, fileSkips
+}
+
+// dataMountFor is the mount a database's data directory lives in: the mount at
+// that very path, or else the closest one above it. PostgreSQL 18 keeps its data
+// in /var/lib/postgresql/18/docker under a mount of /var/lib/postgresql, and that
+// whole mount is the database's, so it is captured by the dump and never as raw
+// files, and a restore never writes raw files into it. With no mount holding the
+// directory, the directory itself is returned. Pure.
+func dataMountFor(dataDir string, destinations []string) string {
+	if dataDir == "" {
+		return ""
+	}
+	holder := ""
+	for _, destination := range destinations {
+		holds := destination == dataDir || strings.HasPrefix(dataDir, strings.TrimSuffix(destination, "/")+"/")
+		if holds && len(destination) > len(holder) {
+			holder = destination
+		}
+	}
+	if holder == "" {
+		return dataDir
+	}
+	return holder
 }
 
 // selectMounts decides which mount destinations a backup run captures and the
@@ -809,6 +837,9 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	for _, m := range cands {
 		offeredNow = append(offeredNow, m.Destination)
 	}
+	// What is left out for the dump is the MOUNT the data lives in, which on
+	// PostgreSQL 18 is a folder above the data directory, not the directory itself.
+	dumpedDataDir = dataMountFor(dumpedDataDir, offeredNow)
 
 	var chosen map[string]bool
 	switch {

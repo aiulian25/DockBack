@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -87,7 +88,7 @@ func TestProjectFolderRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(restored, "README.md"), []byte("the operator's newer README\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	kept, err := RestoreProjectFolder(ctx, c, restored, &archive)
+	kept, err := RestoreProjectFolder(ctx, c, restored, "", &archive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func TestRestoringAProjectFolderCreatesItAndTouchesNothingBesideIt(t *testing.T)
 	}
 
 	gone := filepath.Join(stacks, "app")
-	if _, err := RestoreProjectFolder(ctx, c, gone, &archive); err != nil {
+	if _, err := RestoreProjectFolder(ctx, c, gone, "", &archive); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(gone, "README.md")); string(got) != "how to run this stack\n" {
@@ -166,5 +167,42 @@ func TestOpenProjectFolderRefusesAMissingFolder(t *testing.T) {
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Errorf("the attempt created the folder it was reading: %v", err)
+	}
+}
+
+// A cross-host restore brought the project's files back under the uid they had
+// on the source machine, which named another user on the target. The files it
+// adds go to the owner it is given; a file already there keeps its own.
+func TestRestoredProjectFilesGoToTheOwnerTheyAreGiven(t *testing.T) {
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	source := filepath.Join(t.TempDir(), "app")
+	writeFiles(t, source, map[string]string{"README.md": "how to run this stack\n", "scripts/start.sh": "#!/bin/sh\n"})
+	folder, err := OpenProjectFolder(ctx, c, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer folder.Close()
+	var archive bytes.Buffer
+	if _, err := folder.Tar(ctx, []string{"README.md", "scripts", "scripts/start.sh"}, &archive, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := filepath.Join(t.TempDir(), "app")
+	writeFiles(t, restored, map[string]string{"README.md": "the operator's own\n"})
+	giveTo(t, filepath.Join(restored, "README.md"), standingUser, standingGroup)
+	if _, err := RestoreProjectFolder(ctx, c, restored, fmt.Sprintf("%d:%d", restoreUser, restoreGroup), &archive); err != nil {
+		t.Fatal(err)
+	}
+	owners := map[string]int{
+		filepath.Join(restored, "README.md"):        standingUser,
+		filepath.Join(restored, "scripts"):          restoreUser,
+		filepath.Join(restored, "scripts/start.sh"): restoreUser,
+	}
+	for path, want := range owners {
+		if got := userOf(t, path); got != want {
+			t.Errorf("%s is owned by user %d, want %d", path, got, want)
+		}
 	}
 }

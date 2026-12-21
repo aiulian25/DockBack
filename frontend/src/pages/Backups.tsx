@@ -921,9 +921,10 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   const [asName, setAsName] = useState(""); // the clone's container name
   // "Reconstruct stack on host": on a DR recreate, rebuild the on-host stack
   // folder + compose file so a restore onto a fresh machine reproduces the
-  // organized <base>/<stack>/ layout. Opt-in (default off). The base dir (for
-  // non-compose containers) is remembered client-side for convenience.
-  const [reconstructHost, setReconstructHost] = useState(false);
+  // organized <base>/<stack>/ layout. null until the operator ticks or unticks
+  // it: the default is on for a stack member restored to another machine. The
+  // base dir (for non-compose containers) is remembered client-side.
+  const [reconstructChoice, setReconstructHost] = useState<boolean | null>(null);
   // #8: off by default — reproducing the source is the default, and the
   // capture-time finding is what tells the operator this choice exists.
   const [promoteRestart, setPromoteRestart] = useState(false);
@@ -948,6 +949,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   const [remapFrom, setRemapFrom] = useState("");
   const [remapTo, setRemapTo] = useState("");
   const crossHostSel = restoreNode !== b.node_id;
+  const reconstructHost = reconstructChoice ?? (crossHostSel && Boolean(b.stack));
   // Prefill the IP fields from the node addresses when the user first enables remap.
   useEffect(() => {
     if (!remapIP) return;
@@ -1522,7 +1524,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
       nodeID: b.node_id, project: b.stack,
       group: safe(b.manifest_json)?.consistency_group || undefined,
       targetNode: restoreNode, recreate, snapshot,
-      reconstructHost, hostBaseDir: hostBaseDir.trim() || undefined,
+      reconstructHost: reconstructChoice ?? undefined, hostBaseDir: hostBaseDir.trim() || undefined,
       remapIP, remapFrom: remapFrom.trim(), remapTo: remapTo.trim(),
       remapPath, pathFrom: pathFrom.trim(), pathTo: pathTo.trim(),
       // F214: the drawer was already reading from a chosen copy — carry it
@@ -2361,7 +2363,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
               </span>
             </label>
             {/* Reconstruct the on-host stack layout (folder + compose file) when the
-                container is recreated — for restoring onto a fresh machine. Opt-in. */}
+                container is recreated — for restoring onto a fresh machine. */}
             <label className="flex cursor-pointer items-start gap-2 rounded border border-outline-variant/50 bg-surface-lowest px-3 py-2 text-sm text-on-surface-variant">
               <input type="checkbox" className="mt-0.5" checked={reconstructHost} onChange={(e) => setReconstructHost(e.target.checked)} disabled={optsLocked} />
               <span>

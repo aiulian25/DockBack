@@ -307,10 +307,18 @@ docker compose logs dockback | grep -i generated
 
 ### Verify a release, pin it, and roll back
 
-`docker compose up -d` runs `ghcr.io/aiulian25/dockback:latest`, a tag that moves
-with every release. To know exactly which release you run, and to be able to go
-back to it, name the image by its **digest**: the one name an image has that
-cannot be pointed at something else.
+`docker compose up -d` runs the release named in `docker-compose.yml` by its
+**digest**: the one name an image has that cannot be pointed at something else.
+A tag that moved, or an image swapped in the registry, is refused instead of run.
+That digest is the one DockBack's release workflow signed, and each release moves
+the line forward, so **`git pull` is how you upgrade**: `docker compose pull` on
+its own keeps you on the release you have. An automatic updater such as
+Watchtower no longer moves DockBack either; that is deliberate.
+
+To choose the release yourself, check its signature, or go back to an earlier
+one, set `DOCKBACK_IMAGE` in `.env` as below. Setting it to
+`ghcr.io/aiulian25/dockback:latest` brings back the moving tag, and with it the
+risk this default avoids.
 
 **1. Get the digest of the release you want.** Every release has a version tag:
 
@@ -350,8 +358,9 @@ DOCKBACK_IMAGE=ghcr.io/aiulian25/dockback@sha256:<the digest you verified>
 then `docker compose up -d`. DockBack now stays on that image until you change
 that line: neither `docker compose pull` nor a new `latest` replaces it.
 
-**To upgrade,** do the three steps for the new version, and keep the digest you
-are leaving. Take a backup of DockBack itself first (**Settings → Advanced →
+**To upgrade,** without `DOCKBACK_IMAGE`: `git pull`, then `docker compose up -d`.
+With it: do the three steps for the new version, and keep the digest you are
+leaving. Take a backup of DockBack itself first (**Settings → Advanced →
 Application Backup & Restore**).
 
 **To roll back,** put the previous digest back in `DOCKBACK_IMAGE` and run

@@ -175,7 +175,7 @@ func TestEachHostHelperIsGivenOnlyWhatItWorksOn(t *testing.T) {
 			return err
 		}, givenWritable(app)},
 		{"restoring the project's folder", func() error {
-			_, err := RestoreProjectFolder(ctx, c, app, &archive)
+			_, err := RestoreProjectFolder(ctx, c, app, "", &archive)
 			return err
 		}, givenWritable(app)},
 	}

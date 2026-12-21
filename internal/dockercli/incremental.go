@@ -3,6 +3,7 @@ package dockercli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -18,14 +19,8 @@ import (
 // tar already uses (PLAN §2.12), so they work even for distroless app containers that
 // lack `find`/`stat`/`tar` themselves, and inherit the same isolation boundary.
 
-// MaxIndexBytes caps the file-index listing captured from a sidecar so a
-// pathological volume (millions of tiny files) can't exhaust memory building the
-// index. ~512 MiB ≈ several million files at ~60 bytes/line; well past any real
-// volume, and a hard stop rather than an OOM.
-const MaxIndexBytes = 512 << 20
-
 // CaptureSidecarRO runs cmd in a sidecar given the target's mounts read-only
-// and returns its stdout, bounded by MaxIndexBytes. Used to build the volume file
+// and returns its stdout, bounded by MaxListingBytes (listingmemory.go). Used to build the volume file
 // index for an incremental backup (F61) via an inventory command. Read-only: it can never
 // mutate the target's data.
 // CaptureSidecarInNetns runs a command inside the TARGET's network namespace and
@@ -125,6 +120,9 @@ func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	return stdout.Bytes(), nil
 }
 
+// ErrListingTooLarge is a listing past what DockBack's memory limit allows.
+var ErrListingTooLarge = errors.New("too many files to list within DockBack's memory limit (raise DOCKBACK_MEM_LIMIT to allow more)")
+
 func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cmd []string) ([]byte, error) {
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
@@ -154,7 +152,8 @@ func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cm
 
 	var stdout, stderr bytes.Buffer
 	// Bound stdout; stderr (stat errors on vanished files) is captured but not fatal.
-	lw := &limitedWriter{w: &stdout, n: MaxIndexBytes}
+	maxBytes := MaxListingBytes()
+	lw := &limitedWriter{w: &stdout, n: maxBytes}
 	_, copyErr := stdcopy.StdCopy(lw, &stderr, att.Reader)
 	att.Close()
 
@@ -172,7 +171,7 @@ func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cm
 		return nil, fmt.Errorf("index sidecar timed out")
 	}
 	if lw.over {
-		return nil, fmt.Errorf("volume file index exceeds %d bytes — too many files for an incremental backup", MaxIndexBytes)
+		return nil, fmt.Errorf("%w: the listing passed %d MiB", ErrListingTooLarge, maxBytes>>20)
 	}
 	if copyErr != nil {
 		return nil, copyErr
@@ -192,6 +191,12 @@ func TarVolumeEntries(ctx context.Context, c *client.Client, targetID string, re
 func tarFromList(ctx context.Context, c *client.Client, targetID string, relPaths []string, tarFlags string) (io.ReadCloser, error) {
 	if len(relPaths) == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	// GNU tar reads an option line in a -T list as an option, -C included.
+	for _, p := range relPaths {
+		if MemberReadsAsOption(p) {
+			return nil, fmt.Errorf("%w: %s", ErrMountReadsAsOption, p)
+		}
 	}
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
