@@ -564,7 +564,11 @@ export interface RunbookLoc { name: string; type: string; status?: string; detai
 export interface RunbookSkipped { destination: string; type: string; reason: string; bytes?: number; covered_by?: string; } // covered_by (F83): captured via another container's backups — listed, not PARTIAL
 // F82: one row of the stack-restore plan preview — mirrors the backend's exact
 // restore selection/order so the dialog shows what WILL happen before confirm.
+export interface PortainerGitSource { id: number; url: string; type: string }
+export interface PortainerGit { source_id: number; url: string; reference: string; file: string; commit?: string }
 export interface StackPlanEntry {
+  portainer_git?: PortainerGit;
+  portainer_file?: string;
   order: number; service: string; backup_id: string; target_name: string;
   created_at: number; verified: string; data_tier: boolean;
   partial: boolean; incremental: boolean; group_id?: string;
@@ -1194,7 +1198,9 @@ export const api = {
   // `id` is the SOURCE node (where the stack's backups are cataloged). Pass
   // opts.target_node to restore onto a DIFFERENT node (cross-host DR); omit it for
   // an in-place restore.
-  restoreStack: (id: string, project: string, opts?: { register_with_portainer?: boolean; portainer_token?: string; recreate?: boolean; snapshot?: boolean; promote_restart_policy?: boolean; inject_healthchecks?: boolean; reconstruct_host?: boolean; host_base_dir?: string; target_node?: string; remap_ip?: boolean; remap_from_ip?: string; remap_to_ip?: string; remap_domain?: boolean; remap_from_domain?: string; remap_to_domain?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; group?: string; new_site_address?: string; new_upstream_address?: string; private_key?: string; password?: string; code?: string; services?: string[]; source?: string; confirm_missing?: boolean; confirm_missing_devices?: boolean; confirm_missing_networks?: boolean; allow_different_image?: boolean; files_only?: boolean }) => {
+  portainerGitSources: (id: string, portainer_token?: string) =>
+    req<PortainerGitSource[]>("POST", `/api/nodes/${encodeURIComponent(id)}/portainer/git-sources`, { portainer_token }),
+  restoreStack: (id: string, project: string, opts?: { portainer_git?: PortainerGit; register_with_portainer?: boolean; portainer_token?: string; recreate?: boolean; snapshot?: boolean; promote_restart_policy?: boolean; inject_healthchecks?: boolean; reconstruct_host?: boolean; host_base_dir?: string; target_node?: string; remap_ip?: boolean; remap_from_ip?: string; remap_to_ip?: string; remap_domain?: boolean; remap_from_domain?: string; remap_to_domain?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; group?: string; new_site_address?: string; new_upstream_address?: string; private_key?: string; password?: string; code?: string; services?: string[]; source?: string; confirm_missing?: boolean; confirm_missing_devices?: boolean; confirm_missing_networks?: boolean; allow_different_image?: boolean; files_only?: boolean }) => {
     const qs = new URLSearchParams();
     // F173: the two optional address changes, same as the single-service restore.
     if (opts?.new_site_address) qs.set("new_site_address", opts.new_site_address);
@@ -1233,12 +1239,13 @@ export const api = {
     // a URL lands in proxy access logs, browser history and Referer headers, and
     // this key unlocks every backup. Everything else stays a query param, so a
     // caller that sends no key is byte-for-byte unchanged.
-    const body: Record<string, string | boolean> = {};
+    const body: Record<string, string | boolean | PortainerGit> = {};
     if (opts?.private_key) body.private_key = opts.private_key;
     // F210: step-up credentials for a protected member, in the body for the same
     // reason the key is.
     if (opts?.password) { body.password = opts.password; if (opts.code) body.code = opts.code; }
     if (opts?.register_with_portainer) body.register_with_portainer = true;
+    if (opts?.portainer_git) body.portainer_git = opts.portainer_git;
     if (opts?.portainer_token !== undefined) body.portainer_token = opts.portainer_token;
     return req<{ status: string }>("POST", `/api/nodes/${id}/stacks/${encodeURIComponent(project)}/restore${q ? `?${q}` : ""}`, body);
   },

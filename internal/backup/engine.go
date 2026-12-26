@@ -879,7 +879,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 
 	// 2b-ii) Also capture the GENUINE host compose file(s) and the stack's .env
 	// (F57/F231) — from every transport, not only over SSH.
-	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, opts.NodeID, insp, work); anyFile {
+	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, opts.NodeID, insp, work, man); anyFile {
 		man.HasOriginalCompose = hasCompose
 		man.Format.Layout += ", config/original-compose/*"
 	}
@@ -3670,7 +3670,7 @@ func (e *Engine) hostFileReaderFor(cli *client.Client, nodeID string) hostFileRe
 // anyFile reports whether ANYTHING landed under original-compose/ — a compose
 // file or just the .env — so the caller can describe the archive's layout
 // truthfully even when only the .env was captured.
-func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client, id, nodeID string, insp types.ContainerJSON, work string) (hasCompose, anyFile bool) {
+func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client, id, nodeID string, insp types.ContainerJSON, work string, man *Manifest) (hasCompose, anyFile bool) {
 	if e.Reg == nil || insp.Config == nil {
 		return false, false
 	}
@@ -3689,7 +3689,7 @@ func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client,
 	}
 	if root := portainerRoot(nodeID, setting, insp.Config.Labels[composeWorkingDirLabel]); root != "" {
 		var err error
-		readHostFile, envLabel, err = e.portainerReader(ctx, cli, id, nodeID, setting, root, insp)
+		readHostFile, envLabel, err = e.portainerReader(ctx, cli, id, nodeID, setting, root, insp, man)
 		if err != nil {
 			e.logf(id, "WARN", "Portainer originals unavailable: %v", err)
 			return false, false

@@ -89,8 +89,9 @@ func (member *stackService) hasItsBackup() bool {
 
 // StackRestoreOptions controls a stack-wide restore.
 type StackRestoreOptions struct {
-	PortainerToken  string `json:"-"`
-	UseSavedManager bool   `json:"-"`
+	PortainerGit    *PortainerGit `json:"-"`
+	PortainerToken  string        `json:"-"`
+	UseSavedManager bool          `json:"-"`
 	// Recreate turns the restore into a "Revert update": each service is
 	// recreated from its backup's image digest (rolling a bad upgrade back to the
 	// backed-up version), not just re-filled with data into the current container.
@@ -356,6 +357,9 @@ func selectStackServicesFrom(all []*store.Backup, project, groupID string) (map[
 // from the destructive run. TargetName/StackWorkingDir feed the API's target
 // folder resolution and are not serialized redundantly.
 type StackPlanEntry struct {
+	PortainerGit  *PortainerGit `json:"portainer_git,omitempty"`
+	PortainerFile string        `json:"portainer_file,omitempty"`
+
 	Order       int    `json:"order"`
 	Service     string `json:"service"`
 	BackupID    string `json:"backup_id"`
@@ -455,6 +459,8 @@ func planStackFrom(all []*store.Backup, project, groupID string) ([]StackPlanEnt
 			WriteOnly:       IsWriteOnly(s.man),
 			Atomic:          s.man != nil && s.man.StackAtomic != nil && len(s.man.StackAtomic.Members) >= 2,
 			StackWorkingDir: s.man.StackWorkingDir,
+			PortainerGit:    s.man.PortainerGit,
+			PortainerFile:   portainerComposePath(s.man),
 		})
 	}
 	return out, blocked, nil

@@ -769,7 +769,9 @@ For this transport, remote Docker data uses SSH even when Portainer manages the 
 
 ### Verify and restore a stack
 
-1. Take an app-consistent stack backup. Check the service logs for the original
+1. Choose a maintenance window for an app-consistent stack backup. This
+   mode can pause running application containers even when ordinary backups
+   have quiescing disabled. Check the service logs for the original
    Compose file and any saved `stack.env`. **Restore stack → Portainer files**
    downloads a decrypted ZIP for inspection. Protect it like a password.
 2. If the stack still exists, use the regular in-place restore. For a deleted
@@ -779,7 +781,8 @@ For this transport, remote Docker data uses SSH even when Portainer manages the 
 3. Select a complete verified recovery point. Choose **Register missing stack in
    Portainer**. API nodes use their saved manager credential. For local socket
    or SSH nodes, enter a separate deployment token for this restore only.
-   Choose **Register and restore** and confirm your DockBack credentials.
+   For Git stacks, review the Git options below before choosing **Register
+   and restore** and confirming your DockBack credentials.
 4. Check the application and take another backup. If a deployment times out or a
    data restore fails, inspect Portainer before retrying. A registered stack can
    remain. For a healthy deployment, retry the same point with registration off.
@@ -789,6 +792,36 @@ socket environment or its linked standard agent. It supports one
 self-contained Compose file, one container per service and simple single-line
 `NAME=value` variables. Preserve Git sources, registry credentials, external
 secrets and Portainer access policies separately. A new stack gets a new ID.
+### Restoring a Portainer Git stack
+
+In **Backups**, open a saved member and choose **Restore stack**. Confirm the
+snapshot date and service list. A complete app-consistent group represents one
+point in time. The latest backup of each service can span several dates.
+
+With **Register missing stack in Portainer** selected, review **Keep stack
+linked to Git** before confirming. New backups taken through the Portainer API
+or an authenticated SSH agent connection can preselect the Git source,
+reference and relative Compose path. For local socket, direct SSH and older
+backups, tick the Git option, choose **Load Portainer Git sources**, select
+the original repository and verify the reference and path. If a source has
+been deleted, add the same repository and credentials in Portainer and choose
+the replacement source. The manager must support Git sources and file preview
+(tested with Portainer CE 2.45.6). Repository URLs must use HTTP or HTTPS
+without embedded credentials or query parameters. Prefer HTTPS.
+
+Portainer checks out the current reference. The recorded commit is for
+comparison only. DockBack checks the Compose file against the archive before
+creation and checks the deployed file, source, reference, path and variables
+before restoring data. A mismatch during deployment can leave a running
+stack. Inspect the restore log and Portainer before retrying. To use the
+saved YAML on its own, clear **Keep stack linked to Git**. That creates an
+editable stack without a repository connection.
+
+Keep the DockBack encryption key outside the Docker host. Keep a separate
+copy of the repository, related files, build contexts and credentials. Changes outside the Compose file and changes to image tags can
+affect the recovered application. Recreate access rules, automatic updates
+and webhooks in Portainer and update any callers that use the old stack ID.
+
 Leave `DOCKBACK_PORTAINER_CONTAINER` unset to disable capture on socket and SSH nodes. Explicit Portainer API connections are independent of that setting.
 
 ## No lock-in — restore without DockBack

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -135,6 +136,8 @@ type portainerVar struct {
 	Value string `json:"value"`
 }
 type portainerStack struct {
+	GitSourceID            int
+	GitConfig              *struct{ URL, ReferenceName, ConfigFilePath, ConfigHash string }
 	EntryPoint             string
 	Env                    []portainerVar
 	AdditionalFiles        []string
@@ -299,23 +302,32 @@ func (e *Engine) registerPortainer(ctx context.Context, nodeID, project string, 
 			}
 		}
 	}
-	e.logf("stack:"+project, "INFO", "Creating missing stack in Portainer on manager %s endpoint %d", manager, endpoint)
 	var st portainerStack
-	if err = p.call(ctx, fmt.Sprintf("stacks/create/standalone/string?endpointId=%d", endpoint), payload, &st); err != nil {
+	kind := "string"
+	var input any = payload
+	if git := opts.PortainerGit; git != nil {
+		input, err = p.gitPayload(ctx, *git, payload, members)
+		if err != nil {
+			return err
+		}
+		kind = "repository"
+	}
+	e.logf("stack:"+project, "INFO", "Creating missing stack in Portainer on manager %s endpoint %d", manager, endpoint)
+	if err = p.call(ctx, fmt.Sprintf("stacks/create/standalone/%s?endpointId=%d", kind, endpoint), input, &st); err != nil {
 		return fmt.Errorf("%w. Check Portainer before retrying. No data restore started", err)
 	}
 	if st.ID < 1 || st.EndpointID != endpoint || st.Name != project || st.ProjectPath != fmt.Sprintf("/data/compose/%d", st.ID) {
 		return errors.New("unexpected Portainer stack identity. Check Portainer before retrying")
 	}
 	e.logf("stack:"+project, "INFO", "Portainer assigned stack ID %d. Waiting for the registered services", st.ID)
-	if err = p.awaitServices(ctx, cli, st, members); err != nil {
+	if err = p.awaitServices(ctx, cli, st, members, opts.PortainerGit, payload); err != nil {
 		return fmt.Errorf("Portainer stack %d needs attention: %w. No data restore started", st.ID, err)
 	}
 	e.logf("stack:"+project, "INFO", "Portainer stack %d is ready. Restoring data in place", st.ID)
 	return nil
 }
 
-func (p *portainerAPI) awaitServices(ctx context.Context, cli *client.Client, st portainerStack, members map[string]*stackService) error {
+func (p *portainerAPI) awaitServices(ctx context.Context, cli *client.Client, st portainerStack, members map[string]*stackService, git *PortainerGit, expected portainerPayload) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	for {
@@ -324,6 +336,16 @@ func (p *portainerAPI) awaitServices(ctx context.Context, cli *client.Client, st
 			return err
 		}
 		if current.Status == 1 && current.EndpointID == st.EndpointID && current.Name == st.Name {
+			if current.ID != st.ID || current.ProjectPath != st.ProjectPath {
+				return errors.New("Portainer stack identity changed")
+			}
+			workDir := st.ProjectPath
+			if git != nil {
+				workDir = path.Join(st.ProjectPath, path.Dir(git.File))
+				if err := p.verifyGitCheckout(ctx, current, *git, expected); err != nil {
+					return err
+				}
+			}
 			all, err := cli.ContainerList(ctx, container.ListOptions{All: true})
 			if err != nil {
 				return err
@@ -336,7 +358,7 @@ func (p *portainerAPI) awaitServices(ctx context.Context, cli *client.Client, st
 				}
 				svc := l["com.docker.compose.service"]
 				m := members[svc]
-				if m == nil || ready[svc] != "" || l[composeWorkingDirLabel] != st.ProjectPath || len(c.Names) == 0 || strings.TrimPrefix(c.Names[0], "/") != m.man.TargetName {
+				if m == nil || ready[svc] != "" || l[composeWorkingDirLabel] != workDir || len(c.Names) == 0 || strings.TrimPrefix(c.Names[0], "/") != m.man.TargetName {
 					return errors.New("container names, services or Portainer stack IDs do not match")
 				}
 				if c.State != "running" || strings.Contains(c.Status, "(health: starting)") || strings.Contains(c.Status, "(unhealthy)") {

@@ -17,7 +17,7 @@ import { ipFromNodeAddr } from "../lib/nodeAddress";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { ChevronRight, RotateCcw, Loader2, Database, Box, AlertTriangle, Info, Layers, ShieldCheck, Lock, HardDrive, Download } from "lucide-react";
 import { baseDirInvalid, baseDirProblem } from "../lib/absoluteBase";
-import { api, RestoreNeedsConfirmError, BindSourcePlan, CrossRestoreDefaults, Node, RestoreCapacity, StackRestorePlan, StepUpError, fmtAgo, fmtBytes } from "../api";
+import { api, RestoreNeedsConfirmError, BindSourcePlan, CrossRestoreDefaults, Node, PortainerGit, PortainerGitSource, RestoreCapacity, StackRestorePlan, StepUpError, fmtAgo, fmtBytes } from "../api";
 import { Button, Card, Chip, Select } from "../components/ui";
 import StepUpPrompt from "../components/StepUpPrompt";
 import ExportDownloadButton from "../components/ExportDownloadButton";
@@ -195,9 +195,59 @@ export default function StackRestore() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceNodeID, project, group, deselected, reconstructHost, hostBaseDir, remapPath, pathFrom, pathTo, targetNode]);
 
+  const savedGit = plan?.services.find(s => s.portainer_git)?.portainer_git;
+  const [gitChoice, setGitChoice] = useState<boolean | null>(null);
+  const [gitSources, setGitSources] = useState<PortainerGitSource[] | null>(null);
+  const [gitSource, setGitSource] = useState<PortainerGitSource>();
+  const [gitRef, setGitRef] = useState("refs/heads/main");
+  const [gitFile, setGitFile] = useState<string>();
+  const [gitLoading, setGitLoading] = useState(false);
+  const [gitError, setGitError] = useState("");
+  const gitRequest = useRef(0);
+  const useGit = gitChoice ?? !!savedGit;
+  const reference = savedGit?.reference ?? gitRef.trim();
+  const file = savedGit?.file ?? gitFile ?? plan?.services[0]?.portainer_file ?? "docker-compose.yml";
+  const gitLink: PortainerGit | undefined = gitSource
+    ? { source_id: gitSource.id, url: gitSource.url, reference, file: file.trim() }
+    : gitSources === null ? savedGit : undefined;
+
+  useEffect(() => {
+    setGitChoice(null);
+    setGitFile(undefined);
+    setGitRef("refs/heads/main");
+  }, [sourceNodeID, project, group, register]);
+
+  useEffect(() => {
+    gitRequest.current++;
+    setGitSources(null);
+    setGitSource(undefined);
+    setGitError("");
+    setGitLoading(false);
+  }, [sourceNodeID, project, group, register, portainerToken, savedGit?.url]);
+
+  async function loadGitSources() {
+    const request = ++gitRequest.current;
+    setGitLoading(true);
+    setGitError("");
+    setGitSource(undefined);
+    setGitSources([]);
+    try {
+      const sources = await api.portainerGitSources(sourceNodeID, native ? undefined : portainerToken.trim());
+      if (request !== gitRequest.current) return;
+      const matching = sources.filter(s => !savedGit || s.url === savedGit.url);
+      setGitSources(matching);
+      if (!matching.length) setGitError("No matching Git source. Add the repository in Portainer and load sources again.");
+    } catch (e) {
+      if (request === gitRequest.current) setGitError(e instanceof Error ? e.message : "Could not load Git sources");
+    } finally {
+      if (request === gitRequest.current) setGitLoading(false);
+    }
+  }
+
   // Everything the destructive confirm agrees to, as one request.
   const reviewedOptions = (): RestoreOptions => ({
     recreate, snapshot, target_node: targetNode,
+    ...(register && useGit && gitLink ? { portainer_git: gitLink } : {}),
     ...(register ? native ? { register_with_portainer: true } : { portainer_token: portainerToken.trim() } : {}),
     // F213: only a partial restore names its services. The engine reads any list
     // as partial, and a partial restore does not write the compose file it rebuilt.
@@ -225,7 +275,7 @@ export default function StackRestore() {
     const total = plan?.services.length || 0;
     const scope = partial ? `${n} of ${total} service(s)` : `ALL ${n} service(s)`;
     const head = register
-      ? `Create "${project}" on ${targetName} via Portainer on ${managerName} from the saved Compose file and variables. Services start before their data is restored. This will restore ${scope} in place.`
+      ? `Create "${project}" on ${targetName} via Portainer on ${managerName} from ${useGit && gitLink ? `Git ${gitLink.url} at ${gitLink.reference} (${gitLink.file})` : "archived YAML without a Git link"} and the saved variables. Services start before their data is restored. This will restore ${scope} in place.`
       : recreate
       ? `REVERT STACK UPDATE "${project}" — recreate ${scope} from the planned backups' saved images (rolling a broken upgrade back), in the order shown, on node ${targetName}${crossHost ? " (CROSS-HOST)" : ""}.`
       : `RESTORE STACK "${project}" — recreate and restore ${scope} in the order shown on node ${targetName}${crossHost ? " (CROSS-HOST — recreating the stack there)" : ""}.`;
@@ -348,7 +398,7 @@ export default function StackRestore() {
     (reconstructHost && baseDirInvalid(hostBaseDir));
   const registrationConflict = !plan?.portainer_enabled || keptServices.some((s) => s.partial || s.verified !== "verified") ||
     crossHost || partial || recreate || filesOnly || reconstructHost || remapIP || remapDomain || remapPath || needsKey || skippedLive.length > 0;
-  const blocked = (register && ((!native && !portainerToken.trim()) || registrationConflict)) || busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
+  const blocked = (register && ((!native && !portainerToken.trim()) || registrationConflict || (useGit && (gitLoading || !gitLink?.reference || !gitLink.file)))) || busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
   const targetName = nodes.find((n) => n.id === targetNode)?.name || targetNode;
   // The prompt completes the request that was confirmed, so it is offered only
   // while the page still shows that request. Any other choice, including one made
@@ -458,7 +508,7 @@ export default function StackRestore() {
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                           {s.data_tier ? <Database size={13} className="shrink-0 text-secondary" /> : <Box size={13} className="shrink-0 text-on-surface-variant" />}
                           <span className="min-w-0 break-all font-semibold text-on-surface">{s.service}</span>
-                          <span className="text-xs text-on-surface-variant">restores from {fmtAgo(s.created_at)}</span>
+                          <span className="text-xs text-on-surface-variant">restores from {s.created_at ? new Date(s.created_at * 1000).toLocaleString() : "unknown time"} ({fmtAgo(s.created_at)})</span>
                           {s.verified === "verified" && <Chip kind="ok"><ShieldCheck size={11} /> Verified</Chip>}
                           {s.verified !== "verified" && <Chip kind="warn">{s.verified || "unverified"}</Chip>}
                           {s.write_only && <Chip kind="info"><Lock size={11} /> write-only</Chip>}
@@ -798,8 +848,9 @@ export default function StackRestore() {
                 }} />
                 Register missing stack in Portainer
               </label>
-              <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Deploy the saved YAML and variables, then restore data in place. Existing stacks are left alone.</p>
+              <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Deploy the stack with saved variables, then restore data in place. Existing stacks are left alone.</p>
               {register && <>
+                {!group && <p className="my-2 text-xs text-warning">Using the latest backup of each service. Check the dates above. This can differ from the backup you opened.</p>}
                 <p className="my-2 text-xs text-error">Services can start with empty data before recovery. Isolate any external side effects first.</p>
                 {native ? <p className="text-xs">Register on environment #{sourceServer.portainer_endpoint} using the saved Portainer account. This requires stack deployment rights.</p> : <>
                 <label className="text-xs">Portainer access token for this run
@@ -807,6 +858,35 @@ export default function StackRestore() {
                     className="mt-1 w-full rounded border border-outline-variant bg-surface-lowest px-3 py-2 text-sm" />
                 </label>
                 <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from {managerName} → Portainer → My account → Access tokens. DockBack does not save it.</p></>}
+                <label className="mt-3 flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={useGit} onChange={e => setGitChoice(e.target.checked)} />
+                  Keep stack linked to Git
+                </label>
+                {useGit ? <div className="mt-2 space-y-2 text-xs">
+                  {savedGit && <p className="break-all">{savedGit.url} · source #{savedGit.source_id} · {reference} · {file}
+                    {savedGit.commit && <> · backed up at {savedGit.commit.slice(0, 12)}</>}</p>}
+                  <p>Portainer deploys the current Git reference. DockBack compares the Compose file with the backup. Other repository files and image tags may have changed.</p>
+                  <Button variant="secondary" onClick={loadGitSources} disabled={gitLoading || (!native && !portainerToken.trim())}>
+                    {gitLoading ? "Loading…" : savedGit ? "Choose replacement Git source" : "Load Portainer Git sources"}
+                  </Button>
+                  {gitError && <p className="text-error">{gitError}</p>}
+                  {!!gitSources?.length && <label className="block">Portainer Git source
+                    <select className="mt-1 w-full rounded bg-surface-lowest p-2" value={gitSource?.id ?? ""}
+                      onChange={e => setGitSource(gitSources.find(s => s.id === Number(e.target.value)))}>
+                      <option value="">Choose the original repository</option>
+                      {gitSources.map(s => <option key={s.id} value={s.id}>#{s.id} · {s.url}</option>)}
+                    </select>
+                  </label>}
+                  {!savedGit && <>
+                    <label className="block">Git reference
+                      <input className="mt-1 w-full rounded bg-surface-lowest p-2" value={gitRef} onChange={e => setGitRef(e.target.value)} />
+                    </label>
+                    <label className="block">Compose path in repository
+                      <input className="mt-1 w-full rounded bg-surface-lowest p-2" value={file} onChange={e => setGitFile(e.target.value)} />
+                    </label>
+                  </>}
+                </div> : <p className="mt-1 text-xs">Restore archived YAML without Git. For older backups or socket connections, select Git above to choose the repository manually.</p>}
+                <p className="mt-2 text-xs text-on-surface-variant">Check external secrets, networks and registry access first. Reapply Portainer access rules, automatic updates and webhooks separately.</p>
                 {registrationConflict && <p className="mt-2 text-xs text-error">Select a complete, verified backup of the entire stack on its original server. Turn off remapping, recreation and host folder reconstruction. Offline-key backups are unsupported.</p>}
               </>}
             </Card>

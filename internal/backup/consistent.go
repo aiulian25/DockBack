@@ -309,7 +309,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 		e.logf(id, "WARN", "Could not reconstruct compose file: %v", cerr)
 	}
 	// Also capture the GENUINE host compose file(s) and the stack's .env (F57/F231).
-	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, nodeID, insp, work); anyFile {
+	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, nodeID, insp, work, man); anyFile {
 		man.HasOriginalCompose = hasCompose
 		man.Format.Layout += ", config/original-compose/*"
 	}

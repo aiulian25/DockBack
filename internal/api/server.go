@@ -1380,6 +1380,7 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 
 	mux.Handle("GET /api/nodes", s.auth(http.HandlerFunc(s.handleListNodes)))
 	mux.Handle("POST /api/nodes", s.auth(s.csrf(http.HandlerFunc(s.handleAddNode))))
+	mux.Handle("POST /api/nodes/{id}/portainer/git-sources", s.auth(s.csrf(http.HandlerFunc(s.handlePortainerGitSources))))
 	mux.Handle("POST /api/nodes/portainer/trust", s.auth(s.csrf(http.HandlerFunc(s.handleTrustManager))))
 	mux.Handle("POST /api/nodes/portainer/batch", s.auth(s.csrf(http.HandlerFunc(s.handleManagerBatch))))
 	mux.Handle("POST /api/nodes/portainer", s.auth(s.csrf(http.HandlerFunc(s.handleManagerDiscovery))))

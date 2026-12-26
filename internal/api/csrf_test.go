@@ -52,6 +52,7 @@ func TestCSRFRequiredOnMutations(t *testing.T) {
 		{"POST", "/api/nodes"},
 		{"POST", "/api/nodes/test"},
 		{"POST", "/api/nodes/portainer"},
+		{"POST", "/api/nodes/n1/portainer/git-sources"},
 		{"POST", "/api/nodes/portainer/trust"},
 		{"POST", "/api/nodes/portainer/batch"},
 		{"PUT", "/api/nodes/n1"},

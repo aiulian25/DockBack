@@ -114,16 +114,16 @@ func readPortainerFile(ctx context.Context, cli *client.Client, id, root, file s
 	return portainerBytes(rc, path.Base(file), limit)
 }
 
-func (e *Engine) portainerReader(ctx context.Context, cli *client.Client, id, nodeID, setting, root string, insp types.ContainerJSON) (hostFileReader, string, error) {
+func (e *Engine) portainerReader(ctx context.Context, cli *client.Client, id, nodeID, setting, root string, insp types.ContainerJSON, man *Manifest) (hostFileReader, string, error) {
 	if m, ok := e.Reg.Manager(nodeID); ok {
-		return e.managerFiles(ctx, m, id, root, insp.Config.Labels["com.docker.compose.project"])
+		return e.managerFiles(ctx, m, id, root, insp.Config.Labels["com.docker.compose.project"], man)
 	}
 	manager, link, ok := e.Reg.PortainerNode(nodeID)
 	if !ok {
 		return nil, "", errors.New("Portainer requires a local or SSH node")
 	}
 	if link != nil {
-		if err := e.verifyAgentStack(ctx, cli, link, root, insp.Config.Labels["com.docker.compose.project"]); err != nil {
+		if err := e.verifyAgentStack(ctx, cli, link, root, insp.Config.Labels["com.docker.compose.project"], man); err != nil {
 			return nil, "", err
 		}
 		var err error
@@ -226,7 +226,7 @@ var regexpPortainerYAML = regexp.MustCompile("^[A-Za-z0-9_][A-Za-z0-9._ -]*[.]ya
 
 // API nodes need no filesystem access on the Portainer server. Only serve
 // paths that belong to the manager-verified project and selected environment.
-func (e *Engine) managerFiles(ctx context.Context, m *dockercli.Manager, job, root, project string) (hostFileReader, string, error) {
+func (e *Engine) managerFiles(ctx context.Context, m *dockercli.Manager, job, root, project string, man *Manifest) (hostFileReader, string, error) {
 	if _, err := m.Verify(ctx); err != nil {
 		return nil, "", err
 	}
@@ -238,6 +238,7 @@ func (e *Engine) managerFiles(ctx context.Context, m *dockercli.Manager, job, ro
 	if st.ID < 1 || fmt.Sprintf("/data/compose/%d", st.ID) != root || st.ProjectPath != root || st.EndpointID != m.EndpointID() || project == "" || st.Name != project || len(st.AdditionalFiles) > 0 {
 		return nil, "", errors.New("Portainer stack identity mismatch or multiple Compose files")
 	}
+	man.PortainerGit = st.gitLink()
 	entry := path.Join(root, st.EntryPoint)
 	if !validPortainerFile(root, entry) || !regexpPortainerYAML.MatchString(path.Base(entry)) {
 		return nil, "", errors.New("invalid Portainer stack entry point")

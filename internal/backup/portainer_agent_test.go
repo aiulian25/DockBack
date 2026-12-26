@@ -55,12 +55,12 @@ func TestPortainerAgentIsolation(t *testing.T) {
 	if _, err = p.boundEndpoint(ctx, link, "remote"); err == nil {
 		t.Error("accepted different manager")
 	}
-	if err = p.checkAgentStack(ctx, 4, 2, "/data/compose/4", "camera"); err != nil {
+	if err = p.checkAgentStack(ctx, 4, 2, "/data/compose/4", "camera", &Manifest{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{`{"Id":4,"Name":"camera","EndpointId":3,"ProjectPath":"/data/compose/4"}`, `{"Id":4,"Name":"other","EndpointId":2,"ProjectPath":"/data/compose/4"}`, `{"Id":4,"Name":"camera","EndpointId":2,"ProjectPath":"/data/compose/5"}`} {
 		stack = bad
-		if err = p.checkAgentStack(ctx, 4, 2, "/data/compose/4", "camera"); err == nil {
+		if err = p.checkAgentStack(ctx, 4, 2, "/data/compose/4", "camera", &Manifest{}); err == nil {
 			t.Error("accepted unrelated stack", bad)
 		}
 	}

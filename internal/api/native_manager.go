@@ -195,3 +195,22 @@ func (s *Server) nativeSecret(ctx context.Context, req addNodeReq, old *store.No
 	}
 	return nil, errors.New("choose an accessible Docker Standalone environment")
 }
+
+func (s *Server) handlePortainerGitSources(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"portainer_token"`
+	}
+	id := r.PathValue("id")
+	if readJSON(r, &req) != nil || !s.portainerEnabled(id) || len(req.Token) > 1024 || strings.ContainsAny(req.Token, "\r\n") {
+		errJSON(w, 400, "Invalid Portainer source request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	sources, err := s.engine.PortainerGitSources(ctx, id, strings.TrimSpace(req.Token))
+	if err != nil {
+		errJSON(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, sources)
+}

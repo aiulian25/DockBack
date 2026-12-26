@@ -80,7 +80,7 @@ func (p *portainerAPI) boundEndpoint(ctx context.Context, link *dockercli.AgentL
 
 // The SSH host supplies labels. Check that the manager assigns that stack to
 // the same agent before reading any files from the manager's filesystem.
-func (e *Engine) verifyAgentStack(ctx context.Context, cli *client.Client, link *dockercli.AgentLink, root, project string) error {
+func (e *Engine) verifyAgentStack(ctx context.Context, cli *client.Client, link *dockercli.AgentLink, root, project string, man *Manifest) error {
 	id, err := strconv.Atoi(path.Base(root))
 	if err != nil || id < 1 || project == "" {
 		return errors.New("invalid Portainer stack identity")
@@ -98,10 +98,10 @@ func (e *Engine) verifyAgentStack(ctx context.Context, cli *client.Client, link 
 	if err != nil {
 		return err
 	}
-	return p.checkAgentStack(ctx, id, endpoint, root, project)
+	return p.checkAgentStack(ctx, id, endpoint, root, project, man)
 }
 
-func (p *portainerAPI) checkAgentStack(ctx context.Context, id, endpoint int, root, project string) error {
+func (p *portainerAPI) checkAgentStack(ctx context.Context, id, endpoint int, root, project string, man *Manifest) error {
 	var st portainerStack
 	if err := p.call(ctx, fmt.Sprintf("stacks/%d", id), nil, &st); err != nil {
 		return err
@@ -109,6 +109,7 @@ func (p *portainerAPI) checkAgentStack(ctx context.Context, id, endpoint int, ro
 	if st.ID != id || st.EndpointID != endpoint || st.ProjectPath != root || st.Name != project {
 		return errors.New("stack does not belong to this Portainer agent")
 	}
+	man.PortainerGit = st.gitLink()
 	return nil
 }
 

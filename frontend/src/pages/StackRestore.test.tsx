@@ -48,6 +48,8 @@ let holder: HTMLDivElement;
 let root: Root;
 let restoreReplies: Response[];
 let restoreRequests: { params: URLSearchParams; body: Record<string, string> }[];
+const git = { source_id: 3, url: "https://example.test/team/repo", reference: "refs/heads/main", file: "app/compose.yaml" };
+let hasGit = false;
 let apiNode = false;
 let portainerEnabled = false;
 let confirmDialog: ReturnType<typeof vi.fn>;
@@ -60,7 +62,11 @@ async function serveFakeApi(path: string, init?: RequestInit): Promise<Response>
   }
   if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true, ...(apiNode ? { transport: "portainer", address: "https://manager:9443", portainer_endpoint: 2 } : {}) }, { id: OTHER_NODE, name: "other-node", reachable: true }]);
   if (url.pathname === `/api/nodes/${NODE}/containers` || url.pathname === "/api/nodes/local/containers") return reply(200, { containers: [], stacks: [] });
-  if (url.pathname.endsWith("/restore-plan")) return reply(200, { ...TWO_SERVICE_PLAN, portainer_enabled: portainerEnabled });
+  if (url.pathname.endsWith("/portainer/git-sources")) return reply(200, [{ id: 4, type: "git", url: git.url }]);
+  if (url.pathname.endsWith("/restore-plan")) return reply(200, {
+    ...TWO_SERVICE_PLAN, portainer_enabled: portainerEnabled,
+    services: TWO_SERVICE_PLAN.services.map(s => ({ ...s, portainer_file: git.file, portainer_git: hasGit ? git : undefined })),
+  });
   if (url.pathname.endsWith("/restore-defaults")) return reply(200, {});
   if (url.pathname.endsWith("/groups")) return reply(200, []);
   throw new Error(`the fake API has no answer for ${path}`);
@@ -75,6 +81,8 @@ beforeEach(() => {
   sessionStorage.clear();
   restoreReplies = [];
   portainerEnabled = false;
+  apiNode = false;
+  hasGit = false;
   restoreRequests = [];
   holder = document.createElement("div");
   document.body.appendChild(holder);
@@ -357,6 +365,42 @@ describe("StackRestore submits what the operator reviewed", () => {
 });
 
 describe("Portainer registration", () => {
+  const checkbox = (label: string) => [...holder.querySelectorAll("label")].find(l => l.textContent?.includes(label))!.querySelector("input")!;
+  it.each([true, false])("uses a captured Git link only when selected (%s) through fresh auth", async (keep) => {
+    apiNode = portainerEnabled = hasGit = true;
+    restoreReplies = [STEP_UP_REPLY()];
+    await openPage();
+    await clickAndSettle(checkbox("Register missing stack"));
+    expect(holder.textContent).toContain("Using the latest backup of each service");
+    expect(holder.textContent).toContain(new Date(1_700_000_000_000).toLocaleString());
+    const link = checkbox("Keep stack linked to Git");
+    expect(link.checked).toBe(true);
+    if (!keep) await clickAndSettle(link);
+    await clickAndSettle(buttonLabelled("Register and restore"));
+    await confirmPassword();
+    expect(restoreRequests).toHaveLength(2);
+    for (const r of restoreRequests) expect(r.body.portainer_git).toEqual(keep ? git : undefined);
+    expect(confirmDialog.mock.calls[0][0]).toContain(keep ? git.url : "archived YAML");
+  });
+
+  it("requires a manager source for old backups and retains the nested Compose path", async () => {
+    apiNode = portainerEnabled = true;
+    await openPage();
+    await clickAndSettle(checkbox("Register missing stack"));
+    await clickAndSettle(checkbox("Keep stack linked to Git"));
+    const submit = buttonLabelled("Register and restore");
+    expect(submit.disabled).toBe(true);
+    await clickAndSettle(buttonLabelled("Load Portainer Git sources"));
+    const select = [...holder.querySelectorAll("select")].find(s => s.textContent?.includes(git.url))!;
+    await act(async () => {
+      select.value = "4";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(submit.disabled).toBe(false);
+    await clickAndSettle(submit);
+    expect(restoreRequests[0].body.portainer_git).toEqual({ ...git, source_id: 4 });
+  });
+
   it("uses the enrolled API account through fresh authentication without resending its secret", async () => {
     apiNode = true;
     try {
