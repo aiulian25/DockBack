@@ -687,8 +687,11 @@ helper installation or Compose override is required.
 1. In **Servers → Connect New Node**, select **Portainer API
    (HTTPS)**. Use the manager origin, such as `https://manager.example.org:9443`.
    Allow this address in any configured outbound policy.
-2. Choose **Check certificate**. Compare the SHA-256 fingerprint with the
-   certificate on the manager before trusting it. No login is sent in this step.
+2. Choose **Continue**. On first use, compare the SHA-256 fingerprint with the
+   certificate on the manager before trusting it. DockBack remembers that
+   decision for the HTTPS host and port, even if you close the dialog. An
+   unchanged certificate needs no further confirmation. The certificate check
+   sends no credentials.
 3. Choose **Username and password** for a Portainer account or **API token**.
    For SSO or MFA, use a token. DockBack encrypts the credential in the node
    record and can sign in again for unattended jobs. Use a dedicated account.
@@ -706,8 +709,10 @@ helper installation or Compose override is required.
    uses SSH. Active Swarm engines cannot be enrolled. If only some nodes
    succeed, review each error and retry the selections that remain checked.
    After a lost response, check **Servers** and run discovery again.
-5. If a certificate changes, edit the node, check the replacement fingerprint
-   and re-enter credentials. Add a new node for a different Docker engine.
+5. If the certificate changes, edit the node and open **Certificate details →
+   Check certificate**. Verify the replacement once per manager. Enter fresh
+   credentials and save each affected node. Existing credentials stay bound
+   to the previous certificate. Add a new node for a different Docker engine.
 
 The API returns the primary Compose file and saved variables. DockBack
 reconstructs single-line variables as `stack.env`. This does not preserve

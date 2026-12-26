@@ -28,7 +28,12 @@ func (s *Server) handleManagerDiscovery(w http.ResponseWriter, r *http.Request) 
 			errJSON(w, 400, err.Error())
 			return
 		}
-		writeJSON(w, 200, map[string]string{"fingerprint": pin})
+		previous, err := s.managerTrust(req.Address)
+		if err != nil {
+			errJSON(w, 500, "Could not read Portainer certificate trust")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"fingerprint": pin, "trusted": previous == pin, "changed": previous != "" && previous != pin})
 		return
 	}
 	var old *store.Node
@@ -66,6 +71,66 @@ func (s *Server) handleManagerDiscovery(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, 200, map[string]any{"environments": envs, "local_endpoints": localIDs})
+}
+
+// Trust is scoped to one HTTPS origin and survives a cancelled add dialog.
+// Existing installations already have verified pins in encrypted node records.
+// An explicit replacement always takes precedence over those older records.
+func (s *Server) managerTrust(address string) (string, error) {
+	origin := managerOrigin(address)
+	pin, err := s.store.GetSetting("portainer.trust."+origin, "")
+	if err != nil || pin != "" {
+		return pin, err
+	}
+	nodes, err := s.store.ListNodes()
+	if err != nil {
+		return "", err
+	}
+	for _, n := range nodes {
+		if n.Transport != dockercli.TransportPortainer || managerOrigin(n.Address) != origin {
+			continue
+		}
+		var cred dockercli.PortainerCredentials
+		if json.Unmarshal(OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey), &cred) != nil || cred.Pin == "" {
+			continue
+		}
+		if pin != "" && pin != cred.Pin {
+			return "", nil
+		} // conflicting old pins require confirmation
+		pin = cred.Pin
+	}
+	return pin, nil
+}
+
+// Acknowledging the certificate never releases or rebinds saved credentials.
+// Re-probe before recording it so a change since the prompt cannot be accepted.
+func (s *Server) handleTrustManager(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Address string `json:"address"`
+		Pin     string `json:"portainer_pin"`
+	}
+	if readJSON(r, &req) != nil || len(req.Pin) != 64 {
+		errJSON(w, 400, "Verify the Portainer certificate first")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	pin, err := dockercli.ManagerFingerprint(ctx, req.Address)
+	if err != nil {
+		errJSON(w, 400, err.Error())
+		return
+	}
+	if pin != req.Pin {
+		errJSON(w, 409, "Portainer certificate changed. Check the new fingerprint before trusting it.")
+		return
+	}
+	origin := managerOrigin(req.Address)
+	if err := s.store.SetSetting("portainer.trust."+origin, pin); err != nil {
+		errJSON(w, 500, "Could not save Portainer certificate trust")
+		return
+	}
+	_ = s.store.Audit(userFrom(r), "portainer.trust", origin, pin)
+	writeJSON(w, 200, map[string]bool{"trusted": true})
 }
 
 func (s *Server) nativeCredentials(req addNodeReq, old *store.Node) (dockercli.PortainerCredentials, error) {

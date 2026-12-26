@@ -1,6 +1,6 @@
 # Scheduled (automatic) backups
 
-Automatic backups run on **named schedules**. Configure them in **Settings → Schedules**. You can define as many as you like — for example *"Databases hourly"*, *"Media weekly"*, or *"NUC nightly at 02:00"* and *"Synology nightly at 04:00"* — each with its own frequency, time, and targets, instead of forcing the whole fleet into one window.
+Automatic backups run on **named schedules**. Open **Settings → Backups** and scroll to **Schedules**. You can define as many as you like — for example *"Databases hourly"*, *"Media weekly"*, or *"NUC nightly at 02:00"* and *"Synology nightly at 04:00"* — each with its own frequency, time, and targets, instead of forcing the whole fleet into one window.
 
 ## Setting it up
 
@@ -10,7 +10,10 @@ Automatic backups run on **named schedules**. Configure them in **Settings → S
 4. **Frequency** — choose **Daily**, **Weekly**, **Monthly**, or **Custom** (a standard 5-field cron expression for full control).
 5. **Time** — the time of day the run fires (e.g. `03:00`).
 6. **What to back up** — pick whole nodes (all running containers), or expand a node to select specific containers or a whole **compose stack** (see below).
-7. **Save.**
+7. Enable **Include stopped containers** if needed. Under **Destinations for this schedule**, choose an override or keep the policy default.
+8. Save the schedule, or choose **Backup Now** on its card to save and run it immediately. The sidebar button runs favorites.
+
+A whole-server schedule picks up new containers on each selected server. Add new servers to the schedule yourself. Ignored items and orphaned volumes need separate attention. For a coordinated recovery point across services, use an app-consistent stack target.
 
 Each schedule shows its own **Next run** time, and (once it has run) its **Last run** time so you can confirm it is healthy. Every schedule is evaluated independently on each tick, so they fire at their own times without affecting one another.
 

@@ -100,6 +100,7 @@ export default function AddNodeModal({
 }: { open: boolean; onClose: () => void; onAdded: () => void; edit?: Node | null; nodes: Node[] }) {
   const [fingerprint, setFingerprint] = useState("");
   const [trusted, setTrusted] = useState(false);
+  const [changed, setChanged] = useState(false);
   const [username, setUsername] = useState("");
   const [mode, setMode] = useState("login");
   const [environments, setEnvironments] = useState<EnvironmentRow[]>([]);
@@ -122,6 +123,7 @@ export default function AddNodeModal({
   // node's actual auth method (ssh_auth) so a password node edits as a password node.
   useEffect(() => {
     if (!open) return;
+    setChanged(false);
     setFingerprint(edit?.portainer_pin || ""); setTrusted(!!edit?.portainer_pin);
     setUsername(""); setMode(edit?.portainer_auth || "login");
     setEnvironments([]); setEndpoint(edit?.transport === "portainer" ? edit.portainer_endpoint || 0 : 0);
@@ -144,7 +146,7 @@ export default function AddNodeModal({
   const credEdit = !!edit && !switchingTransport; // editing the SAME transport → keep-stored applies
   const native = transport === "portainer";
   const resetManager = () => {
-    setFingerprint(""); setTrusted(false); setEnvironments([]); setEndpoint(0);
+    setChanged(false); setFingerprint(""); setTrusted(false); setEnvironments([]); setEndpoint(0);
     setUsername(""); setSecret(""); setTest(null);
   };
   const changeTransport = (t: string) => {
@@ -171,12 +173,37 @@ export default function AddNodeModal({
     setEnvironments([]);
     if (!credEdit) setEndpoint(0);
   };
+  const checkCertificate = async () => {
+    setBusy(true); setTest(null);
+    try {
+      const result = await api.discoverPortainer({ transport, address });
+      if (!result.fingerprint) throw new Error("Portainer did not return a fingerprint.");
+      if (result.fingerprint !== fingerprint) {
+        setUsername(""); setSecret(""); clearDiscovery();
+      }
+      setFingerprint(result.fingerprint);
+      setTrusted(result.trusted === true);
+      setChanged(result.changed === true);
+    } catch (e) { setTest({ ok: false, msg: (e as Error).message }); }
+    finally { setBusy(false); }
+  };
+
+  const trustCertificate = async () => {
+    setBusy(true); setTest(null);
+    try {
+      const result = await api.trustPortainer(address, fingerprint);
+      setTrusted(result.trusted); setChanged(false);
+    } catch (e) {
+      setFingerprint(""); setTrusted(false);
+      setTest({ ok: false, msg: (e as Error).message });
+    } finally { setBusy(false); }
+  };
+
   const discover = async () => {
     clearDiscovery();
     setBusy(true); setTest(null);
     try {
-      const result = await api.discoverPortainer({ transport, address, ...(edit ? { id: edit.id } : {}), ...(trusted ? creds() : {}) });
-      if (result.fingerprint) { setFingerprint(result.fingerprint); setTrusted(false); return; }
+      const result = await api.discoverPortainer({ transport, address, ...(edit ? { id: edit.id } : {}), ...creds() });
       const taken = new Set(nodes.map(n => n.name.trim().toLowerCase()));
       setEnvironments((result.environments || []).map(env => {
         const added = result.local_endpoints?.includes(env.id) || nodes.some(n => n.transport === "portainer" && n.portainer_endpoint === env.id && origin(n.address) === origin(address));
@@ -293,16 +320,22 @@ export default function AddNodeModal({
           {(transport === "tcp-proxy" || transport === "local-proxy") && <ComposeSnippet />}
         </div>
         {native && <fieldset className="space-y-3" disabled={busy}>
-          {!fingerprint ? <Button variant="secondary" disabled={!address || busy} onClick={discover}>Check certificate</Button> : <>
-            <p className="text-xs text-on-surface-variant">Compare this SHA-256 fingerprint with the certificate on your Portainer server.</p>
-            <div className="break-all rounded border border-outline-variant p-2 font-mono text-xs">{fingerprint}</div>
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={trusted} onChange={e => { setTrusted(e.target.checked); clearDiscovery(); }} />
-              I trust this certificate
-            </label>
-            {credEdit && <Button variant="ghost" onClick={() => { resetManager(); setEndpoint(edit?.portainer_endpoint || 0); }}>Check replacement certificate</Button>}
-          </>}
+          {!fingerprint ? <Button variant="secondary" disabled={!address || busy} onClick={checkCertificate}>Continue</Button>
+            : trusted ? <details className="text-xs text-on-surface-variant">
+              <summary className="cursor-pointer">Certificate details</summary>
+              <div className="my-2 break-all font-mono">{fingerprint}</div>
+              <Button variant="ghost" onClick={checkCertificate}>Check certificate</Button>
+            </details> : <>
+              {changed && <p role="alert" className="text-sm text-warning">Portainer’s certificate has changed. Verify the replacement before continuing.</p>}
+              <p className="text-xs text-on-surface-variant">Compare this SHA-256 fingerprint with the certificate on your Portainer server.</p>
+              <div className="break-all rounded border border-outline-variant p-2 font-mono text-xs">{fingerprint}</div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={false} onChange={trustCertificate} />
+                I trust this certificate for this Portainer server
+              </label>
+            </>}
           {trusted && <>
+            {credEdit && fingerprint !== edit.portainer_pin && <p className="text-xs text-on-surface-variant">Enter fresh credentials for this certificate and save the node.</p>}
             <Label>Portainer authentication</Label>
             <Select value={mode} onChange={e => { setMode(e.target.value); setSecret(""); setUsername(""); clearDiscovery(); }}>
               <option value="login">Username and password</option>

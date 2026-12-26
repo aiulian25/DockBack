@@ -6,7 +6,7 @@ import { api } from "../api";
 import AddNodeModal from "./AddNodeModal";
 
 vi.mock("./ClusterSelect", () => ({ default: () => null }));
-vi.mock("../api", () => ({ api: { discoverPortainer: vi.fn(), portainerBatch: vi.fn(), testNode: vi.fn(async () => ({ ok: true })) } }));
+vi.mock("../api", () => ({ api: { discoverPortainer: vi.fn(), trustPortainer: vi.fn(async () => ({ trusted: true })), portainerBatch: vi.fn(), testNode: vi.fn(async () => ({ ok: true })) } }));
 
 it("offers direct managers only and clears the token when the server changes", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -91,21 +91,23 @@ it.each(["login", "token"])("tests, adds and retries selected Portainer environm
     await act(async () => root.render(<AddNodeModal open onClose={onClose} onAdded={onAdded} nodes={nodes} />));
     await select("portainer");
     await fill('input[placeholder^="https"]', address);
-    await click("Check certificate");
+    await click("Continue");
     expect(api.discoverPortainer).toHaveBeenCalledWith({ transport: "portainer", address });
     expect(document.querySelector('input[type="password"]')).toBeNull();
     await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(api.trustPortainer).toHaveBeenCalledWith(address, pin);
+    expect(document.body.textContent).not.toContain("I trust this certificate");
     if (mode === "login") await fill('input[placeholder="Portainer account"]', "tester");
     else await select("token");
     await fill('input[type="password"]', "example");
     await click("Discover environments");
     const boxes = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
-    const [, all, agent, direct, offline, saved, proxy] = boxes;
+    const [all, agent, direct, offline, saved, proxy] = boxes;
     expect([offline.disabled, saved.disabled, proxy.disabled]).toEqual([true, true, true]);
     await act(async () => agent.click());
     expect(all.indeterminate).toBe(true);
     await act(async () => all.click());
-    expect(boxes.map(b => b.checked)).toEqual([true, true, true, true, false, false, false]);
+    expect(boxes.map(b => b.checked)).toEqual([true, true, true, false, false, false]);
     const input = 'input[aria-label="Node name for Direct #4"]';
     await fill(input, "agent (2)");
     expect(document.querySelector('[role="alert"]')).not.toBeNull();
@@ -135,6 +137,53 @@ it.each(["login", "token"])("tests, adds and retries selected Portainer environm
     await fill('input[placeholder^="https"]', address + "0");
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(document.body.textContent).not.toContain(pin);
+  } finally {
+    await act(async () => root.unmount());
+    div.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("skips the prompt for a remembered manager and requires confirmation after a change", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.clearAllMocks();
+  const div = document.createElement("div");
+  document.body.appendChild(div);
+  const root = createRoot(div);
+  const pin = "a".repeat(64), replacement = "b".repeat(64);
+  const address = "https://manager.test:9443";
+  const edit = { id: "api", transport: "portainer", name: "Server", address,
+    portainer_pin: pin, portainer_endpoint: 2, portainer_auth: "token" } as Node;
+  const click = async (label: string) => {
+    const button = [...document.querySelectorAll("button")].find(b => b.textContent === label)!;
+    await act(async () => button.click());
+  };
+  vi.mocked(api.discoverPortainer)
+    .mockResolvedValueOnce({ fingerprint: pin, trusted: true })
+    .mockResolvedValueOnce({ fingerprint: replacement, changed: true, trusted: false });
+  try {
+    await act(async () => root.render(<AddNodeModal open onClose={vi.fn()} onAdded={vi.fn()} nodes={[]} />));
+    const transport = document.querySelector('option[value="portainer"]')!.parentElement as HTMLSelectElement;
+    await act(async () => { transport.value = "portainer"; transport.dispatchEvent(new Event("change", { bubbles: true })); });
+    const input = document.querySelector<HTMLInputElement>('input[placeholder^="https"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, address);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("Continue");
+    expect(document.body.textContent).not.toContain("I trust");
+    expect(document.querySelector('input[type="password"]')).not.toBeNull();
+    await act(async () => root.render(<AddNodeModal open edit={edit} onClose={vi.fn()} onAdded={vi.fn()} nodes={[edit]} />));
+    expect(document.body.textContent).not.toContain("Compare this");
+    expect(api.trustPortainer).not.toHaveBeenCalled();
+    await click("Check certificate");
+    expect(api.discoverPortainer).toHaveBeenLastCalledWith({ transport: "portainer", address });
+    expect(document.body.textContent).toContain("certificate has changed");
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(api.trustPortainer).toHaveBeenCalledWith(address, replacement);
+    expect(document.body.textContent).not.toContain("certificate has changed");
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.placeholder).toBe("Required");
   } finally {
     await act(async () => root.unmount());
     div.remove();
