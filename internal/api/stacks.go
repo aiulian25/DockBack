@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -876,6 +877,10 @@ func (s *Server) stackServiceBackupOptions(nodeID, containerID, name string, des
 	return opts
 }
 
+func portainerEnabled(nodeID string) bool {
+	return nodeID == "local" && os.Getenv("DOCKBACK_PORTAINER_CONTAINER") != ""
+}
+
 // handleRestoreStack rebuilds an entire compose project in dependency order.
 func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	// The path node is the SOURCE — the node the stack's backups are cataloged
@@ -974,7 +979,8 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		// F210: the step-up credentials for a protected member ride the same body,
 		// for the same reason the key does — a password has no business in a URL.
 		stepUpBody
-		PrivateKey string `json:"private_key"`
+		PortainerToken *string `json:"portainer_token"`
+		PrivateKey     string  `json:"private_key"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &body); err != nil {
@@ -1097,7 +1103,23 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		memberNames = append(memberNames, p.TargetName)
 	}
 	protected := s.protectedRestoreMembers(targetID, memberNames)
-	if len(protected) > 0 && !filesOnly && !s.requireFreshAuth(w, r, body.stepUpBody) {
+	portainerToken := ""
+	if body.PortainerToken != nil {
+		if !portainerEnabled(sourceID) {
+			errJSON(w, http.StatusBadRequest, "Local Portainer integration is disabled.")
+			return
+		}
+		portainerToken = strings.TrimSpace(*body.PortainerToken)
+		if portainerToken == "" || len(portainerToken) > 1024 || strings.ContainsAny(portainerToken, "\r\n") {
+			errJSON(w, http.StatusBadRequest, "Enter a Portainer access token for this restore.")
+			return
+		}
+		if targetID != "local" || len(selectedServices) > 0 || len(missing) > 0 || filesOnly || recreate || reconstructHost || remapFrom != "" || remapFromPath != "" || remapFromDomain != "" || privateKey != "" {
+			errJSON(w, http.StatusBadRequest, "Portainer registration requires the full local stack, without remapping, offline keys or recreation.")
+			return
+		}
+	}
+	if (portainerToken != "" || len(protected) > 0) && !filesOnly && !s.requireFreshAuth(w, r, body.stepUpBody) {
 		return
 	}
 
@@ -1137,6 +1159,9 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	if source != "" {
 		detail += " (source: " + source + ")" // F214
 	}
+	if portainerToken != "" {
+		detail += " (register missing stack in Portainer)"
+	}
 	detail += stepUpDetail(protected) // F210 — parity with the single-container restore
 	// F215: remember what this route needed, so the next restore of this project
 	// onto this machine offers it instead of asking again. Written here — after
@@ -1172,7 +1197,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer finish()
-		err := s.engine.RestoreStack(ctx, sourceID, targetID, project, backup.StackRestoreOptions{Recreate: recreate, Snapshot: snapshot, ReconstructHost: reconstructHost, HostBaseDir: hostBaseDir, PromoteRestartPolicy: promoteRestart, InjectHealthchecks: injectHealthchecks, RemapFromIP: remapFrom, RemapToIP: remapTo, RemapFromPath: remapFromPath, RemapToPath: remapToPath, GroupID: groupID,
+		err := s.engine.RestoreStack(ctx, sourceID, targetID, project, backup.StackRestoreOptions{PortainerToken: portainerToken, Recreate: recreate, Snapshot: snapshot, ReconstructHost: reconstructHost, HostBaseDir: hostBaseDir, PromoteRestartPolicy: promoteRestart, InjectHealthchecks: injectHealthchecks, RemapFromIP: remapFrom, RemapToIP: remapTo, RemapFromPath: remapFromPath, RemapToPath: remapToPath, GroupID: groupID,
 			RemapFromDomain: remapFromDomain, RemapToDomain: remapToDomain, // F195
 			NewSiteAddress: newSiteAddress, NewUpstreamAddress: newUpstreamAddress,
 			PrivateKey:          privateKey, // F209 — in memory for this restore only
@@ -1448,7 +1473,8 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 		"services": entries, "target_dirs": targetDirs, "source_copies": sourceCopies,
 		// F216: members the restore CANNOT bring back, from the cached inventory —
 		// so the dialog shows the gap whether or not the source node answers.
-		"missing_members": s.stackMissingMembers(id, project),
+		"missing_members":   s.stackMissingMembers(id, project),
+		"portainer_enabled": portainerEnabled(id),
 	}
 	// #37: what this restore will write, and what the destination filesystem has
 	// left — reported before the operator commits, not after the bytes land.

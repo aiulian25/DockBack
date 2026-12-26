@@ -676,6 +676,49 @@ See `.env.example` for the full list.
 
 ---
 
+## Recover a local Portainer stack
+
+Portainer can keep the original Compose file and saved variables inside its own
+container under `/data/compose/<id>`. To capture them with the service backups,
+add the following to a Compose override for DockBack. Replace `portainer` with
+the running Portainer container name. Use `auto` to discover a single instance.
+
+```yaml
+services:
+  dockback:
+    environment:
+      DOCKBACK_PORTAINER_CONTAINER: portainer
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+```
+
+Capture uses the local Docker API. Only registration needs the host gateway and
+a Portainer access token. It connects to HTTPS port 9443, checks the live
+certificate against `/data/certs/cert.pem` in Portainer and verifies the local
+Docker engine ID. If you enforce outbound filtering, allow the gateway hostname
+and its private IP. Use a trusted HTTPS connection to DockBack.
+
+1. Take an app-consistent stack backup. Check the service logs for the original
+   Compose file and any saved `stack.env`. **Restore stack → Portainer files**
+   downloads a decrypted ZIP for inspection. Protect it like a password.
+2. If the stack still exists, use the regular in-place restore. For a deleted
+   stack, check the saved definition, image availability, external networks and
+   bind paths. **Services start before their data is restored.** Isolate any
+   service that sends messages or changes external systems on startup.
+3. Select a complete verified recovery point. Choose **Register missing stack in
+   Portainer**, enter a Portainer access token with deployment rights, and choose
+   **Register and restore**. Confirm your DockBack credentials. The token is used
+   for this request only. Revoke it in Portainer when finished.
+4. Check the application and take another backup. If a deployment times out or a
+   data restore fails, inspect Portainer before retrying. A registered stack can
+   remain. For a healthy deployment, retry the same point with registration off.
+
+Registration supports one local Docker Standalone socket endpoint, one
+self-contained Compose file, one container per service and simple single-line
+`NAME=value` variables. Preserve Git sources, registry credentials, external
+secrets and Portainer access policies separately. A new stack gets a new ID.
+Leave `DOCKBACK_PORTAINER_CONTAINER` unset to disable this integration.
+
 ## No lock-in — restore without DockBack
 
 The archive format is open. With your encryption key you can recover by hand, or
