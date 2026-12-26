@@ -158,6 +158,14 @@ func (s *Server) handleExportGrant(w http.ResponseWriter, r *http.Request) {
 // stackExportTarget is what a stack download's ticket is bound to.
 func stackExportTarget(nodeID, project string) string { return nodeID + "/" + project }
 
+func stackDownloadScope(r *http.Request) (purpose, group string) {
+	if r.URL.Query().Get("portainer") != "1" {
+		return exportPurposeStack, ""
+	}
+	group = r.URL.Query().Get("group")
+	return "portainer-" + sha256Hex(group), group
+}
+
 // handleStackExportGrant is the same exchange for a whole stack's download
 // (step 25): the Arr archives had to be fetched one at a time in the
 // 2026-10-04 recovery.
@@ -165,7 +173,12 @@ func (s *Server) handleStackExportGrant(w http.ResponseWriter, r *http.Request) 
 	var req stepUpBody
 	_ = readJSON(r, &req)
 	nodeID, project := r.PathValue("id"), r.PathValue("project")
-	if plan, _, err := s.engine.PlanStack(nodeID, project, ""); err != nil || len(plan) == 0 {
+	purpose, group := stackDownloadScope(r)
+	if purpose != exportPurposeStack && !s.portainerEnabled(nodeID) {
+		errJSON(w, http.StatusBadRequest, "Select a Portainer API node or enable the local/SSH integration.")
+		return
+	}
+	if plan, _, err := s.engine.PlanStack(nodeID, project, group); err != nil || len(plan) == 0 {
 		errJSON(w, http.StatusNotFound, "this stack has no backups to download")
 		return
 	}
@@ -174,7 +187,7 @@ func (s *Server) handleStackExportGrant(w http.ResponseWriter, r *http.Request) 
 	}
 	ticket := randToken()
 	g := exportGrant{
-		Purpose:   exportPurposeStack,
+		Purpose:   purpose,
 		Target:    stackExportTarget(nodeID, project),
 		SessionFP: sessionFP(r),
 		Expires:   time.Now().Add(exportTicketTTL).Unix(),
@@ -195,12 +208,48 @@ func (s *Server) handleStackExportGrant(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleStackDownload(w http.ResponseWriter, r *http.Request) {
 	nodeID, project := r.PathValue("id"), r.PathValue("project")
 	target := stackExportTarget(nodeID, project)
-	if !s.requireExportTicket(w, r, exportPurposeStack, target) {
+	purpose, group := stackDownloadScope(r)
+	if purpose != exportPurposeStack && !s.portainerEnabled(nodeID) {
+		errJSON(w, http.StatusBadRequest, "Select a Portainer API node or enable the local/SSH integration.")
 		return
 	}
-	plan, _, err := s.engine.PlanStack(nodeID, project, "")
+	if !s.requireExportTicket(w, r, purpose, target) {
+		return
+	}
+	plan, blocked, err := s.engine.PlanStack(nodeID, project, group)
 	if err != nil || len(plan) == 0 {
 		errJSON(w, http.StatusNotFound, "this stack has no backups to download")
+		return
+	}
+	if purpose != exportPurposeStack {
+		if blocked != "" {
+			errJSON(w, http.StatusConflict, "Choose a complete recovery point.")
+			return
+		}
+		files, err := s.engine.PortainerFiles(r.Context(), plan)
+		if err != nil {
+			errJSON(w, http.StatusConflict, "Could not read matching original Portainer files. Select a complete backup taken with Portainer capture enabled.")
+			return
+		}
+		_ = s.store.Audit(userFrom(r), "export.download", target, "decrypted Portainer stack files")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "portainer-"+safeLogName(project)+".zip"))
+		zw := zip.NewWriter(w)
+		for name, data := range files {
+			h := &zip.FileHeader{Name: name, Method: zip.Deflate}
+			h.SetMode(0600)
+			dst, err := zw.CreateHeader(h)
+			if err != nil {
+				return
+			}
+			if _, err = dst.Write(data); err != nil {
+				return
+			}
+		}
+		if err := zw.Close(); err != nil {
+			s.logSink("stack:"+project, "ERR", "Portainer ZIP failed to finish")
+		}
 		return
 	}
 	_ = s.store.Audit(userFrom(r), "export.download", target, fmt.Sprintf("decrypted archives of %d service(s) streamed as one zip", len(plan)))

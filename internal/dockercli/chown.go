@@ -65,7 +65,7 @@ func ChownVolumePaths(ctx context.Context, c *client.Client, targetID string, pa
 	if err != nil {
 		return 0, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: args, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig, nil, nil, "")
 	if err != nil {
@@ -74,12 +74,12 @@ func ChownVolumePaths(ctx context.Context, c *client.Client, targetID string, pa
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return 0, fmt.Errorf("chown attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return 0, fmt.Errorf("chown start: %w", err)
 	}
 	var stdout, stderr bytes.Buffer

@@ -51,6 +51,8 @@ func TestCSRFRequiredOnMutations(t *testing.T) {
 		{"POST", "/api/app-backup/destinations/d1/restore"},
 		{"POST", "/api/nodes"},
 		{"POST", "/api/nodes/test"},
+		{"POST", "/api/nodes/portainer"},
+		{"POST", "/api/nodes/portainer/batch"},
 		{"PUT", "/api/nodes/n1"},
 		{"DELETE", "/api/nodes/n1"},
 		{"POST", "/api/nodes/n1/stacks/proj/backup"},

@@ -146,6 +146,8 @@ export default function Servers() {
                       word of) the endpoint never navigates. */}
                   <span className="inline-flex items-center gap-1.5">
                     <span className="cursor-text select-text" onClick={(e) => e.stopPropagation()}>{n.address}</span>
+                    {n.transport === "portainer" && <span className="text-xs text-on-surface-variant">Portainer · environment #{n.portainer_endpoint}</span>}
+                    {n.portainer_manager && <span className="text-xs text-on-surface-variant">Portainer · {nodes?.find((m) => m.id === n.portainer_manager)?.name ?? n.portainer_manager} · endpoint {n.portainer_endpoint}</span>}
                     <button
                       title="Copy endpoint"
                       onClick={async (e) => {
@@ -174,7 +176,7 @@ export default function Servers() {
         </table>
       </Card>
 
-      <AddNodeModal open={adding} edit={editing} onClose={() => { setAdding(false); setEditing(null); }} onAdded={load} />
+      <AddNodeModal nodes={nodes ?? []} open={adding} edit={editing} onClose={() => { setAdding(false); setEditing(null); }} onAdded={load} />
     </div>
   );
 }

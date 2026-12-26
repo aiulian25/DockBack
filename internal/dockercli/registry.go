@@ -74,11 +74,12 @@ type NodeConn struct {
 
 // Registry pools clients keyed by node ID.
 type Registry struct {
-	mu      sync.Mutex
-	clients map[string]*client.Client
-	tunnels map[string]*sshTunnel // persistent SSH client per node (ssh transport)
-	specs   map[string]NodeConn
-	health  map[string]*nodeHealth // per-node reconnect back-off state
+	managers map[string]*Manager
+	mu       sync.Mutex
+	clients  map[string]*client.Client
+	tunnels  map[string]*sshTunnel // persistent SSH client per node (ssh transport)
+	specs    map[string]NodeConn
+	health   map[string]*nodeHealth // per-node reconnect back-off state
 
 	// SSH host-key pinning (F1). Wired to the store by the API layer. LoadHostKey
 	// returns a node's pinned host key (marshaled authorized-key bytes) if one
@@ -119,13 +120,17 @@ func NewRegistry() *Registry {
 
 // detachedNode is a node's client and tunnel, out of the registry and ready to close.
 type detachedNode struct {
-	client *client.Client
-	tunnel *sshTunnel
+	manager *Manager
+	client  *client.Client
+	tunnel  *sshTunnel
 }
 
 // close shuts down what was detached. It talks to a network that may not answer, so
 // it runs after r.mu is released: one dead node must not hold up the whole fleet.
 func (d detachedNode) close() {
+	if d.manager != nil {
+		d.manager.Close()
+	}
 	if d.client != nil {
 		d.client.Close()
 	}
@@ -140,7 +145,8 @@ func (d detachedNode) close() {
 // the failure count must keep accumulating so the cooldown grows. Back-off is reset
 // only on Set/Remove (a spec change or deletion). Caller must hold r.mu.
 func (r *Registry) detachNodeLocked(id string) detachedNode {
-	detached := detachedNode{client: r.clients[id], tunnel: r.tunnels[id]}
+	detached := detachedNode{manager: r.managers[id], client: r.clients[id], tunnel: r.tunnels[id]}
+	delete(r.managers, id)
 	delete(r.clients, id)
 	delete(r.tunnels, id)
 	return detached
@@ -361,6 +367,20 @@ func (r *Registry) pinningVerifier(nodeID string) ssh.HostKeyCallback {
 // close it when the node is dropped, and pins the host key on first connect (F1).
 func (r *Registry) build(spec NodeConn) (*client.Client, *sshTunnel, error) {
 	switch spec.Transport {
+	case TransportPortainer:
+		m, err := ManagerFor(spec)
+		if err != nil {
+			return nil, nil, err
+		}
+		c, err := m.dockerClient()
+		if err != nil {
+			return nil, nil, err
+		}
+		if r.managers == nil {
+			r.managers = make(map[string]*Manager)
+		}
+		r.managers[spec.ID] = m
+		return c, nil, nil
 	case TransportLocalProxy, TransportTCPProxy:
 		c, err := client.NewClientWithOpts(
 			client.WithHost(spec.Address),
@@ -428,6 +448,7 @@ func (r *Registry) build(spec NodeConn) (*client.Client, *sshTunnel, error) {
 // password. Key auth is preferred; password auth is the fallback for hosts that
 // don't use keys. Both may be present (tried key-first).
 type SSHCreds struct {
+	Agent      *AgentLink
 	Key        []byte
 	Passphrase string
 	Password   string
@@ -437,14 +458,15 @@ type SSHCreds struct {
 // "password"}). A bare PEM (legacy) is treated as a key with no passphrase.
 func ParseSSHCreds(b []byte) SSHCreds {
 	var s struct {
-		Key        string `json:"key"`
-		Passphrase string `json:"passphrase"`
-		Password   string `json:"password"`
+		Agent      *AgentLink `json:"agent"`
+		Key        string     `json:"key"`
+		Passphrase string     `json:"passphrase"`
+		Password   string     `json:"password"`
 	}
 	// A valid JSON object is our own format (a raw PEM is never valid JSON), so trust
 	// it even when empty — that's an unset credential, not a raw key of "{}".
 	if json.Unmarshal(b, &s) == nil {
-		return SSHCreds{Key: []byte(s.Key), Passphrase: s.Passphrase, Password: s.Password}
+		return SSHCreds{Agent: s.Agent, Key: []byte(s.Key), Passphrase: s.Passphrase, Password: s.Password}
 	}
 	return SSHCreds{Key: b} // legacy: raw PEM, no passphrase
 }

@@ -145,7 +145,7 @@ func volumeSizes(ctx context.Context, c *client.Client, names []string) map[stri
 		binds = append(binds, name+":/v/"+strconv.Itoa(i)+":ro")
 	}
 	script := `i=0; for d in /v/*; do echo "$(basename "$d")|$(du -sb "$d" 2>/dev/null | cut -f1)"; done`
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		confineHelper(&container.HostConfig{Binds: binds}), nil, nil, "")
 	if err != nil {
@@ -154,11 +154,11 @@ func volumeSizes(ctx context.Context, c *client.Client, names []string) map[stri
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return out
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		return out
 	}
@@ -199,7 +199,7 @@ func TarNamedVolume(ctx context.Context, c *client.Client, volName string) (io.R
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"tar", "-cf", "-", "-C", "/voldata", "."}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		confineHelper(&container.HostConfig{Binds: []string{volName + ":/voldata:ro"}, AutoRemove: false}), nil, nil, "")
 	if err != nil {
@@ -207,12 +207,12 @@ func TarNamedVolume(ctx context.Context, c *client.Client, volName string) (io.R
 	}
 	sidecarID := created.ID
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("volume tar attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("volume tar start: %w", err)
@@ -267,7 +267,7 @@ func UntarToNamedVolume(ctx context.Context, c *client.Client, volName string, t
 	if _, err := c.VolumeCreate(ctx, volume.CreateOptions{Name: volName}); err != nil {
 		return fmt.Errorf("create volume %q: %w", volName, err)
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"tar", "-xf", "-", "-C", "/voldata"},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, Labels: sidecarLabels(),
@@ -279,18 +279,23 @@ func UntarToNamedVolume(ctx context.Context, c *client.Client, volName string, t
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return fmt.Errorf("volume restore attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return fmt.Errorf("volume restore start: %w", err)
 	}
 	if _, err := io.Copy(att.Conn, tarStream); err != nil {
 		return fmt.Errorf("streaming tar to volume sidecar: %w", err)
 	}
 	att.CloseWrite()
+	if nativeClient(c) {
+		if _, err := io.Copy(io.Discard, att.Reader); err != nil {
+			return err
+		}
+	}
 
 	waitCh, errCh := c.ContainerWait(ctx, sidecarID, container.WaitConditionNotRunning)
 	select {

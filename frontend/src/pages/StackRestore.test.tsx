@@ -48,17 +48,19 @@ let holder: HTMLDivElement;
 let root: Root;
 let restoreReplies: Response[];
 let restoreRequests: { params: URLSearchParams; body: Record<string, string> }[];
+let apiNode = false;
+let portainerEnabled = false;
 let confirmDialog: ReturnType<typeof vi.fn>;
 
 async function serveFakeApi(path: string, init?: RequestInit): Promise<Response> {
   const url = new URL(path, "http://dockback.test");
-  if (url.pathname === RESTORE_PATH) {
+  if (url.pathname === RESTORE_PATH || url.pathname === `/api/nodes/local/stacks/${PROJECT}/restore`) {
     restoreRequests.push({ params: url.searchParams, body: JSON.parse(String(init?.body ?? "{}")) });
     return restoreReplies.shift() ?? reply(202, { status: "started" });
   }
-  if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true }, { id: OTHER_NODE, name: "other-node", reachable: true }]);
-  if (url.pathname === `/api/nodes/${NODE}/containers`) return reply(200, { containers: [], stacks: [] });
-  if (url.pathname.endsWith("/restore-plan")) return reply(200, TWO_SERVICE_PLAN);
+  if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true, ...(apiNode ? { transport: "portainer", address: "https://manager:9443", portainer_endpoint: 2 } : {}) }, { id: OTHER_NODE, name: "other-node", reachable: true }]);
+  if (url.pathname === `/api/nodes/${NODE}/containers` || url.pathname === "/api/nodes/local/containers") return reply(200, { containers: [], stacks: [] });
+  if (url.pathname.endsWith("/restore-plan")) return reply(200, { ...TWO_SERVICE_PLAN, portainer_enabled: portainerEnabled });
   if (url.pathname.endsWith("/restore-defaults")) return reply(200, {});
   if (url.pathname.endsWith("/groups")) return reply(200, []);
   throw new Error(`the fake API has no answer for ${path}`);
@@ -72,6 +74,7 @@ beforeEach(() => {
   vi.stubGlobal("confirm", confirmDialog);
   sessionStorage.clear();
   restoreReplies = [];
+  portainerEnabled = false;
   restoreRequests = [];
   holder = document.createElement("div");
   document.body.appendChild(holder);
@@ -88,10 +91,10 @@ afterEach(() => {
 // Lets every pending reply land and, past the debounce, the plan request too.
 const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(PLAN_DEBOUNCE_MS + 1); });
 
-async function openPage() {
+async function openPage(node = NODE) {
   await act(async () => {
     root.render(
-      <MemoryRouter initialEntries={[`/servers/${NODE}/stacks/${PROJECT}/restore`]}>
+      <MemoryRouter initialEntries={[`/servers/${node}/stacks/${PROJECT}/restore`]}>
         <Routes>
           <Route path="/servers/:id/stacks/:project/restore" element={<StackRestore />} />
           <Route path="/servers/:id/stacks/:project" element={<div>{STACK_PAGE_TEXT}</div>} />
@@ -137,8 +140,7 @@ async function chooseCopy(id: string) {
   });
 }
 
-async function confirmPassword() {
-  const field = passwordField();
+async function confirmPassword(field = passwordField()) {
   if (!field) throw new Error("no password prompt");
   const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
   await act(async () => {
@@ -351,5 +353,67 @@ describe("StackRestore submits what the operator reviewed", () => {
 
       expect(restoreRequests[0].params.has("reconstruct_host")).toBe(false);
     });
+  });
+});
+
+describe("Portainer registration", () => {
+  it("uses the enrolled API account through fresh authentication without resending its secret", async () => {
+    apiNode = true;
+    try {
+      portainerEnabled = true;
+      restoreReplies = [STEP_UP_REPLY()];
+      await openPage(NODE);
+      const box = [...holder.querySelectorAll("label")].find(l => l.textContent?.includes("Register missing stack in Portainer"))?.querySelector("input");
+      if (!box) throw new Error("missing checkbox");
+      await clickAndSettle(box);
+      expect(holder.textContent).toContain("environment #2");
+      expect(passwordField()).toBeFalsy();
+      await clickAndSettle(buttonLabelled("Register and restore"));
+      await confirmPassword(passwordField()!);
+      expect(restoreRequests).toHaveLength(2);
+      for (const r of restoreRequests) {
+        expect(r.body.register_with_portainer).toBe(true);
+        expect(r.body).not.toHaveProperty("portainer_token");
+      }
+    } finally { apiNode = false; }
+  });
+  it.each(["local", NODE])("keeps the token in the request body through reauthentication on %s", async (node) => {
+    restoreReplies = [STEP_UP_REPLY()];
+    portainerEnabled = true;
+    await openPage(node);
+    const box = [...holder.querySelectorAll("label")].find((l) => l.textContent?.includes("Register missing stack in Portainer"))?.querySelector("input");
+    if (!box) throw new Error("missing registration option");
+    await clickAndSettle(box);
+    const action = () => buttonLabelled("Register and restore");
+    expect(action().disabled).toBe(true);
+    const token = passwordField();
+    if (!token) throw new Error("missing token input");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(token, "test-key");
+      token.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(action().disabled).toBe(false);
+    await clickAndSettle(action());
+    const password = [...holder.querySelectorAll<HTMLInputElement>('input[type="password"]')].find((input) => input !== token);
+    if (!password) throw new Error("missing reauthentication prompt");
+    await confirmPassword(password);
+    expect(restoreRequests).toHaveLength(2);
+    for (const request of restoreRequests) {
+      expect(request.params.toString()).not.toContain("test-key");
+      expect(request.body.portainer_token).toBe("test-key");
+    }
+    expect(restoreRequests[1].body.password).toBe(TEST_PASSWORD);
+    expect(holder.textContent).toContain(STACK_PAGE_TEXT);
+  });
+
+  it("hides the controls on a local node without Portainer enabled", async () => {
+    await openPage("local");
+    expect(holder.textContent).not.toContain("Register missing stack in Portainer");
+    expect(holder.textContent).not.toContain("Portainer files");
+  });
+
+  it("hides registration when the remote node does not support it", async () => {
+    await openPage();
+    expect(holder.textContent).not.toContain("Register missing stack in Portainer");
   });
 });

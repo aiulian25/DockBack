@@ -162,7 +162,7 @@ func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []
 	var created container.CreateResponse
 	var err error
 	for _, hc := range attempts {
-		created, err = c.ContainerCreate(ctx, cfg, hc, nil, nil, "")
+		created, err = createStreamHelper(ctx, c, cfg, hc, nil, nil, "")
 		if err == nil {
 			break
 		}
@@ -172,12 +172,12 @@ func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []
 	}
 	defer removeContainer(c, created.ID)
 
-	att, aerr := c.ContainerAttach(ctx, created.ID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, aerr := attachStreamHelper(ctx, c, created.ID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if aerr != nil {
 		return nil, fmt.Errorf("nvidia probe attach: %w", aerr)
 	}
 	defer att.Close()
-	if serr := c.ContainerStart(ctx, created.ID, container.StartOptions{}); serr != nil {
+	if serr := startStreamHelper(ctx, c, created.ID, att); serr != nil {
 		return nil, fmt.Errorf("nvidia probe start: %w", serr)
 	}
 

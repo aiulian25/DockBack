@@ -3679,6 +3679,22 @@ func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client,
 	if raw == "" {
 		return false, false
 	}
+	envLabel := insp.Config.Labels["com.docker.compose.project.environment_file"]
+	setting := os.Getenv("DOCKBACK_PORTAINER_CONTAINER")
+	if _, ok := e.Reg.Manager(nodeID); ok {
+		setting = "api"
+	}
+	if _, _, ok := e.Reg.PortainerNode(nodeID); !ok {
+		setting = ""
+	}
+	if root := portainerRoot(nodeID, setting, insp.Config.Labels[composeWorkingDirLabel]); root != "" {
+		var err error
+		readHostFile, envLabel, err = e.portainerReader(ctx, cli, id, nodeID, setting, root, insp)
+		if err != nil {
+			e.logf(id, "WARN", "Portainer originals unavailable: %v", err)
+			return false, false
+		}
+	}
 	dir := filepath.Join(work, "original-compose")
 	captured := 0
 	written := map[string]bool{}
@@ -3735,7 +3751,7 @@ func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client,
 	// domain because a different file was too big is the worst of both outcomes.
 	gotEnv := e.captureStackEnv(ctx, readHostFile, id, raw,
 		insp.Config.Labels["com.docker.compose.project.working_dir"],
-		insp.Config.Labels["com.docker.compose.project.environment_file"], dir)
+		envLabel, dir)
 	if gotEnv {
 		e.logf(id, "INFO", "Captured the stack's .env from the source host")
 	}

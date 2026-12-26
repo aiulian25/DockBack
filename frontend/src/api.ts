@@ -143,7 +143,10 @@ export interface ContainerDetailResp {
   // an override would be replacing.
   restore_ownership?: string; run_as?: string;
 }
+export interface PortainerEnvironment { id: number; name: string; type: number; status: number }
 export interface Node {
+  portainer_pin?: string; portainer_auth?: string;
+  portainer_manager?: string; portainer_endpoint?: number;
   id: string; name: string; cluster: string; transport: string; address: string;
   status: string; last_seen: number; created_at: number;
   summary?: NodeSummary; reachable: boolean; error?: string;
@@ -153,7 +156,7 @@ export interface Node {
 }
 // Credential fields accepted by add/update/test-node. auth_method selects the SSH
 // credential ("key" | "password"); a blank field on edit keeps the stored value.
-type NodeCreds = { secret?: string; passphrase?: string; password?: string; auth_method?: string };
+type NodeCreds = { portainer_username?: string; portainer_agent_token?: string; secret?: string; passphrase?: string; password?: string; auth_method?: string };
 export interface Mount { type: string; name: string; source: string; destination: string; rw: boolean; }
 export interface Container {
   id: string; name: string; image: string; image_id: string; state: string;
@@ -665,6 +668,7 @@ export interface RestoreCapacity {
 }
 
 export interface StackRestorePlan {
+  portainer_enabled?: boolean;
   services: StackPlanEntry[]; target_dirs: Record<string, string>;
   // #37: the capacity report, shown before the operator commits. Absent when
   // there is nothing honest to show — no measurable payload, or a filesystem
@@ -1135,6 +1139,10 @@ export const api = {
     req<{ status: string; revoked_other_sessions: number }>("POST", "/api/account/password", { current, new: newPassword }),
 
   nodes: () => req<Node[]>("GET", "/api/nodes"),
+  discoverPortainer: (n: Partial<Node> & NodeCreds) =>
+    req<{ fingerprint?: string; environments?: PortainerEnvironment[]; local_endpoints?: number[] | null }>("POST", "/api/nodes/portainer", n),
+  portainerBatch: (n: Partial<Node> & NodeCreds & { action: "test" | "add"; items: { endpoint: number; name: string }[] }) =>
+    req<{ endpoint: number; error?: string; node_id?: string }[]>("POST", "/api/nodes/portainer/batch", n),
   addNode: (n: Partial<Node> & NodeCreds) => req<Node>("POST", "/api/nodes", n),
   updateNode: (id: string, n: Partial<Node> & NodeCreds) => req<Node>("PUT", `/api/nodes/${id}`, n),
   testNode: (n: Partial<Node> & NodeCreds) =>
@@ -1184,7 +1192,7 @@ export const api = {
   // `id` is the SOURCE node (where the stack's backups are cataloged). Pass
   // opts.target_node to restore onto a DIFFERENT node (cross-host DR); omit it for
   // an in-place restore.
-  restoreStack: (id: string, project: string, opts?: { recreate?: boolean; snapshot?: boolean; promote_restart_policy?: boolean; inject_healthchecks?: boolean; reconstruct_host?: boolean; host_base_dir?: string; target_node?: string; remap_ip?: boolean; remap_from_ip?: string; remap_to_ip?: string; remap_domain?: boolean; remap_from_domain?: string; remap_to_domain?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; group?: string; new_site_address?: string; new_upstream_address?: string; private_key?: string; password?: string; code?: string; services?: string[]; source?: string; confirm_missing?: boolean; confirm_missing_devices?: boolean; confirm_missing_networks?: boolean; allow_different_image?: boolean; files_only?: boolean }) => {
+  restoreStack: (id: string, project: string, opts?: { register_with_portainer?: boolean; portainer_token?: string; recreate?: boolean; snapshot?: boolean; promote_restart_policy?: boolean; inject_healthchecks?: boolean; reconstruct_host?: boolean; host_base_dir?: string; target_node?: string; remap_ip?: boolean; remap_from_ip?: string; remap_to_ip?: string; remap_domain?: boolean; remap_from_domain?: string; remap_to_domain?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; group?: string; new_site_address?: string; new_upstream_address?: string; private_key?: string; password?: string; code?: string; services?: string[]; source?: string; confirm_missing?: boolean; confirm_missing_devices?: boolean; confirm_missing_networks?: boolean; allow_different_image?: boolean; files_only?: boolean }) => {
     const qs = new URLSearchParams();
     // F173: the two optional address changes, same as the single-service restore.
     if (opts?.new_site_address) qs.set("new_site_address", opts.new_site_address);
@@ -1223,11 +1231,13 @@ export const api = {
     // a URL lands in proxy access logs, browser history and Referer headers, and
     // this key unlocks every backup. Everything else stays a query param, so a
     // caller that sends no key is byte-for-byte unchanged.
-    const body: Record<string, string> = {};
+    const body: Record<string, string | boolean> = {};
     if (opts?.private_key) body.private_key = opts.private_key;
     // F210: step-up credentials for a protected member, in the body for the same
     // reason the key is.
     if (opts?.password) { body.password = opts.password; if (opts.code) body.code = opts.code; }
+    if (opts?.register_with_portainer) body.register_with_portainer = true;
+    if (opts?.portainer_token !== undefined) body.portainer_token = opts.portainer_token;
     return req<{ status: string }>("POST", `/api/nodes/${id}/stacks/${encodeURIComponent(project)}/restore${q ? `?${q}` : ""}`, body);
   },
   // F43: app-consistent snapshot groups available to restore a stack from. [] when
@@ -1454,8 +1464,8 @@ export const api = {
   exportGrant: (id: string, purpose: "download" | "extract", password?: string, code?: string) =>
     req<{ ticket: string; expires_in: number }>("POST", `/api/backups/${id}/export-grant`, { purpose, password, code }),
   // Step 25: one download for a whole stack — every service's newest backup, decrypted, in one zip.
-  stackExportGrant: (node: string, project: string, password?: string, code?: string) =>
-    req<{ ticket: string; expires_in: number }>("POST", `/api/nodes/${encodeURIComponent(node)}/stacks/${encodeURIComponent(project)}/export-grant`, { password, code }),
+  stackExportGrant: (node: string, project: string, password?: string, code?: string, portainerGroup?: string) =>
+    req<{ ticket: string; expires_in: number }>("POST", `/api/nodes/${encodeURIComponent(node)}/stacks/${encodeURIComponent(project)}/export-grant${portainerGroup === undefined ? "" : `?portainer=1&group=${encodeURIComponent(portainerGroup)}`}`, { password, code }),
   stackDownloadURL: (node: string, project: string, ticket: string) =>
     `/api/nodes/${encodeURIComponent(node)}/stacks/${encodeURIComponent(project)}/download?ticket=${encodeURIComponent(ticket)}`,
   // Step 28: a node's frozen evidence — every container's inspect (environment names only), networks, volumes.

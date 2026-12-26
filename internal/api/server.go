@@ -27,11 +27,12 @@ import (
 
 // Server wires together all dependencies and exposes an http.Handler.
 type Server struct {
-	cfg    *config.Config
-	store  *store.Store
-	reg    *dockercli.Registry
-	engine *backup.Engine
-	bcast  *broadcaster
+	enrollmentMu sync.Mutex // serialize the Portainer duplicate check and insert
+	cfg          *config.Config
+	store        *store.Store
+	reg          *dockercli.Registry
+	engine       *backup.Engine
+	bcast        *broadcaster
 
 	// recoveryTool is the embedded dockback-recover.py served for the "restore
 	// without DockBack" recovery kit (F35). recoveryToolSHA is its hex SHA-256 so
@@ -1379,6 +1380,8 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 
 	mux.Handle("GET /api/nodes", s.auth(http.HandlerFunc(s.handleListNodes)))
 	mux.Handle("POST /api/nodes", s.auth(s.csrf(http.HandlerFunc(s.handleAddNode))))
+	mux.Handle("POST /api/nodes/portainer/batch", s.auth(s.csrf(http.HandlerFunc(s.handleManagerBatch))))
+	mux.Handle("POST /api/nodes/portainer", s.auth(s.csrf(http.HandlerFunc(s.handleManagerDiscovery))))
 	mux.Handle("POST /api/nodes/test", s.auth(s.csrf(http.HandlerFunc(s.handleTestNode))))
 	mux.Handle("PUT /api/nodes/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleUpdateNode))))
 	mux.Handle("DELETE /api/nodes/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDeleteNode))))

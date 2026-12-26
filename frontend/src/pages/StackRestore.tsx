@@ -38,6 +38,8 @@ export default function StackRestore() {
   const [initial] = useState<StackRestoreSeed | null>(() => readStackRestoreSeed(sourceNodeID, project));
 
   const [targetNode, setTargetNode] = useState(initial?.targetNode || sourceNodeID);
+  const [register, setRegister] = useState(false);
+  const [portainerToken, setPortainerToken] = useState("");
   const [recreate, setRecreate] = useState(initial?.recreate ?? false);
   const [allowDifferentImage, setAllowDifferentImage] = useState(false); // step 22
   const [filesOnly, setFilesOnly] = useState(false); // step 23: the stack's files only, no service touched
@@ -96,6 +98,10 @@ export default function StackRestore() {
   const [err, setErr] = useState("");
   const planSeq = useRef(0);
 
+  const sourceServer = nodes.find((n) => n.id === sourceNodeID);
+  const native = sourceServer?.transport === "portainer";
+  const managerID = sourceServer?.portainer_manager || sourceNodeID;
+  const managerName = native ? sourceServer.address : nodes.find((n) => n.id === managerID)?.name || managerID;
   const crossHost = targetNode !== sourceNodeID;
   // On another machine the stack's folder, compose file and .env are not there
   // yet, so rebuilding them is the default. It never overwrites what is there.
@@ -192,6 +198,7 @@ export default function StackRestore() {
   // Everything the destructive confirm agrees to, as one request.
   const reviewedOptions = (): RestoreOptions => ({
     recreate, snapshot, target_node: targetNode,
+    ...(register ? native ? { register_with_portainer: true } : { portainer_token: portainerToken.trim() } : {}),
     // F213: only a partial restore names its services. The engine reads any list
     // as partial, and a partial restore does not write the compose file it rebuilt.
     ...(partial ? { services: keptServices.map((s) => s.service) } : {}),
@@ -217,7 +224,9 @@ export default function StackRestore() {
     const n = keptServices.length;
     const total = plan?.services.length || 0;
     const scope = partial ? `${n} of ${total} service(s)` : `ALL ${n} service(s)`;
-    const head = recreate
+    const head = register
+      ? `Create "${project}" on ${targetName} via Portainer on ${managerName} from the saved Compose file and variables. Services start before their data is restored. This will restore ${scope} in place.`
+      : recreate
       ? `REVERT STACK UPDATE "${project}" — recreate ${scope} from the planned backups' saved images (rolling a broken upgrade back), in the order shown, on node ${targetName}${crossHost ? " (CROSS-HOST)" : ""}.`
       : `RESTORE STACK "${project}" — recreate and restore ${scope} in the order shown on node ${targetName}${crossHost ? " (CROSS-HOST — recreating the stack there)" : ""}.`;
     // ALL-services guarantee: a member with no backup CANNOT be recreated —
@@ -337,7 +346,9 @@ export default function StackRestore() {
   // rather than being discovered by the plan request and returned as a banner.
   const baseDirsInvalid = (remapPath && (baseDirInvalid(pathFrom) || baseDirInvalid(pathTo))) ||
     (reconstructHost && baseDirInvalid(hostBaseDir));
-  const blocked = busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
+  const registrationConflict = !plan?.portainer_enabled || keptServices.some((s) => s.partial || s.verified !== "verified") ||
+    crossHost || partial || recreate || filesOnly || reconstructHost || remapIP || remapDomain || remapPath || needsKey || skippedLive.length > 0;
+  const blocked = (register && ((!native && !portainerToken.trim()) || registrationConflict)) || busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
   const targetName = nodes.find((n) => n.id === targetNode)?.name || targetNode;
   // The prompt completes the request that was confirmed, so it is offered only
   // while the page still shows that request. Any other choice, including one made
@@ -363,6 +374,12 @@ export default function StackRestore() {
           <span className="ml-auto text-sm text-on-surface-variant">
             source catalog: <b className="text-on-surface">{nodes.find((n) => n.id === sourceNodeID)?.name || sourceNodeID}</b>
           </span>
+          {plan?.portainer_enabled && <ExportDownloadButton icon={<Download size={15} />} label="Portainer files"
+            request={async (password, code) => {
+              const { ticket } = await api.stackExportGrant(sourceNodeID, project, password, code, group);
+              return api.stackDownloadURL(sourceNodeID, project, ticket) + "&portainer=1&group=" + encodeURIComponent(group);
+            }}
+            title="Download original YAML and saved variables for the selected recovery point. The ZIP may contain plaintext secrets." />}
           <ExportDownloadButton icon={<Download size={15} />} label="Download stack"
             request={async (password, code) => api.stackDownloadURL(sourceNodeID, project, (await api.stackExportGrant(sourceNodeID, project, password, code)).ticket)}
             title="Every service's newest backup, decrypted, in one zip. Confirms your password first." />
@@ -771,6 +788,30 @@ export default function StackRestore() {
             </Card>
           )}
 
+          {plan?.portainer_enabled && (
+            <Card className="p-4">
+              <label className="flex items-start gap-2 text-sm font-medium">
+                <input type="checkbox" className="mt-1" checked={register} onChange={(e) => {
+                  setRegister(e.target.checked);
+                  if (e.target.checked) { setRecreate(false); setFilesOnly(false); setReconstructHost(false); }
+                  else setPortainerToken("");
+                }} />
+                Register missing stack in Portainer
+              </label>
+              <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Deploy the saved YAML and variables, then restore data in place. Existing stacks are left alone.</p>
+              {register && <>
+                <p className="my-2 text-xs text-error">Services can start with empty data before recovery. Isolate any external side effects first.</p>
+                {native ? <p className="text-xs">Register on environment #{sourceServer.portainer_endpoint} using the saved Portainer account. This requires stack deployment rights.</p> : <>
+                <label className="text-xs">Portainer access token for this run
+                  <input type="password" autoComplete="off" value={portainerToken} onChange={(e) => setPortainerToken(e.target.value)}
+                    className="mt-1 w-full rounded border border-outline-variant bg-surface-lowest px-3 py-2 text-sm" />
+                </label>
+                <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from {managerName} → Portainer → My account → Access tokens. DockBack does not save it.</p></>}
+                {registrationConflict && <p className="mt-2 text-xs text-error">Select a complete, verified backup of the entire stack on its original server. Turn off remapping, recreation and host folder reconstruction. Offline-key backups are unsupported.</p>}
+              </>}
+            </Card>
+          )}
+
           {/* F210: a protected member's overwrite needs the password. */}
           {pendingStepUp && (
             <StepUpPrompt totp={pendingStepUp.totp} busy={busy} error={pendingStepUp.err} confirmLabel="Confirm and restore"
@@ -799,7 +840,7 @@ export default function StackRestore() {
             to pick instead, rather than letting the confirm through to an error
             the operator only sees after agreeing to something destructive. */}
         <Button variant="danger" onClick={() => start()} disabled={blocked}>
-          {busy ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />} {recreate ? "Revert stack" : "Restore stack"}
+          {busy ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />} {register ? "Register and restore" : recreate ? "Revert stack" : "Restore stack"}
         </Button>
       </div>
     </div>

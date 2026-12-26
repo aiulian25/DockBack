@@ -310,7 +310,7 @@ export default function Dashboard() {
         </>
       )}
 
-      <AddNodeModal open={adding} edit={editing} onClose={() => { setAdding(false); setEditing(null); }} onAdded={load} />
+      <AddNodeModal nodes={nodes ?? []} open={adding} edit={editing} onClose={() => { setAdding(false); setEditing(null); }} onAdded={load} />
     </div>
   );
 }

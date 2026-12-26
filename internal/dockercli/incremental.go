@@ -37,7 +37,7 @@ func CaptureSidecarInNetns(ctx context.Context, c *client.Client, targetID strin
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		&container.HostConfig{NetworkMode: container.NetworkMode("container:" + targetID), AutoRemove: false},
 		nil, nil, "")
@@ -47,12 +47,12 @@ func CaptureSidecarInNetns(ctx context.Context, c *client.Client, targetID strin
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("http probe sidecar attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return nil, fmt.Errorf("http probe sidecar start: %w", err)
 	}
 	var stdout, stderr bytes.Buffer
@@ -87,7 +87,7 @@ func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, User: user, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig,
 		nil, nil, "")
@@ -97,12 +97,12 @@ func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("write-test sidecar attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return nil, fmt.Errorf("write-test sidecar start: %w", err)
 	}
 	var stdout, stderr bytes.Buffer
@@ -131,7 +131,7 @@ func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cm
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig,
 		nil, nil, "")
@@ -141,12 +141,12 @@ func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cm
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("index sidecar attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return nil, fmt.Errorf("index sidecar start: %w", err)
 	}
 
@@ -208,7 +208,7 @@ func tarFromList(ctx context.Context, c *client.Client, targetID string, relPath
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", sh},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
@@ -220,12 +220,12 @@ func tarFromList(ctx context.Context, c *client.Client, targetID string, relPath
 		return nil, fmt.Errorf("delta sidecar create: %w", err)
 	}
 	sidecarID := created.ID
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
 	if err != nil {
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("delta sidecar attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("delta sidecar start: %w", err)
@@ -290,7 +290,7 @@ func DeleteVolumePaths(ctx context.Context, c *client.Client, targetID string, r
 	if err != nil {
 		return err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", "cd / && xargs -0 rm -rf"},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
@@ -303,12 +303,12 @@ func DeleteVolumePaths(ctx context.Context, c *client.Client, targetID string, r
 	}
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return fmt.Errorf("delete sidecar attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return fmt.Errorf("delete sidecar start: %w", err)
 	}
 	// NUL-delimited list (xargs -0).
@@ -316,6 +316,11 @@ func DeleteVolumePaths(ctx context.Context, c *client.Client, targetID string, r
 		return fmt.Errorf("streaming delete list: %w", err)
 	}
 	att.CloseWrite()
+	if nativeClient(c) {
+		if _, err := io.Copy(io.Discard, att.Reader); err != nil {
+			return err
+		}
+	}
 	waitCh, errCh := c.ContainerWait(ctx, sidecarID, container.WaitConditionNotRunning)
 	select {
 	case st := <-waitCh:

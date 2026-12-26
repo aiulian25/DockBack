@@ -30,6 +30,10 @@ import (
 // ---------------- Nodes ----------------
 
 type nodeView struct {
+	Pin         string `json:"portainer_pin,omitempty"`
+	ManagerAuth string `json:"portainer_auth,omitempty"`
+	Manager     string `json:"portainer_manager,omitempty"`
+	Endpoint    int    `json:"portainer_endpoint,omitempty"`
 	*store.Node
 	Summary   *dockercli.NodeSummary `json:"summary,omitempty"`
 	Reachable bool                   `json:"reachable"`
@@ -76,6 +80,22 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	views := make([]*nodeView, len(nodes))
 	for i, n := range nodes {
 		nv := &nodeView{Node: n, SSHAuth: s.sshAuthMethod(n)}
+		if n.Transport == dockercli.TransportPortainer {
+			var c dockercli.PortainerCredentials
+			if json.Unmarshal(OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey), &c) == nil {
+				nv.Pin = c.Pin
+				nv.Endpoint = c.Endpoint
+				nv.ManagerAuth = "token"
+				if c.User != "" {
+					nv.ManagerAuth = "login"
+				}
+			}
+		}
+		if n.Transport == dockercli.TransportSSH && len(n.SecretEnc) > 0 {
+			if link := dockercli.ParseSSHCreds(OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey)).Agent; link != nil {
+				nv.Manager, nv.Endpoint = link.Manager, link.Endpoint
+			}
+		}
 		if st, ok := s.stats[n.ID]; ok {
 			nv.Summary, nv.Reachable, nv.Error, nv.HostKeyChanged = st.Summary, st.Reachable, st.Error, st.HostKeyChanged
 			nv.Streaming = st.Streaming
@@ -90,6 +110,11 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 type addNodeReq struct {
+	Pin        string  `json:"portainer_pin,omitempty"`
+	Endpoint   int     `json:"portainer_endpoint,omitempty"`
+	Username   string  `json:"portainer_username,omitempty"`
+	Manager    *string `json:"portainer_manager,omitempty"`
+	AgentToken string  `json:"portainer_agent_token,omitempty"`
 	// ID is set only when EDITING an existing node (Test Connection / Update), so a
 	// blank credential field can fall back to the stored one instead of probing with
 	// an empty key. Absent on the add flow.
@@ -212,6 +237,30 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	secret, err := s.linkedSecret(r.Context(), req, nil, s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, nil))
+	if err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	n, err := s.registerNode(req, cluster, secret, userFrom(r))
+	if err != nil {
+		nodeSaveError(w, err)
+		return
+	}
+	go s.refreshNode(n.ID)
+	go s.manageWatchers()
+	writeJSON(w, http.StatusOK, n)
+}
+
+func nodeSaveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errDuplicateEnvironment) || errors.Is(err, errDuplicateNodeName) {
+		errJSON(w, http.StatusConflict, err.Error())
+		return
+	}
+	errJSON(w, http.StatusInternalServerError, err.Error())
+}
+
+func (s *Server) registerNode(req addNodeReq, cluster string, secret []byte, user string) (*store.Node, error) {
 	n := &store.Node{
 		ID:        randToken()[:12],
 		Name:      req.Name,
@@ -221,17 +270,17 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		Status:    "unknown",
 		// Sealed at rest with the master key (F2); the registry is handed the
 		// unsealed plaintext below.
-		SecretEnc: SealNodeSecret(s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, nil), s.cfg.EncryptionKey),
+		SecretEnc: SealNodeSecret(secret, s.cfg.EncryptionKey),
 	}
-	if err := s.store.UpsertNode(n); err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error())
-		return
+	if !agentSealed(req.Transport, secret, n.SecretEnc) {
+		return nil, errors.New("could not encrypt Portainer credentials")
+	}
+	if err := s.saveNode(n, secret); err != nil {
+		return nil, err
 	}
 	s.reg.Set(dockercli.NodeConn{ID: n.ID, Transport: n.Transport, Address: n.Address, Secret: OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey)})
-	go s.refreshNode(n.ID) // populate the cache immediately
-	go s.manageWatchers()  // start its event-stream watcher (PLAN §4.13)
-	_ = s.store.Audit(userFrom(r), "node.add", n.Name, n.Transport+" "+n.Address)
-	writeJSON(w, http.StatusOK, n)
+	_ = s.store.Audit(user, "node.add", n.Name, n.Transport+" "+n.Address)
+	return n, nil
 }
 
 // A saved credential goes only to the address it was saved for.
@@ -303,16 +352,25 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	updatedSecret, err := s.linkedSecret(r.Context(), req, existing, s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, existing))
+	if err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	existing.Name = req.Name
 	existing.Cluster = cluster
 	// Resolve the credential the same way Test Connection does: blank fields keep the
 	// stored value (per SSH auth method), a new value replaces it, and switching SSH
 	// method (key↔password) clears the other. Sealed at rest with the master key (F2).
-	existing.SecretEnc = SealNodeSecret(s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, existing), s.cfg.EncryptionKey)
+	existing.SecretEnc = SealNodeSecret(updatedSecret, s.cfg.EncryptionKey)
+	if !agentSealed(req.Transport, updatedSecret, existing.SecretEnc) {
+		errJSON(w, http.StatusInternalServerError, "Could not encrypt Portainer credentials.")
+		return
+	}
 	existing.Transport = req.Transport
 	existing.Address = req.Address
-	if err := s.store.UpsertNode(existing); err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error())
+	if err := s.saveNode(existing, updatedSecret); err != nil {
+		nodeSaveError(w, err)
 		return
 	}
 	s.reg.Set(dockercli.NodeConn{ID: existing.ID, Transport: existing.Transport, Address: existing.Address, Secret: OpenNodeSecret(existing.SecretEnc, s.cfg.EncryptionKey)})
@@ -343,7 +401,11 @@ func (s *Server) handleTestNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, errNodeSecretMoves)
 		return
 	}
-	secret := s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, existing)
+	secret, linkErr := s.linkedSecret(r.Context(), req, existing, s.resolveEditSecret(req.Transport, req.Secret, req.Passphrase, req.Password, req.AuthMethod, existing))
+	if linkErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": linkErr.Error()})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 

@@ -98,7 +98,7 @@ func ReadCertificates(ctx context.Context, c *client.Client, targetID string, ro
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig, nil, nil, "")
 	if err != nil {
@@ -107,11 +107,11 @@ func ReadCertificates(ctx context.Context, c *client.Client, targetID string, ro
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("certificate scan attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		return nil, fmt.Errorf("certificate scan start: %w", err)
 	}

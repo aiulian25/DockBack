@@ -89,6 +89,8 @@ func (member *stackService) hasItsBackup() bool {
 
 // StackRestoreOptions controls a stack-wide restore.
 type StackRestoreOptions struct {
+	PortainerToken  string `json:"-"`
+	UseSavedManager bool   `json:"-"`
 	// Recreate turns the restore into a "Revert update": each service is
 	// recreated from its backup's image digest (rolling a bad upgrade back to the
 	// backed-up version), not just re-filled with data into the current container.
@@ -540,6 +542,17 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		return lerr
 	}
 	defer releaseMembers()
+	registered := sopts.UseSavedManager || sopts.PortainerToken != ""
+	if registered {
+		if sourceNodeID != targetNodeID || sourceNodeID == "" || sopts.FilesOnly || sopts.Recreate || len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0 {
+			return fmt.Errorf("Portainer registration requires a complete same-node stack restore in place")
+		}
+		if err := e.registerPortainer(ctx, sourceNodeID, project, byService, sopts); err != nil {
+			return err
+		}
+		sopts.PortainerToken = ""
+		sopts.UseSavedManager = false
+	}
 
 	if sopts.FilesOnly {
 		return e.restoreStackFilesOnly(ctx, targetNodeID, project, topoOrder(byService), sopts, logID)
@@ -607,7 +620,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		// reconstructStackCompose decides that, because the operator's own file
 		// describes the whole project and is still worth writing.
 		_ = e.reconstructStackCompose(ctx, targetNodeID, project, order, sopts, logID)
-	} else if len(order) > 0 {
+	} else if !registered && len(order) > 0 {
 		// Said once for the stack rather than once per service: the files are one
 		// set, in one folder, and the operator makes one decision about them.
 		e.noteUnwrittenOriginals(logID, order[0].man, false)
