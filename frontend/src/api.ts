@@ -559,12 +559,15 @@ export interface OpsLogLine { ts: number; level: string; msg: string; }
 
 export interface RunbookLoc { name: string; type: string; status?: string; detail?: string; immutable?: boolean; }
 export interface RunbookSkipped { destination: string; type: string; reason: string; bytes?: number; covered_by?: string; } // covered_by (F83): captured via another container's backups — listed, not PARTIAL
+export interface ConfigurationIssue { path: string; reason: string; }
 // F82: one row of the stack-restore plan preview — mirrors the backend's exact
 // restore selection/order so the dialog shows what WILL happen before confirm.
 export interface StackPlanEntry {
   order: number; service: string; backup_id: string; target_name: string;
   created_at: number; verified: string; data_tier: boolean;
   partial: boolean; incremental: boolean; group_id?: string;
+  configuration_issues?: ConfigurationIssue[];
+  skipped_mounts?: (RunbookSkipped & { source?: string; required?: boolean })[];
   // F94: what the TARGET host cannot honor for this service on a cross-host
   // restore. Advisory — the plan is a preview, never a block.
   portability?: string[];
@@ -666,6 +669,7 @@ export interface RestoreCapacity {
 
 export interface StackRestorePlan {
   services: StackPlanEntry[]; target_dirs: Record<string, string>;
+  project_dir_warnings?: { path: string; services: string[]; problem: string }[];
   // #37: the capacity report, shown before the operator commits. Absent when
   // there is nothing honest to show — no measurable payload, or a filesystem
   // that could not be read.
@@ -1259,8 +1263,8 @@ export const api = {
   // opts.target_node is the node the restore would land on, so the plan can say
   // which bind mount sources THAT host is missing (F81). Omitted for an in-place
   // restore, where the paths are already there by definition.
-  // `services` narrows only the CAPACITY verdict — the response still lists every
-  // member so the picker can offer them. Omit it to size the whole stack.
+  // `services` narrows the capacity and project-directory checks — the response
+  // still lists every member so the picker can offer them.
   stackRestorePlan: (id: string, project: string, opts?: { group?: string; services?: string[]; reconstruct_host?: boolean; host_base_dir?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; target_node?: string }) =>
     req<StackRestorePlan>("GET", `/api/nodes/${id}/stacks/${encodeURIComponent(project)}/restore-plan${qstr({
       group: opts?.group, services: opts?.services?.join(",") || "",
@@ -1373,6 +1377,12 @@ export const api = {
   // F184: pin (or clear, with "") the uid:gid restored data is owned by.
   setRestoreOwnership: (id: string, cid: string, ownership: string) =>
     req<{ restore_ownership: string }>("PUT", `/api/nodes/${id}/containers/${cid}/restore-ownership`, { ownership }),
+  // The owner rebuilt stack folders get on this machine; `suggested` is the
+  // account an SSH node signs in with, "" elsewhere.
+  nodeFolderOwner: (id: string) =>
+    req<{ folder_owner: string; suggested: string }>("GET", `/api/nodes/${id}/restore-folder-owner`),
+  setNodeFolderOwner: (id: string, folderOwner: string) =>
+    req<{ folder_owner: string }>("PUT", `/api/nodes/${id}/restore-folder-owner`, { folder_owner: folderOwner }),
   // F132: include or leave out the app-declared regenerable directories.
   setExcludeRegenerable: (id: string, cid: string, exclude: boolean) =>
     req<{ exclude_regenerable: boolean }>("PUT", `/api/nodes/${id}/containers/${cid}/regenerable`, { exclude }),

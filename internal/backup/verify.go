@@ -60,11 +60,12 @@ type Check struct {
 
 // VerificationReport is the scored outcome of always-on verification.
 type VerificationReport struct {
-	OK      bool    `json:"ok"`
-	At      string  `json:"at"`
-	Checks  []Check `json:"checks"`
-	Entries int     `json:"entries"`
-	Bytes   int64   `json:"bytes"`
+	OK          bool    `json:"ok"`
+	At          string  `json:"at"`
+	Checks      []Check `json:"checks"`
+	Entries     int     `json:"entries"`
+	Bytes       int64   `json:"bytes"`
+	redisFormat string
 }
 
 // Summary returns a short human description of failures.
@@ -410,6 +411,9 @@ func (e *Engine) Verify(ctx context.Context, b *store.Backup, man *Manifest, sou
 		if !dbHeaderLooksValid(db.Engine, dbHeads[key]) {
 			rep.add("db:"+db.Service, false, "unexpected dump header for "+db.Engine)
 			continue
+		}
+		if db.Engine == "redis" {
+			rep.redisFormat = redisSnapshotFormat(dbHeads[key])
 		}
 		rep.add("db:"+db.Service, true, humanBytes(size))
 
@@ -853,7 +857,30 @@ func dbHeaderLooksValid(engine string, head []byte) bool {
 	case "mongodb":
 		return len(head) > 0 // mongodump --archive is binary
 	case "redis":
-		return strings.HasPrefix(s, "REDIS") // every RDB starts with the ASCII magic
+		return redisSnapshotFormat(head) != ""
 	}
 	return len(head) > 0
+}
+
+// Redis, KeyDB and older Valkey releases use REDIS plus a four-digit version.
+// Valkey 9 switched to VALKEY plus a three-digit version. Both occupy nine bytes.
+func redisSnapshotFormat(head []byte) string {
+	if len(head) < 9 {
+		return ""
+	}
+	for _, format := range []string{"REDIS", "VALKEY"} {
+		if !bytes.HasPrefix(head, []byte(format)) {
+			continue
+		}
+		for _, b := range head[len(format):9] {
+			if b < '0' || b > '9' {
+				return ""
+			}
+		}
+		if version, _ := strconv.Atoi(string(head[len(format):9])); version == 0 {
+			return ""
+		}
+		return format
+	}
+	return ""
 }

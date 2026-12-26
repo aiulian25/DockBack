@@ -46,8 +46,9 @@ var ErrProjectFolderTooManyEntries = errors.New("the project folder has too many
 
 // ProjectFolder is a read-only view of one project folder on a node.
 type ProjectFolder struct {
-	c  *client.Client
-	id string
+	c       *client.Client
+	id      string
+	omitted []string
 }
 
 // OpenProjectFolder starts the read-only sidecar. The folder is mounted through
@@ -88,6 +89,59 @@ func (p *ProjectFolder) Owner(ctx context.Context) string {
 	return owner
 }
 
+// Mode records the project root itself, which is not an entry in its tar.
+func (p *ProjectFolder) Mode(ctx context.Context) string {
+	out, err := ExecCapture(ctx, p.c, p.id, []string{"stat", "-c", "%a", projectFolderMount})
+	mode := strings.TrimSpace(string(out))
+	if _, perr := strconv.ParseUint(mode, 8, 12); err != nil || perr != nil {
+		return ""
+	}
+	return mode
+}
+
+func (p *ProjectFolder) OmittedEntries() []string { return append([]string(nil), p.omitted...) }
+
+// EntrySizes measures only metadata, never the large file's contents. Output has
+// one numeric record per input, so spaces and tabs in names remain unambiguous.
+func (p *ProjectFolder) EntrySizes(ctx context.Context, names []string) (map[string]int64, error) {
+	if len(names) == 0 {
+		return map[string]int64{}, nil
+	}
+	paths := make([]string, len(names))
+	for i, name := range names {
+		paths[i] = projectFolderMount + "/" + name
+	}
+	out, err := ExecStdinCapture(ctx, p.c, p.id, []string{"xargs", "-0", "stat", "-c", "%s %f"}, strings.NewReader(strings.Join(paths, "\x00")+"\x00"))
+	if err != nil {
+		return nil, fmt.Errorf("measuring the project folder: %w", err)
+	}
+	return projectEntrySizes(names, string(out))
+}
+
+func projectEntrySizes(names []string, output string) (map[string]int64, error) {
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	if len(lines) != len(names) {
+		return nil, errors.New("project file size listing is incomplete")
+	}
+	sizes := make(map[string]int64, len(names))
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, errors.New("project file size listing is invalid")
+		}
+		size, serr := strconv.ParseInt(fields[0], 10, 64)
+		mode, merr := strconv.ParseUint(fields[1], 16, 32)
+		if serr != nil || merr != nil || size < 0 {
+			return nil, errors.New("project file size listing is invalid")
+		}
+		if mode&0170000 != 0100000 {
+			size = 0
+		} // dirs and links have no tar payload
+		sizes[names[i]] = size
+	}
+	return sizes, nil
+}
+
 // Entries lists every path in the folder, relative, without walking into the
 // pruned paths (relative) or into any folder with one of the pruned names.
 // Names holding a newline cannot be handed to tar and are left out.
@@ -115,9 +169,14 @@ func (p *ProjectFolder) Entries(ctx context.Context, prunePaths, pruneNames []st
 		return nil, ErrProjectFolderTooManyEntries
 	}
 	var entries []string
+	p.omitted = nil
 	for _, name := range strings.Split(listing.String(), "\x00") {
 		rel, ok := strings.CutPrefix(name, projectFolderMount+"/")
-		if !ok || rel == "" || strings.Contains(rel, "\n") {
+		if !ok || rel == "" {
+			continue
+		}
+		if strings.Contains(rel, "\n") {
+			p.omitted = append(p.omitted, rel)
 			continue
 		}
 		entries = append(entries, rel)
@@ -175,13 +234,23 @@ func (a *abortingWriter) Write(p []byte) (int, error) {
 // there and kept.
 const projectRestoreScript = `target="$1"; staging="$2"; owner="$3"
 rm -rf "$staging" && mkdir -p "$staging" || exit 1
+checks=$(mktemp) || exit 1
+trap 'rm -rf "$staging"; rm -f "$checks"' EXIT INT TERM
 tar -xf - -C "$staging" || { rm -rf "$staging"; exit 1; }
 [ -z "$owner" ] || chown -R "$owner" "$staging" || { rm -rf "$staging"; exit 1; }
+(cd "$staging" && find . | while IFS= read -r rel; do
+  [ "$rel" = . ] && continue
+  [ -e "$target/$rel" ] || [ -L "$target/$rel" ] || printf '%s|%s\n' "$(stat -c '%u:%g|%a' "$rel")" "$rel"
+done) > "$checks" || exit 1
 kept=$(cd "$staging" && find . ! -type d | while IFS= read -r f; do [ -e "$target/$f" ] && echo x; done | wc -l)
 for e in "$staging"/* "$staging"/.[!.]* "$staging"/..?*; do
   [ -e "$e" ] || [ -L "$e" ] || continue
   cp -an "$e" "$target/" || { rm -rf "$staging"; exit 1; }
 done
+while IFS='|' read -r expected_owner expected_mode rel; do
+  actual=$(stat -c '%u:%g|%a' "$target/$rel") || exit 1
+  [ "$actual" = "$expected_owner|$expected_mode" ] || { echo "restored project metadata differs: $rel"; exit 1; }
+done < "$checks"
 rm -rf "$staging"
 echo "kept=$kept"`
 
@@ -190,13 +259,20 @@ echo "kept=$kept"`
 // files it adds belong to owner, the folder's owner on this machine, when one is
 // given: the numbers they carried on the source machine can name someone else
 // here. It returns how many existing files were kept as they were.
-func RestoreProjectFolder(ctx context.Context, c *client.Client, dir, owner string, archive io.Reader) (int, error) {
+func RestoreProjectFolder(ctx context.Context, c *client.Client, dir, owner string, archive io.Reader, modes ...string) (int, error) {
 	parent, base, err := validateHostStackDir(dir)
 	if err != nil {
 		return 0, err
 	}
 	if owner != "" && !ownerRe.MatchString(owner) {
 		return 0, fmt.Errorf("refusing to give the project folder's files to %q: not a uid:gid", owner)
+	}
+	mode := ""
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
+	if mode != "" && !modeRe.MatchString(mode) {
+		return 0, fmt.Errorf("invalid recorded project directory mode %q", mode)
 	}
 	ctx, cancel := context.WithTimeout(ctx, projectSidecarTimeout)
 	defer cancel()
@@ -218,6 +294,13 @@ func RestoreProjectFolder(ctx context.Context, c *client.Client, dir, owner stri
 	out, err := ExecStdinCapture(ctx, c, created.ID, []string{"sh", "-c", projectRestoreScript, "sh", hostReconstructMount, projectStagingDir, owner}, archive)
 	if err != nil {
 		return 0, fmt.Errorf("extracting the project folder into %s: %w", dir, err)
+	}
+	actualOwner, err := applyHostMetadata(ctx, c, created.ID, hostReconstructMount, owner, mode)
+	if err != nil {
+		return 0, fmt.Errorf("project folder %s metadata: %w", dir, err)
+	}
+	if err := verifyHostProjectAccess(ctx, c, created.ID, hostReconstructMount, actualOwner, nil); err != nil {
+		return 0, err
 	}
 	kept, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(lastLine(out), "kept=")))
 	return kept, nil

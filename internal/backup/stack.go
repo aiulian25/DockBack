@@ -69,10 +69,11 @@ func isDataServiceName(name string) bool {
 
 // stackService is one service's chosen backup + ordering metadata.
 type stackService struct {
-	service  string
-	backup   *store.Backup
-	man      *Manifest
-	dataTier bool
+	redisVolume string // newly allocated broker storage for the restored Compose project
+	service     string
+	backup      *store.Backup
+	man         *Manifest
+	dataTier    bool
 	// tierRank orders within the topo layers: 2 = proven database (its backup
 	// CONTAINS dumps — ground truth), 1 = looks like a data service (image
 	// repo / name heuristics), 0 = application. Ranked, not boolean, so a
@@ -89,6 +90,7 @@ func (member *stackService) hasItsBackup() bool {
 
 // StackRestoreOptions controls a stack-wide restore.
 type StackRestoreOptions struct {
+	projectDirsInitiallyMissing map[string]bool
 	// Recreate turns the restore into a "Revert update": each service is
 	// recreated from its backup's image digest (rolling a bad upgrade back to the
 	// backed-up version), not just re-filled with data into the current container.
@@ -203,23 +205,21 @@ type StackRestoreOptions struct {
 // StackGroup is one app-consistent snapshot (F33) available to restore a stack
 // from: a set of per-service backups captured together in a single quiesce window,
 // so restoring from it yields one coherent point-in-time across the whole stack
-// (F43). Complete is true only when the group covers every service in the universe
-// the caller supplied (the stack's known service set).
+// (F43). Complete requires coverage of the caller's catalog universe and,
+// when recorded, verified backups of every service planned for this snapshot.
 type StackGroup struct {
 	ID       string   `json:"id"`
 	At       int64    `json:"at"`       // shared capture time (unix seconds)
 	Services []string `json:"services"` // service names this group covers
-	Complete bool     `json:"complete"` // covers every service in the supplied universe
+	Complete bool     `json:"complete"`
 }
 
 // StackGroups returns the app-consistent snapshot groups available for a stack,
 // newest first. It buckets the node's successful backups for the project by their
 // manifest ConsistencyGroup (untagged backups are ignored, so a stack never
 // captured with an app-consistent snapshot yields an empty slice), and marks a
-// group Complete when it covers every service in `universe` — the stack's known
-// service set, passed in by the caller (the same catalog universe RestoreStack
-// requires a group to cover, so a "complete" group here is exactly one that can
-// restore the whole stack). Pure (no live Docker) so it is unit-testable.
+// group Complete based on its planned services and the catalog's known
+// service set. The catalog alone is the fallback for older manifests.
 func (e *Engine) StackGroups(nodeID, project string, universe []string) []StackGroup {
 	all, err := e.Store.ListBackupsForStack(nodeID, project, 10000)
 	if err != nil {
@@ -232,8 +232,9 @@ func (e *Engine) StackGroups(nodeID, project string, universe []string) []StackG
 // with fabricated backup rows.
 func stackGroupsFrom(all []*store.Backup, project string, universe []string) []StackGroup {
 	type bucket struct {
-		at   int64
-		svcs map[string]bool
+		at      int64
+		svcs    map[string]*store.Backup
+		planned map[string]bool
 	}
 	groups := map[string]*bucket{}
 	for _, b := range all {
@@ -247,14 +248,21 @@ func stackGroupsFrom(all []*store.Backup, project string, universe []string) []S
 		}
 		g, ok := groups[man.ConsistencyGroup]
 		if !ok {
-			g = &bucket{svcs: map[string]bool{}}
+			g = &bucket{svcs: map[string]*store.Backup{}, planned: map[string]bool{}}
 			groups[man.ConsistencyGroup] = g
+		}
+		for _, name := range man.ConsistencyServices {
+			g.planned[name] = true
 		}
 		svc := man.Service
 		if svc == "" {
 			svc = b.TargetName
 		}
-		g.svcs[svc] = true
+		// Match restore selection when a group contains another attempt for the
+		// same service: judge the newest row, including its verification result.
+		if previous := g.svcs[svc]; previous == nil || b.CreatedAt > previous.CreatedAt {
+			g.svcs[svc] = b
+		}
 		// All members share ConsistencyAt; keep the max, falling back to the backup's
 		// own timestamp if the window time was never stamped.
 		if man.ConsistencyAt > g.at {
@@ -280,7 +288,15 @@ func stackGroupsFrom(all []*store.Backup, project string, universe []string) []S
 		sort.Strings(svcs)
 		complete := len(want) > 0
 		for u := range want {
-			if !g.svcs[u] {
+			if b := g.svcs[u]; b == nil || b.Verified == verifiedFailed {
+				complete = false
+				break
+			}
+		}
+		// PublishBackupCapture makes a successful row visible before its
+		// verification finishes. Wait for that verdict for new snapshots.
+		for name := range g.planned {
+			if b := g.svcs[name]; b == nil || b.Verified != verifiedOK {
 				complete = false
 				break
 			}
@@ -378,6 +394,11 @@ type StackPlanEntry struct {
 	// what the service's own configuration cannot survive.
 	RestoreBlock string `json:"restore_block,omitempty"`
 
+	// Known omissions in the deployment files. These warn without preventing
+	// service/data recovery; requested host reconstruction reports incomplete.
+	ConfigurationIssues []ConfigurationOmission `json:"configuration_issues,omitempty"`
+	SkippedMounts       []RestoreMountOmission  `json:"skipped_mounts,omitempty"`
+
 	// AddressVars (F177) names the environment variables this service records an
 	// address in, on a cross-host restore. Names only, from the manifest.
 	AddressVars []string `json:"address_vars,omitempty"`
@@ -408,7 +429,8 @@ type StackPlanEntry struct {
 
 	// StackWorkingDir is the manifest's recorded compose dir — used by the plan
 	// handler to resolve the target folder; not part of the JSON contract.
-	StackWorkingDir string `json:"-"`
+	StackWorkingDir  string `json:"-"`
+	ProjectFolderDir string `json:"-"`
 }
 
 // PlanStack computes the restore plan for a stack without touching anything:
@@ -439,20 +461,27 @@ func planStackFrom(all []*store.Backup, project, groupID string) ([]StackPlanEnt
 	order := topoOrder(byService)
 	out := make([]StackPlanEntry, 0, len(order))
 	for i, s := range order {
+		projectDir := ""
+		if s.man.ProjectFolder != nil {
+			projectDir = s.man.ProjectFolder.Dir
+		}
 		out = append(out, StackPlanEntry{
-			Order:           i + 1,
-			Service:         s.service,
-			BackupID:        s.backup.ID,
-			TargetName:      s.backup.TargetName,
-			CreatedAt:       s.backup.CreatedAt,
-			Verified:        s.backup.Verified,
-			DataTier:        s.dataTier,
-			Partial:         s.man.HasUncoveredSkip(),
-			Incremental:     s.man.Incremental,
-			GroupID:         s.man.ConsistencyGroup,
-			WriteOnly:       IsWriteOnly(s.man),
-			Atomic:          s.man != nil && s.man.StackAtomic != nil && len(s.man.StackAtomic.Members) >= 2,
-			StackWorkingDir: s.man.StackWorkingDir,
+			Order:               i + 1,
+			Service:             s.service,
+			BackupID:            s.backup.ID,
+			TargetName:          s.backup.TargetName,
+			CreatedAt:           s.backup.CreatedAt,
+			Verified:            s.backup.Verified,
+			DataTier:            s.dataTier,
+			Partial:             s.man.HasUncoveredSkip(),
+			Incremental:         s.man.Incremental,
+			GroupID:             s.man.ConsistencyGroup,
+			WriteOnly:           IsWriteOnly(s.man),
+			Atomic:              s.man != nil && s.man.StackAtomic != nil && len(s.man.StackAtomic.Members) >= 2,
+			StackWorkingDir:     s.man.StackWorkingDir,
+			ProjectFolderDir:    projectDir,
+			ConfigurationIssues: s.man.ConfigurationIssues(),
+			SkippedMounts:       restoreMountOmissions(s.man),
 		})
 	}
 	return out, blocked, nil
@@ -540,6 +569,15 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		return lerr
 	}
 	defer releaseMembers()
+	if (sopts.ReconstructHost || sopts.FilesOnly) && sopts.projectDirsInitiallyMissing == nil {
+		if cli, cerr := e.Reg.Get(targetNodeID); cerr == nil {
+			var dirs []string
+			for _, s := range byService {
+				dirs = append(dirs, ResolveRestoreProjectDir(s.man, s.backup.TargetName, project, sopts.HostBaseDir, sopts.RemapFromPath, sopts.RemapToPath))
+			}
+			sopts.projectDirsInitiallyMissing = e.projectDirsBeforeRestore(ctx, cli, dirs, logID)
+		}
+	}
 
 	if sopts.FilesOnly {
 		return e.restoreStackFilesOnly(ctx, targetNodeID, project, topoOrder(byService), sopts, logID)
@@ -567,6 +605,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 	// failed one are skipped — they would come up against nothing — and the rest
 	// are restored. The run ends with what happened to each.
 	var unhealthy []*stackService
+	var incomplete []error
 	failed := map[string]error{}
 	skipped := map[string]string{}
 	for i, s := range order {
@@ -584,7 +623,20 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		e.logf(logID, "INFO", "[%d/%d] Restoring service %q (%s)…", i+1, len(order), s.service, s.backup.TargetName)
 		memberOpts := stackServiceRestoreOptions(s, targetNodeID, sopts)
 		memberOpts.SnapshotLogID = logID
+		if sopts.ReconstructHost && len(sopts.Services) == 0 && len(sopts.MissingMembers) == 0 {
+			memberOpts.redisVolume = &s.redisVolume
+		}
+		var memberIssues []error
+		memberOpts.recordIncomplete = func(err error) { memberIssues = append(memberIssues, err) }
+		memberOpts.coveredRecoveryMount = func(skip SkippedMount) bool {
+			return stackRestoresSkippedMount(s, skip, byService)
+		}
+		e.noteSkippedRestoreMounts(logID, s.service, s.man)
 		err := e.Restore(ctx, memberOpts)
+		if err != nil && !errors.Is(err, ErrRestoreUnhealthy) && !errors.Is(err, ErrRestoreIncomplete) {
+			// Never publish a mapping for a service that failed to recover.
+			s.redisVolume = ""
+		}
 		switch {
 		case errors.Is(err, ErrRestoreCanceled):
 			e.logf(logID, "WARN", "[%d/%d] Service %q: %v — stopping the stack restore here", i+1, len(order), s.service, err)
@@ -594,6 +646,12 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		case errors.Is(err, ErrRestoreUnhealthy):
 			e.logf(logID, "WARN", "[%d/%d] Service %q restored but not healthy yet — continuing with the remaining services and re-checking it afterwards", i+1, len(order), s.service)
 			unhealthy = append(unhealthy, s)
+			if issue := errors.Join(memberIssues...); issue != nil {
+				incomplete = append(incomplete, fmt.Errorf("service %q: %w", s.service, issue))
+			}
+		case errors.Is(err, ErrRestoreIncomplete):
+			incomplete = append(incomplete, fmt.Errorf("service %q: %w", s.service, err))
+			e.logf(logID, "WARN", "[%d/%d] Service %q has restored data but outstanding recovery issues: %v — continuing with the remaining services", i+1, len(order), s.service, err)
 		default:
 			failed[s.service] = err
 			e.logf(logID, "ERR", "[%d/%d] Service %q failed: %v — carrying on with the services that do not depend on it", i+1, len(order), s.service, err)
@@ -602,11 +660,12 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 
 	// F190: one compose file for the whole project, written once now that every
 	// service is in place — not one per service into the same path.
+	var hostFilesErr error
 	if sopts.ReconstructHost {
 		// F213: a partial restore writes no file rebuilt from its subset —
 		// reconstructStackCompose decides that, because the operator's own file
 		// describes the whole project and is still worth writing.
-		_ = e.reconstructStackCompose(ctx, targetNodeID, project, order, sopts, logID)
+		hostFilesErr = e.reconstructStackCompose(ctx, targetNodeID, project, order, sopts, logID)
 	} else if len(order) > 0 {
 		// Said once for the stack rather than once per service: the files are one
 		// set, in one folder, and the operator makes one decision about them.
@@ -650,13 +709,13 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		if len(still) > 0 {
 			e.logf(logID, "ERR", "Stack %q restored, but %d service(s) did not become healthy: %s — investigate them; their data IS restored", project, len(still), strings.Join(still, ", "))
 			if len(failed) == 0 && len(skipped) == 0 {
-				return fmt.Errorf("stack restored, but service(s) not healthy: %s%s", strings.Join(still, ", "), whyNotHealthy(still, reasons))
+				return errors.Join(fmt.Errorf("stack restored, but service(s) not healthy: %s%s", strings.Join(still, ", "), whyNotHealthy(still, reasons)), hostFilesErr, recoveryIssueDetails(incomplete))
 			}
 		}
 	}
 	if len(failed) > 0 || len(skipped) > 0 {
 		e.logStackOutcome(logID, order, failed, skipped)
-		return stackIncompleteError(len(order), failed, skipped)
+		return errors.Join(stackIncompleteError(len(order), failed, skipped), hostFilesErr, recoveryIssueDetails(incomplete))
 	}
 	// F170: with every service up, ask the application's own database which
 	// optional subsystems are switched on and say what each one still needs. The
@@ -665,7 +724,6 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 	// and silent for a deployment using the defaults — which is most of them.
 	e.stackPostRestoreNotes(ctx, targetNodeID, order, logID)
 
-	e.logf(logID, "INFO", "Stack %q restored — all %d services are running", project, len(order))
 	if targetNodeID != sourceNodeID {
 		var addressVars []string
 		for _, s := range order {
@@ -674,6 +732,11 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		slices.Sort(addressVars)
 		e.logMovedChecklist(logID, sourceNodeID, targetNodeID, slices.Compact(addressVars))
 	}
+	if err := errors.Join(hostReconstructionIncomplete(hostFilesErr), errors.Join(incomplete...)); err != nil {
+		e.logf(logID, "WARN", "%v", err)
+		return err
+	}
+	e.logf(logID, "INFO", "Stack %q restored — all %d services are running", project, len(order))
 	return nil
 }
 
@@ -757,17 +820,28 @@ func whyNotHealthy(still []string, reasons map[string]string) string {
 // Non-fatal for a full restore. The containers are already restored and running;
 // this rebuilds the folder beside them, and an operator who keeps their real
 // compose file in version control needs none of it. What could not be written
-// is still returned, because a files-only restore exists only to write it.
-func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, project string, order []*stackService, sopts StackRestoreOptions, logID string) error {
+// is returned so full and files-only recovery can report the missing artifacts.
+func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, project string, order []*stackService, sopts StackRestoreOptions, logID string) (resultErr error) {
+	var manifests []*Manifest
+	for _, s := range order {
+		if s != nil {
+			manifests = append(manifests, s.man)
+		}
+	}
+	var missingDocs []error
+	defer func() {
+		resultErr = errors.Join(resultErr, configurationRecoveryError(manifests...), errors.Join(missingDocs...))
+	}()
 	cli, err := e.Reg.Get(targetNodeID)
 	if err != nil {
 		return err
 	}
 	var (
-		docs        [][]byte
-		workingDir  string
-		composeFile string
-		anchorName  string
+		docs           [][]byte
+		workingDir     string
+		composeFile    string
+		anchorName     string
+		anchorManifest *Manifest
 	)
 	// #16: which services will share the written file. `depends_on` is only
 	// emitted for the ones that are actually in it — compose refuses to start a
@@ -796,6 +870,7 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 			raw, xerr = e.extractEntry(ctx, s.backup, sopts.Source, "config/docker-compose.yml")
 			if xerr != nil || len(raw) == 0 {
 				e.logf(logID, "WARN", "No compose source for %q (live read failed and the backup has no reconstruction) — that service will be missing from the written file", s.service)
+				missingDocs = append(missingDocs, fmt.Errorf("the written compose file is missing service %q: its live configuration and archived reconstruction could not be read", s.service))
 				continue
 			}
 			e.logf(logID, "INFO", "Using the archived reconstruction for %q — its live container could not be read, so this entry describes the source machine", s.service)
@@ -803,6 +878,7 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 		docs = append(docs, raw)
 		if workingDir == "" {
 			workingDir, composeFile, anchorName = s.man.StackWorkingDir, s.man.ComposeFile, s.backup.TargetName
+			anchorManifest = s.man
 		}
 	}
 	if len(docs) == 0 {
@@ -821,19 +897,10 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 		e.logf(logID, "INFO", "The stack's compose file waits for %d database dependenc(ies) to report healthy, where the source waited only for the container to start. Nothing running changed — this is the file you would next `docker compose up` from.", promoted)
 	}
 
-	stackDir := ResolveStackDir(workingDir, anchorName, sopts.HostBaseDir, sopts.RemapFromPath, sopts.RemapToPath)
+	stackDir := ResolveRestoreProjectDir(anchorManifest, anchorName, project, sopts.HostBaseDir, sopts.RemapFromPath, sopts.RemapToPath)
 	if stackDir == "" {
 		e.logf(logID, "INFO", "Skipping host stack reconstruction — %q has no recorded compose directory and no base directory was provided", project)
-		return nil
-	}
-	// F192: a working directory recorded by a management tool is that tool's
-	// internal layout — Portainer runs compose from /data/compose/26 — and
-	// reproducing it hands the operator a folder literally named "26". The
-	// project name wins when the two differ and there is a target base to
-	// build under.
-	if fixed, changed := PreferProjectLeaf(stackDir, project, firstNonEmpty(sopts.RemapToPath, sopts.HostBaseDir)); changed {
-		e.logf(logID, "INFO", "The recorded compose folder %s looks like a deployment tool's internal path — writing to %s instead, named after the project", stackDir, fixed)
-		stackDir = fixed
+		return fmt.Errorf("the requested host files for %q have no destination: the backup has no recorded compose directory and no base directory was provided", project)
 	}
 	// The written file has to agree with the containers beside it, so it gets the
 	// same remaps their configuration did.
@@ -866,10 +933,7 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 		}
 	}
 
-	// F194: the secrets move to a .env beside the file, referenced as ${VAR} —
-	// the shape an operator keeps in version control, instead of a compose file
-	// that leaks on sight.
-	merged, envFile, movedSecrets := splitComposeSecrets(merged)
+	merged, generatedEnv, movedSecrets := splitComposeSecrets(merged)
 	// F231: the project's OWN .env, captured from the source host and put through
 	// the same remaps. Taken from the anchor member, because a compose project
 	// has one .env beside its one compose file.
@@ -913,10 +977,19 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 			e.logf(logID, "INFO", "Not writing %q's compose file — this restore covers only some of its services, the backup holds no original compose file, and one rebuilt from a subset would describe a fraction of the project", project)
 			return nil
 		}
-		layout, envFile, movedSecrets = narrowed, originalEnv, 0
+		layout, generatedEnv, movedSecrets = narrowed, nil, 0
 		e.logf(logID, "INFO", "This restore covers only some of %q's services, so only your own compose file and .env are written — they describe the whole project", project)
-	} else if len(originalEnv) > 0 {
-		envFile = MergeEnvFiles(originalEnv, envFile)
+	}
+	envFile := layout.planEnv(originalEnv, generatedEnv)
+	var replayMember *stackService
+	for _, s := range order {
+		if s != nil && s.backup != nil && needsConfigReplay(s.man) {
+			replayMember = s
+			if configReplayOwnsDefaultEnv(s.man) {
+				envFile = nil // restore the original .env through ordered replay
+			}
+			break
+		}
 	}
 	e.warnDuplicateEnvKeys(logID, envFile)
 
@@ -939,18 +1012,43 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 		return fmt.Errorf("the stack folder %s was not written: %w", stackDir, rerr)
 	}
 	e.logStackFolder(logID, res, layout, movedSecrets)
+	var replayErr error
+	if replayMember != nil {
+		replayErr = e.restoreConfigInputs(ctx, cli, replayMember.backup, replayMember.man, sopts.Source, logID, res.Dir, res.Owner, ConfigReplayRemap{
+			FromIP: sopts.RemapFromIP, ToIP: sopts.RemapToIP, FromDomain: sopts.RemapFromDomain, ToDomain: sopts.RemapToDomain,
+			FromPath: sopts.RemapFromPath, ToPath: sopts.RemapToPath,
+		})
+	}
 	// The project's other files, from the first member that captured them: a
 	// project has one folder, and every member that captured it holds the same.
 	var folderErr error
+	var folderMember *stackService
+	newProjectDir := res.CreatedDir || sopts.projectDirsInitiallyMissing[res.Dir]
 	for _, s := range order {
 		if s != nil && s.man != nil && s.man.ProjectFolder != nil && s.man.ProjectFolder.Entries > 0 {
-			folderErr = e.restoreProjectFolder(ctx, cli, s.backup, s.man, sopts.Source, logID, res.Dir, res.Owner)
+			folderMember = s
 			break
 		}
 	}
-	e.reportComposeCheck(ctx, cli, checker, res, layout, project, true, logID)
+	if folderMember == nil && newProjectDir {
+		for _, s := range order {
+			if s != nil && s.man != nil && s.man.ProjectFolder != nil && s.man.ProjectFolder.Mode != "" {
+				folderMember = s
+				break
+			}
+		}
+	}
+	if folderMember != nil {
+		folderErr = e.restoreProjectFolder(ctx, cli, folderMember.backup, folderMember.man, sopts.Source, logID, res.Dir, res.Owner, newProjectDir)
+	}
+	overrideErr := e.restoreRedisOverride(ctx, cli, res, &layout, order, replayMember != nil, envFile, logID)
+	if replayMember != nil {
+		e.logf(logID, "INFO", "The project uses recorded ordered inputs; review %s before a manual Compose redeploy. Checking only the primary file would not verify this input set", configReplayCommand)
+	} else {
+		overrideErr = errors.Join(overrideErr, e.reportComposeCheck(ctx, cli, checker, res, layout, project, true, logID))
+	}
 	e.logFolderOwner(logID, res)
-	return errors.Join(unwrittenFiles(res), folderErr)
+	return errors.Join(unwrittenFiles(res), replayErr, folderErr, overrideErr)
 }
 
 // restoreStackFilesOnly puts back the stack's folder once, and every member's
@@ -969,7 +1067,7 @@ func (e *Engine) restoreStackFilesOnly(ctx context.Context, targetNodeID, projec
 	}
 	failures = append(failures, e.reconstructStackCompose(ctx, targetNodeID, project, order, sopts, logID))
 	if err := errors.Join(failures...); err != nil {
-		return fmt.Errorf("files-only restore of stack %q did not put back every file: %w", project, err)
+		return fmt.Errorf("%w: files-only restore of stack %q did not put back every file: %w", ErrRestoreIncomplete, project, err)
 	}
 	e.logf(logID, "INFO", "Stack %q: files restored — no service was stopped or changed", project)
 	return nil

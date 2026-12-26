@@ -80,6 +80,16 @@ func CaptureSidecarInNetns(ctx context.Context, c *client.Client, targetID strin
 // (`docker exec -u 1000:1000`), which also means no helper binary has to exist
 // inside the image — alpine ships no su-exec, measured.
 func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user string, cmd []string) ([]byte, error) {
+	return captureSidecarAs(ctx, c, targetID, user, nil, cmd)
+}
+
+// CaptureSidecarAsIdentity preserves the application's primary and supplementary
+// groups as well as its uid. Its mounts keep the destination's read-only flags.
+func CaptureSidecarAsIdentity(ctx context.Context, c *client.Client, targetID string, identity RuntimeIdentity, cmd []string) ([]byte, error) {
+	return captureSidecarAs(ctx, c, targetID, identity.User(), identity.Groups, cmd)
+}
+
+func captureSidecarAs(ctx context.Context, c *client.Client, targetID, user string, groups []string, cmd []string) ([]byte, error) {
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
@@ -87,6 +97,11 @@ func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	if err != nil {
 		return nil, err
 	}
+	hostConfig.GroupAdd = append([]string(nil), groups...)
+	// A permission probe must not retain the root file-work helper's DAC or
+	// ownership capabilities: those would make access appear to succeed for a
+	// user whose ordinary process could not access the same path.
+	hostConfig.CapAdd = nil
 	created, err := c.ContainerCreate(ctx,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, User: user, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig,
@@ -109,11 +124,16 @@ func CaptureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	if _, err := stdcopy.StdCopy(&stdout, &stderr, att.Reader); err != nil {
 		return nil, fmt.Errorf("write-test sidecar read: %w", err)
 	}
-	waitCh, errCh := c.ContainerWait(context.Background(), sidecarID, container.WaitConditionNotRunning)
+	waitCh, errCh := c.ContainerWait(ctx, sidecarID, container.WaitConditionNotRunning)
 	select {
-	case <-waitCh:
+	case result := <-waitCh:
+		if result.StatusCode != 0 {
+			return nil, fmt.Errorf("write test exited %d: %s", result.StatusCode, strings.TrimSpace(stderr.String()))
+		}
 	case e := <-errCh:
 		return nil, e
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-time.After(2 * time.Minute):
 		return nil, fmt.Errorf("write test timed out")
 	}

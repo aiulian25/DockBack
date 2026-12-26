@@ -17,10 +17,14 @@ import (
 
 // Compose labels Docker writes on stack members (PLAN §2.14 discovery).
 const (
-	labelProject     = "com.docker.compose.project"
-	labelService     = "com.docker.compose.service"
-	labelWorkingDir  = "com.docker.compose.project.working_dir"
-	labelConfigFiles = "com.docker.compose.project.config_files"
+	labelProject          = "com.docker.compose.project"
+	labelService          = "com.docker.compose.service"
+	labelWorkingDir       = "com.docker.compose.project.working_dir"
+	labelConfigFiles      = "com.docker.compose.project.config_files"
+	labelEnvironmentFiles = "com.docker.compose.project.environment_file"
+
+	// ProjectDirLabel declares the host project directory of a standalone container.
+	ProjectDirLabel = "dockback.project-dir"
 )
 
 // Container is a discovered container, trimmed to what the UI/backup need.

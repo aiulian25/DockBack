@@ -84,13 +84,17 @@ Besides your compose file(s) and `.env`, every backup of a compose container car
 - `.git`, `node_modules`, `__pycache__` and `.cache`, at any depth;
 - anything listed in a **`.dockbackignore`** in the project folder. It works like `.gitignore`: `*.log` matches at any depth, and `/build` or `cache/data` match from the folder's root.
 
-The capture is capped at 64 MB; a bigger folder is skipped, and the backup log says so. A restore that rebuilds the stack folder (full or files only) writes back only the files that are missing.
+The project archive is capped at 64 MiB. Smaller files are captured first, so a large unmounted file does not displace small configuration files and scripts. Files that do not fit, or could not be read, are listed as configuration omissions. The backup is marked partial and its confidence is capped at C; the restore plan names the gaps. A file that grows during capture can still cause the bounded archive to be skipped, with the reason recorded.
+
+For a standalone `docker run` container, set the **`dockback.project-dir`** label to the absolute path of its deployment directory to include unmounted configuration and scripts beside its data. This is an explicit opt-in: only that directory is captured, with the same bind exclusions, ignore file and budget as a Compose project. Without that label, only Docker's recorded configuration and the selected mounts are captured.
+
+Every declared Compose and environment input is recorded in source order. Missing inputs are named explicitly. When a restore rebuilds the stack folder (full or files only), project-local inputs are restored at their recorded relative paths, including inputs captured separately from the project archive. For multiple or nested inputs, `DOCKBACK_COMPOSE_COMMAND.txt` records a manual command with every `-f` and `--env-file` in source order; DockBack does not execute it. Existing files are preserved, and differing input contents make the restore incomplete. Inputs outside the project root are retained in the archive where readable for manual extraction, and the plan names that remaining work.
 
 ## Rebuild the on-host stack folder (compose file + directory)
 
 If you keep each stack in its own directory — e.g. `/opt/docker/<stack>/` holding a `docker-compose.yml` and the app's config folders — a plain recreate brings the **container** back but doesn't reproduce that tidy on-host layout: Docker only makes the exact bind-mount folders it needs, and the compose file stays inside the backup.
 
-**Reconstruct stack folder on host** in the restore panel fixes that. It is ticked for you when you restore a stack, or a service of one, **to another machine**, where the folder is not there yet; untick it if you don't want it. For a restore on the same machine, tick it yourself. When DockBack recreates the container, it also:
+**Restore project files on the host** is selected by default for a Compose stack or container and for standalone containers with an explicitly captured project folder. It works on the original host and on another host, including when the container is restored in place. DockBack:
 
 - **creates the stack directory** on the target host,
 - **writes your own compose file and `.env` from the backup** into it — or, when the backup holds no original compose file, the one DockBack rebuilds from the container's configuration — and
@@ -99,21 +103,24 @@ If you keep each stack in its own directory — e.g. `/opt/docker/<stack>/` hold
 
 **When the folder is brand new, it isn't left to root.** A folder that is gone is created by Docker a moment before DockBack writes into it — as root, because that is what Docker does. That would hand you a stack folder you need `sudo` to edit, on the one machine where you are most likely to be editing it. So when the folder reads as root, DockBack gives it, what it writes into it and the project files it puts back to the first of these it knows: your pinned `uid:gid` for the container if you set one, then **the owner the folder had when the backup was made**, then the ids the image declares. A whole stack has one folder for all its services, so a restore of a whole stack asks every service for the first two before it reads the ids any of them declares, and the first service in its restore order that has an answer gives it. A backup made by a release up to v2.37.0 does not record the folder's owner. If none of the three is known, the folder stays root's and the restore log says so.
 
-**On another machine, the recorded owner is a number.** A user id means a user on the machine that made the backup; on the machine you restore to, the same number can belong to someone else, or to no one (compare `id -u` on both). When it differs, give the folder, its compose file and its `.env` to your user once after the restore, without `-R` (the data folders inside keep the owners their containers need):
+**On another machine, name the folder's owner.** A user id means a user on the machine that made the backup; on the machine you restore to, the same number can belong to someone else, or to no one (compare `id -u` on both). The restore dialogs therefore have a **Folder owner on this machine** field, written as `uid:gid`, shown when *Restore project files on the host* is ticked. A new folder, its compose file, its `.env` and the project files put back go to that owner before any answer in the list above. DockBack remembers it per machine, so you type it once. On a node reached over SSH it is filled in from the account DockBack signs in with; on any other node, run `id` there and type the two numbers. Leave it empty to keep the list above. The data folders inside keep the owners their containers need.
+
+A folder that already exists under an owner of its own keeps that owner. For one that an earlier restore left with the wrong owner, change it once by hand, without `-R`:
 
 ```bash
 sudo chown "$(id -un):$(id -gn)" <folder> <folder>/docker-compose.yml <folder>/.env
 ```
 
-The helper that does this is given the stack directory and nothing else, so it cannot read or write the stacks beside it. It cannot see who owns the folder that holds them either, which is why the owner comes from the list above and not from that folder.
+The helper that does this is given the stack directory and nothing else, so it cannot read or write the stacks beside it. It cannot see who owns the folder that holds them either, which is why the owner comes from you or from the list above and not from that folder.
 
 It's deliberately safe:
 
 - It writes **the filename `docker compose` will actually read** — the name this stack was deployed from, or the one already in the folder if that differs. A file whose name has to be passed with `-f` every time is a file that quietly stops being the one anybody edits.
 - **Your own file is the one Compose runs.** When the backup holds your original compose file, it's written under that name, and DockBack's reconstruction goes beside it as `docker-compose.dockback.yml`, which Compose ignores unless you pass it with `-f`. Only when the backup has no original does the reconstruction take the name. Then read it before relying on it: it's built from the container's runtime configuration, so `env_file`, profiles and comments aren't in it, and its secrets are moved to the `.env` as `${VAR}`.
 - It **never destroys** an existing file. If a different one is already there, it is **renamed aside** to `<name>.pre-dockback-restore-<timestamp>` first, and the log names both paths. If the file already matches, nothing is written or renamed at all — running a restore twice converges instead of leaving a backup behind each time.
-- Every file it writes is **readable by its owner only** (mode 600) from the moment it's created, because a compose file or `.env` can hold passwords.
-- The target directory comes from the container's own compose metadata (the project's working directory), so it lands exactly where it lived. For a container started **without** compose (a plain `docker run`, so there's no recorded directory), give a **base directory** in the panel and DockBack uses `‹base›/‹container-name›/`. The base is remembered for next time.
+- Compose and environment files written by the configuration restore use **mode 600**. Other project files keep their recorded modes, including executable scripts. Bind mounts keep their service-specific modes and owners.
+- The target directory comes from the recorded Compose working directory or the explicit standalone project directory. A standalone backup without a recorded project directory uses `‹base›/‹container-name›/` with the base from the restore panel.
+- If DockBack cannot complete the requested host-file recovery, it reports **Incomplete** and keeps the recovered services in place. The log names the missing files or permission failures.
 - Writes are strictly validated — DockBack refuses system paths (`/etc`, `/usr`, `/var/lib`, …) and anything too shallow to be a real stack directory.
 
 The live log names the exact path it wrote and the ownership it applied. This works per-container, for a whole stack, and for a whole-node restore.
@@ -162,11 +169,11 @@ A compose file that reads `${DOMAIN}` holds no domain — the value is in the `.
 
 This matters more than it sounds. Without it, a cross-host restore recreated the containers with a correctly remapped environment — and then the first `docker compose up` re-read the old `.env` and put the previous address straight back. The pair you run has to agree with the containers, or the containers lose.
 
-Where both files define the same key, **yours wins.** DockBack appends only the values its own reconstructed compose file references and cannot find, under a comment saying it added them.
+When your original Compose file is restored, its `.env` gets only the remaps you requested. This matters for services that use `env_file: .env`, since Compose passes every entry in that file to the service. DockBack keeps values needed by its comparison file in a separate `docker-compose.dockback.env` with mode `0600`.
 
 When a remap is switched on and finds **nothing** to change, the log says so as a **warning**, not a quiet note. On a machine that has just moved, "the old address does not appear" almost never means the address was already right — it means the value reaches the container through a `${VAR}`, so the message names the file to look in.
 
-One limit worth knowing: an archive can only bring back what it captured. Backups taken **before** a stack's `.env` was part of the capture do not carry one, so a restore from an older archive still writes only the generated file. Take a fresh backup of the stack and the pair travels together from then on.
+Older backups may lack the original `.env`. Check for missing inputs with `docker compose config -q` and supply any missing values before redeploying. A new backup captures the current files.
 
 ## Restoring onto a new server
 
@@ -250,16 +257,18 @@ Install the driver on the new host and recreate the container if its logs need t
 At backup time DockBack reads the compose file(s) the stack was deployed from, and the `.env` beside them, straight from the host, on every kind of node. Both go into the encrypted archive. When the restore rebuilds the stack folder:
 
 - **`docker-compose.yml`** (or whatever name the stack was deployed from) is **your own file**, byte for byte, with only the remaps you asked for applied. It's the file `docker compose` runs.
-- **`.env`**, mode `600`, is **your own `.env`**, your lines first and unchanged. DockBack appends only values the reconstruction needs that you don't define, under a labelled comment. Usually that's nothing.
-- **`docker-compose.dockback.yml`** is DockBack's reconstruction from the containers **as restored**, for comparison. Compose ignores it unless you pass it with `-f`.
+- **`.env`**, mode `600`, contains the captured project settings with any requested remaps.
+- **`docker-compose.dockback.yml`** describes the restored containers for comparison. If DockBack also wrote **`docker-compose.dockback.env`**, check that pair with `docker compose --env-file docker-compose.dockback.env -f docker-compose.dockback.yml config -q`. Keep both files private. A normal `docker compose up -d` uses your project files.
 
-Every file follows the same rules. An identical file is left untouched, so re-running a restore converges. A different one is renamed aside with a timestamp, never deleted. Every file is created mode `600`.
+DockBack creates these files with mode `0600`. A full restore keeps a different existing primary file under a timestamped name. Files-only recovery leaves existing files in place.
 
-Every compose file the restore writes is then **checked with Docker Compose** itself, in a short-lived helper container on that machine, with the folder exactly as it now is. The log gives one of three answers:
+**Redis and Valkey after Compose teardown.** During full stack recovery with project files, DockBack can give a recreated broker a named volume when its snapshot would otherwise live in the container layer or an anonymous image volume. For a standard original Compose file, keep the generated `compose.override.yaml` alongside it. Plain `docker compose down` followed by `docker compose up -d` will reconnect the same external volume. If you supply `-f`, include `-f compose.override.yaml` last. Keep that Docker volume when cleaning up unused resources.
 
-- **valid, and `docker compose up -d` will change nothing.** Every service's configuration matches what its running container was created from.
-- **valid, but `up -d` would recreate** the named services (their configuration differs), or create ones with no container yet.
-- **not valid**, in Compose's own words, such as a missing `env_file`. Your own file is still written as it was backed up, so you can fix it.
+If the project already uses a different override or an explicit file list, check the restore log before redeploying. DockBack reports when it cannot safely add the mapping. Add the named volume shown in the log as an external volume for the indicated service at `/data`. Existing bind mounts and explicitly named volumes keep their original configuration. Avoid `down -v` when you need to retain project data.
+
+A conventional single-input layout is **checked with Docker Compose** in a short-lived helper on the selected host. For ordered inputs, use the recovered command with `config -q` in place of `up -d` to validate the whole set before redeploying.
+
+The automatic check reports invalid files and compares the service configuration hashes when available. A move can change a bind path and cause Compose to recreate that service. Even when hashes match, changes to images, networks or overrides can affect the deployment. Check that required data is on persistent mounts before replacing containers. After running `docker compose up -d`, check `docker compose ps` and read and write data through the application.
 
 Anything Compose warns about, such as a variable that isn't set and would become blank, is quoted in the same line. The helper is the official Docker CLI image (a 67 MB download), pinned to one version for every machine. DockBack fetches it when it's needed and removes it again afterwards, unless the machine already had it. If it can't be fetched, the log says the files went unchecked, and the restore carries on.
 
@@ -269,7 +278,7 @@ When the backup holds **no** original compose file (it couldn't be read at backu
 
 The reconstruction is synthesized from `docker inspect`: a faithful record of what was **running**, not of what you wrote.
 
-- **Values are resolved.** Secrets are moved to the `.env` as `${VAR}`. Every other `$` is written as `$$`, so Compose reads it literally rather than blanking it.
+- **Values are resolved.** The reconstruction references extracted secrets as `${VAR}`. It uses `docker-compose.dockback.env` when it sits beside your original Compose file, or `.env` when it is the primary file. Literal dollar signs are escaped as `$$`.
 - **The image is pinned to what actually ran.** Image defaults (`PATH` and the like) are left out unless the container overrode them.
 - **The stack's own networks** are declared under the names Compose gave them, with their recorded subnets. **Networks it only joins** (a proxy network another stack owns) are `external: true`, so Compose joins them instead of creating copies.
 - **Named volumes** are declared `external: true` by their real names. After a restore the data is already in them.

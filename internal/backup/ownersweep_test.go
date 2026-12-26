@@ -3,6 +3,9 @@ package backup
 import (
 	"strings"
 	"testing"
+
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/mount"
 )
 
 // R2 §Issue 14 read ownership out of the TAR HEADERS — `1026/100` on the
@@ -30,8 +33,9 @@ func TestOwnershipSweepVerdict(t *testing.T) {
 		if got.Intended {
 			t.Error("nothing intended this change")
 		}
-		// The message has to name the command, not just the problem.
-		if fix := ownershipFixCommand(man, got); !strings.Contains(fix, "chown -R 101:104 /srv/app/config") {
+		// Advice follows the destination bind, not the archived source path.
+		target := types.ContainerJSON{Mounts: []types.MountPoint{{Type: mount.TypeBind, Destination: "/config", Source: "/new/app/config"}}}
+		if fix := ownershipFixCommand(target, got); !strings.Contains(fix, "/new/app/config") || strings.Contains(fix, "chown -R") {
 			t.Errorf("fix = %q", fix)
 		}
 	})
@@ -139,6 +143,18 @@ func TestOwnershipSweepVerdict(t *testing.T) {
 			t.Fatalf("missing = %v", missing)
 		}
 	})
+}
+
+func TestOwnershipComparedCountExcludesUnknownOwners(t *testing.T) {
+	man := &Manifest{Volumes: []VolumeRef{{Destination: "/known", Owner: "1:2"}, {Destination: "/unknown"}, {Destination: "/missing", Owner: "1:2"}}}
+	found := map[string]string{"/known": "1:2", "/unknown": "0:0"}
+	if got := ownershipComparedCount(man, found, ownershipIntent{}); got != 1 {
+		t.Fatalf("compared=%d, unknown owner is not a match", got)
+	}
+	intent := ownershipIntent{UID: 3, GID: 4, Paths: []string{"/unknown"}, Declared: true}
+	if got := ownershipComparedCount(man, found, intent); got != 2 {
+		t.Fatalf("compared=%d, explicit alignment supplies an expectation", got)
+	}
 }
 
 // The EACCES incident's actual shape: everything agreed, and everything agreed

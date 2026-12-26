@@ -305,6 +305,14 @@ func TestPGPreloadLibsSplitsQuotedAndSpacedEntries(t *testing.T) {
 	}
 }
 
+func TestPGPreloadReplayKeepsSeparateLibraryNames(t *testing.T) {
+	libraries := pgPreloadLibs("vchord.so, vectors.so")
+	statement, ok := alterSystemStatement(pgPreloadSetting, libraries...)
+	if want := "ALTER SYSTEM SET shared_preload_libraries = 'vchord.so', 'vectors.so'"; !ok || statement != want {
+		t.Fatalf("preload replay = %q, %v; want %q", statement, ok, want)
+	}
+}
+
 func TestPGLibMissingSeparatesAnUnusableFileFromARefusalToLoad(t *testing.T) {
 	// Every one of these means preloading it would stop the server starting.
 	for _, out := range []string{

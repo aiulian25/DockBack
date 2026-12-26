@@ -787,22 +787,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 	// here because this is the one moment the tool is already looking at this
 	// image, and because the answer is only useful BEFORE the pull.
 	e.reportTagDrift(ctx, cli, opts.ContainerID, man, id, name, insp.Config.Image)
-	if insp.Config != nil {
-		man.ContainerEnvKeys = dockercli.EnvKeys(insp.Config.Env)
-		// F117: which uid/gid this app drops privileges to. Two small integers —
-		// never a secret — recorded so a restore onto a host configured with
-		// different ids can align the restored files instead of leaving the app
-		// unable to write its own database.
-		if uid, gid, key, ok := dockercli.RunAsIDs(insp.Config.Env); ok {
-			man.RunAsIDs = &RunAs{UID: uid, GID: gid, Key: key}
-		}
-	}
-
-	// F94: record what this container needs FROM ITS HOST, so a cross-host restore
-	// can warn before creating something the target cannot start.
-	man.Requires = hostRequirementsOf(insp)
-	// F144: and which host ports it needs free there.
-	man.PublishedPorts = publishedPortsOf(insp)
+	man.recordRuntimeRequirements(insp)
 
 	// F146: is this container one service of an application whose services are
 	// only meaningful together? A single-service backup of such a stack is the
@@ -879,9 +864,9 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 
 	// 2b-ii) Also capture the GENUINE host compose file(s) and the stack's .env
 	// (F57/F231) — from every transport, not only over SSH.
-	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, opts.NodeID, insp, work); anyFile {
+	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, opts.NodeID, insp, work, man); anyFile {
 		man.HasOriginalCompose = hasCompose
-		man.Format.Layout += ", config/original-compose/*"
+		appendConfigInputLayout(man)
 	}
 	if man.ProjectFolder = e.captureProjectFolder(ctx, cli, id, insp, work); man.ProjectFolder != nil && man.ProjectFolder.Entries > 0 {
 		man.Format.Layout += ", " + layoutPath(projectFolderMember)
@@ -904,7 +889,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 		// capture (PLAN §4.1).
 		dumpedDataDir := ""
 		if engineKind != "" {
-			dumpedDataDir = dockercli.DatabaseDataDir(engineKind, insp.Config.Env)
+			dumpedDataDir = databaseDataDir(ctx, cli, opts.ContainerID, engineKind, "", insp.Config.Env, insp.Mounts)
 			// F126: an embedded server keeps its data wherever the APP puts it
 			// (Guacamole: /config/postgres), not at the engine image's default —
 			// so exclude the declared path, or the raw datadir ships alongside
@@ -2323,6 +2308,9 @@ func (e *Engine) dumpDatabaseWith(ctx context.Context, cli *client.Client, owner
 		DumpTables: exp.Tables, DumpRows: exp.Rows,
 		DumpCollections: exp.Collections, DumpKeys: exp.Keys, DumpVolatileKeys: exp.VolatileKeys,
 	}
+	if embedded == nil {
+		dump.DataDir = engineDataDir(ctx, cli, id, engineKind)
+	}
 	// #39: the cluster the dump came out of, which the dump itself does not
 	// describe. Recorded HERE rather than at the two call sites because both the
 	// ordinary capture and the app-consistent one arrive through this function —
@@ -3662,91 +3650,21 @@ func (e *Engine) hostFileReaderFor(cli *client.Client, nodeID string) hostFileRe
 // node's backup carried no .env, so a cross-host restore had no file to remap
 // and `docker compose up` reinstated the old machine's address.
 //
-// Best-effort: any failure logs a WARN and the backup proceeds with the
-// reconstruction. Returns whether at least one file was captured (drives
-// Manifest.HasOriginalCompose). Both readers enforce the strict path validator
-// and the size cap; the SSH one additionally pins the host key.
+// Best-effort: failures are recorded as configuration omissions as well as
+// warnings. Returns whether an original compose file and any input were captured.
+// Both readers enforce the same path validator and size cap.
 //
 // anyFile reports whether ANYTHING landed under original-compose/ — a compose
 // file or just the .env — so the caller can describe the archive's layout
 // truthfully even when only the .env was captured.
-func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client, id, nodeID string, insp types.ContainerJSON, work string) (hasCompose, anyFile bool) {
+func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client, id, nodeID string, insp types.ContainerJSON, work string, man *Manifest) (hasCompose, anyFile bool) {
 	if e.Reg == nil || insp.Config == nil {
 		return false, false
 	}
-	readHostFile := e.hostFileReaderFor(cli, nodeID)
-	raw := strings.TrimSpace(insp.Config.Labels["com.docker.compose.project.config_files"])
-	if raw == "" {
-		return false, false
-	}
-	dir := filepath.Join(work, "original-compose")
-	captured := 0
-	written := map[string]bool{}
-	for _, p := range strings.Split(raw, ",") {
-		if captured >= 3 { // cap files per container
-			break
-		}
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		name, skip := archiveComposeName(filepath.Base(p), written)
-		if skip {
-			e.logf(id, "WARN", "Skipping compose file %q — its name is reserved for the stack's captured .env", p)
-			continue
-		}
-		data, ferr := readHostFile(ctx, p, dockercli.MaxComposeFetchBytes)
-		if ferr != nil {
-			e.logf(id, "WARN", "Could not read original compose file %q from the source host: %v", p, ferr)
-			continue
-		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			e.logf(id, "WARN", "Could not create original-compose dir: %v", err)
-			return captured > 0, captured > 0
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			e.logf(id, "WARN", "Could not write original compose file: %v", err)
-			continue
-		}
-		if name != filepath.Base(p) {
-			e.logf(id, "INFO", "Stored %q as %s — another compose file in this project has the same name", p, name)
-		}
-		written[name] = true
-		captured++
-	}
-	// F231: and the .env BESIDE them.
-	//
-	// It was never captured, because it is not named in config_files — and that
-	// omission is why a cross-host restore kept the old domain. A compose file
-	// that says ${DOMAIN} has no literal to remap; the value lives here. So the
-	// remap rewrote the running container correctly, the operator then ran
-	// `docker compose up`, compose re-read the OLD .env, and recreated the
-	// container with the address it had just been moved off.
-	//
-	// Same SSH-only boundary, same size cap, same path validator, same
-	// best-effort: a stack with no .env simply captures none. The file lands in
-	// the ENCRYPTED archive, like the compose file it sits beside — never in the
-	// manifest, which travels to every destination in the clear.
-	//
-	// Attempted INDEPENDENTLY of the compose files above. A compose file over the
-	// fetch cap, or unreadable by the SSH user, must not also cost the .env: it is
-	// its own small fetch, and the restore extracts it by path without consulting
-	// HasOriginalCompose (stackEnvFromArchive). Losing the file that carries the
-	// domain because a different file was too big is the worst of both outcomes.
-	gotEnv := e.captureStackEnv(ctx, readHostFile, id, raw,
-		insp.Config.Labels["com.docker.compose.project.working_dir"],
-		insp.Config.Labels["com.docker.compose.project.environment_file"], dir)
-	if gotEnv {
-		e.logf(id, "INFO", "Captured the stack's .env from the source host")
-	}
-	if captured > 0 {
-		e.logf(id, "INFO", "Captured %d genuine host compose file(s) from the source host", captured)
-	}
-	// hasCompose is deliberately NOT influenced by the .env: HasOriginalCompose
-	// means a genuine COMPOSE FILE is in the archive, which is what the runbook
-	// reports. anyFile drives the layout string, which must list the directory
-	// whenever the archive actually holds one.
-	return captured > 0, captured > 0 || gotEnv
+	labels := insp.Config.Labels
+	return e.captureConfigInputs(ctx, e.hostFileReaderFor(cli, nodeID), id,
+		labels["com.docker.compose.project.config_files"], labels[composeWorkingDirLabel],
+		labels["com.docker.compose.project.environment_file"], work, man)
 }
 
 // stackEnvArchiveName is where a captured .env lands inside original-compose/.
@@ -3785,41 +3703,6 @@ func archiveComposeName(base string, written map[string]bool) (name string, skip
 			return candidate, false
 		}
 	}
-}
-
-// captureStackEnv fetches the .env `docker compose` interpolates from: the
-// explicit --env-file when the project recorded one, else the file in the
-// project's working directory, else beside the first compose file. Returns
-// whether it got one.
-func (e *Engine) captureStackEnv(ctx context.Context, readHostFile hostFileReader, id, configFiles, workingDir, envFileLabel, dir string) bool {
-	// An explicit --env-file is not a guess: compose recorded the exact path it
-	// was told to read, so it wins over anything derived. It goes through the
-	// same reader as the compose files beside it — same path validator, same cap.
-	envPath := strings.TrimSpace(strings.Split(envFileLabel, ",")[0])
-	if envPath == "" {
-		envPath = stackEnvSourcePath(configFiles, workingDir)
-	}
-	if envPath == "" {
-		return false
-	}
-	data, ferr := readHostFile(ctx, envPath, dockercli.MaxComposeFetchBytes)
-	if ferr != nil {
-		// Absent is the common case and not worth a warning; anything else is
-		// worth one line, because its absence is what silently keeps an old
-		// address alive after a move.
-		if !strings.Contains(strings.ToLower(ferr.Error()), "no such file") {
-			e.logf(id, "WARN", "Could not read the stack's .env at %q from the source host: %v", envPath, ferr)
-		}
-		return false
-	}
-	if len(data) == 0 {
-		return false
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return false
-	}
-	// 0600: this file exists to hold the values the compose file should not.
-	return os.WriteFile(filepath.Join(dir, stackEnvArchiveName), data, 0o600) == nil
 }
 
 // layoutPath maps work-dir relative names into the documented archive layout.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -265,6 +266,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	// a DR restore can rebuild the organized <base>/<stack>/ folder, not just the
 	// container. Empty for non-compose containers.
 	man.StackWorkingDir, man.ComposeFile = composeProjectLayout(insp.Config.Labels)
+	man.recordRuntimeRequirements(insp)
 
 	work, err := os.MkdirTemp(e.WorkDir, "dback-"+id+"-*")
 	if err != nil {
@@ -309,9 +311,9 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 		e.logf(id, "WARN", "Could not reconstruct compose file: %v", cerr)
 	}
 	// Also capture the GENUINE host compose file(s) and the stack's .env (F57/F231).
-	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, nodeID, insp, work); anyFile {
+	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, nodeID, insp, work, man); anyFile {
 		man.HasOriginalCompose = hasCompose
-		man.Format.Layout += ", config/original-compose/*"
+		appendConfigInputLayout(man)
 	}
 	if man.ProjectFolder = e.captureProjectFolder(ctx, cli, id, insp, work); man.ProjectFolder != nil && man.ProjectFolder.Entries > 0 {
 		man.Format.Layout += ", " + layoutPath(projectFolderMember)
@@ -325,7 +327,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	e.resolveExclusions(&sopts, man, insp.Config.Image, name, id)
 	dumpedDataDir := ""
 	if engineKind != "" {
-		dumpedDataDir = dockercli.DatabaseDataDir(engineKind, insp.Config.Env)
+		dumpedDataDir = databaseDataDir(ctx, cli, containerID, engineKind, "", insp.Config.Env, insp.Mounts)
 	}
 	// F126: an embedded server keeps its data where the APPLICATION puts it.
 	if embedded != nil && embedded.DataDir != "" {
@@ -457,6 +459,16 @@ func (e *Engine) BackupStackConsistent(ctx context.Context, nodeID, project stri
 	// and the group's logs are reproducible run to run.
 	sort.Slice(members, func(i, j int) bool { return memberKey(members[i]) < memberKey(members[j]) })
 
+	// The first member can become visible in the catalog while the rest are
+	// still being stored. Record the entire plan on each member, including
+	// services that might fail during preparation. Restore selects by service,
+	// so multiple replicas contribute one name.
+	planned := make([]string, len(members))
+	for i, c := range members {
+		planned[i] = memberKey(c)
+	}
+	planned = slices.Compact(planned)
+
 	// F146: does this stack anchor an application whose services are only
 	// meaningful together? If so the whole run becomes all-or-nothing, and every
 	// member's archive records the set it belongs to.
@@ -504,6 +516,7 @@ func (e *Engine) BackupStackConsistent(ctx context.Context, nodeID, project stri
 			}
 			continue
 		}
+		sc.man.ConsistencyServices = planned
 		if atomicSet != nil {
 			sc.man.StackAtomic = &StackAtomicRef{
 				Why: atomicSet.Why, Symptom: atomicSet.Symptom, SoloRestore: atomicSet.SoloRestore,

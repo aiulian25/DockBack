@@ -17,6 +17,7 @@ import { ipFromNodeAddr } from "../lib/nodeAddress";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { ChevronRight, RotateCcw, Loader2, Database, Box, AlertTriangle, Info, Layers, ShieldCheck, Lock, HardDrive, Download } from "lucide-react";
 import { baseDirInvalid, baseDirProblem } from "../lib/absoluteBase";
+import { FolderOwnerField, useFolderOwner } from "../components/FolderOwnerField";
 import { api, RestoreNeedsConfirmError, BindSourcePlan, CrossRestoreDefaults, Node, RestoreCapacity, StackRestorePlan, StepUpError, fmtAgo, fmtBytes } from "../api";
 import { Button, Card, Chip, Select } from "../components/ui";
 import StepUpPrompt from "../components/StepUpPrompt";
@@ -97,9 +98,8 @@ export default function StackRestore() {
   const planSeq = useRef(0);
 
   const crossHost = targetNode !== sourceNodeID;
-  // On another machine the stack's folder, compose file and .env are not there
-  // yet, so rebuilding them is the default. It never overwrites what is there.
-  const reconstructHost = reconstructChoice ?? crossHost;
+  const folderOwner = useFolderOwner(targetNode);
+  const reconstructHost = reconstructChoice ?? true;
   const stackHome = `/servers/${sourceNodeID}/stacks/${encodeURIComponent(project)}`;
 
   useEffect(() => { api.nodes().then(setNodes).catch(() => setNodes([])); }, []);
@@ -174,7 +174,7 @@ export default function StackRestore() {
       api.stackRestorePlan(sourceNodeID, project, {
         ...(group ? { group } : {}),
         ...(partial ? { services: keptServices.map((s) => s.service) } : {}),
-        ...(reconstructHost ? { reconstruct_host: true, ...(hostBaseDir.trim() ? { host_base_dir: hostBaseDir.trim() } : {}) } : {}),
+        ...(reconstructHost || filesOnly ? { reconstruct_host: true, ...(hostBaseDir.trim() ? { host_base_dir: hostBaseDir.trim() } : {}) } : {}),
         ...(remapPath ? { remap_path: true, ...(pathFrom.trim() ? { remap_from_path: pathFrom.trim() } : {}), ...(pathTo.trim() ? { remap_to_path: pathTo.trim() } : {}) } : {}),
         // F81: the plan can only say which bind sources are missing if it knows
         // which host to look at.
@@ -187,7 +187,7 @@ export default function StackRestore() {
     // dependency without looping; `deselected` is the state behind it and is the
     // thing that actually changes. Everything else the request sends is listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceNodeID, project, group, deselected, reconstructHost, hostBaseDir, remapPath, pathFrom, pathTo, targetNode]);
+  }, [sourceNodeID, project, group, deselected, reconstructHost, filesOnly, hostBaseDir, remapPath, pathFrom, pathTo, targetNode]);
 
   // Everything the destructive confirm agrees to, as one request.
   const reviewedOptions = (): RestoreOptions => ({
@@ -241,6 +241,7 @@ export default function StackRestore() {
   const submit = async (reviewed: RestoreOptions, accepted: AcceptedGaps = {}, creds?: { password: string; code: string }) => {
     setBusy(true); setErr("");
     try {
+      if (reviewed.reconstruct_host) await folderOwner.save();
       await api.restoreStack(sourceNodeID, project, {
         ...reviewed,
         ...(accepted.devices ? { confirm_missing_devices: true } : {}),
@@ -336,7 +337,7 @@ export default function StackRestore() {
   // A base directory the dialog can already see is wrong blocks the button here,
   // rather than being discovered by the plan request and returned as a banner.
   const baseDirsInvalid = (remapPath && (baseDirInvalid(pathFrom) || baseDirInvalid(pathTo))) ||
-    (reconstructHost && baseDirInvalid(hostBaseDir));
+    (reconstructHost && (baseDirInvalid(hostBaseDir) || folderOwner.problem !== ""));
   const blocked = busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
   const targetName = nodes.find((n) => n.id === targetNode)?.name || targetNode;
   // The prompt completes the request that was confirmed, so it is offered only
@@ -407,6 +408,21 @@ export default function StackRestore() {
 
             <div className="p-5">
               {planErr && <div className="flex items-start gap-2 text-xs text-error"><AlertTriangle size={13} className="mt-0.5 shrink-0" /> {planErr}</div>}
+              {!!plan?.project_dir_warnings?.length && (
+                <div role="status" className="mb-4 rounded border border-warning/40 bg-warning/10 p-3 text-sm text-warning">
+                  <p className="font-semibold">Project folders need attention on {targetName}</p>
+                  <p className="mt-1 text-xs">Service data can still be recovered, but these host-file problems may leave the restore incomplete.</p>
+                  <ul className="mt-2 space-y-2 text-xs">
+                    {plan.project_dir_warnings.map((warning) => (
+                      <li key={warning.path}>
+                        <span className="break-all font-mono">{warning.path}</span>
+                        <span className="block break-words">{warning.problem}</span>
+                        <span className="block">Services: {warning.services.join(", ")}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {!planErr && plan && plan.services.length === 0 && (
                 <div className="text-sm text-on-surface-variant">
                   No backups found for this stack — nothing can be restored.
@@ -455,6 +471,18 @@ export default function StackRestore() {
                         {plan.target_dirs[s.service] && (
                           <p className="mt-1 break-all font-mono text-[11px] text-on-surface-variant">target folder: {plan.target_dirs[s.service]}</p>
                         )}
+                        {(s.configuration_issues || []).map((issue) => (
+                          <p key={`${issue.path}:${issue.reason}`} className="mt-1 break-words text-[11px] text-warning">
+                            <span className="font-mono">{issue.path}</span> — {issue.reason}
+                          </p>
+                        ))}
+                        {(s.skipped_mounts || []).map((mount) => (
+                          <p key={`${mount.destination}:${mount.source || ""}`} className="mt-1 break-words text-[11px] text-warning">
+                            <span className="font-mono">{mount.destination}</span> — {mount.covered_by
+                              ? `this backup relies on ${mount.covered_by} for this mount`
+                              : `${mount.required ? "Required data was not captured" : "Data was not captured"}. ${mount.reason}`}
+                          </p>
+                        ))}
                         {/* F94: what this target cannot provide, against the one
                             service that has the problem. */}
                         {(s.portability || []).map((w, i) => (
@@ -663,7 +691,7 @@ export default function StackRestore() {
             {/* Host reconstruction + remaps (parity with the per-backup drawer). */}
             <label className="mb-2 flex cursor-pointer items-start gap-2 rounded border border-outline-variant/50 bg-surface-lowest px-3 py-2 text-sm text-on-surface-variant">
               <input type="checkbox" className="mt-0.5 shrink-0" checked={reconstructHost} onChange={(e) => setReconstructHost(e.target.checked)} />
-              <span className="min-w-0 break-words"><span className="font-medium text-on-surface">Reconstruct stack folder on host</span> — rebuild the stack's on-host directory and write your own compose file and .env from the backup back into it (a reconstruction when the backup has none), so a fresh machine gets the organized layout, not just containers.</span>
+              <span className="min-w-0 break-words"><span className="font-medium text-on-surface">Restore project files on the host</span> — recover the Compose files, environment files and other captured configuration in the project directory on the selected host.</span>
             </label>
             {reconstructHost && partial && (
               <p className="mb-2 break-words rounded bg-warning/10 px-3 py-2 text-xs text-warning">
@@ -677,6 +705,7 @@ export default function StackRestore() {
                   placeholder="/opt/docker" spellCheck={false}
                   className={`w-full rounded border bg-surface px-2 py-1 font-mono text-on-surface placeholder:text-on-surface-variant/50 ${baseDirProblem(hostBaseDir) ? "border-error" : "border-outline-variant/60"}`} />
                 {baseDirProblem(hostBaseDir) && <div className="mt-1 break-words text-error">{baseDirProblem(hostBaseDir)}</div>}
+                <FolderOwnerField owner={folderOwner} machine={targetName} />
               </div>
             )}
             {/* #8: a restart policy is not portable semantics — its meaning depends

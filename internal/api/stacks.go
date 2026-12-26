@@ -974,7 +974,8 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		// F210: the step-up credentials for a protected member ride the same body,
 		// for the same reason the key does — a password has no business in a URL.
 		stepUpBody
-		PrivateKey string `json:"private_key"`
+		PrivateKey  string `json:"private_key"`
+		ExecutionID string `json:"execution_id"`
 	}
 	if r.ContentLength != 0 {
 		if err := readJSON(r, &body); err != nil {
@@ -1167,7 +1168,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		}
 		// Cancelable under the stack's own run id (what the UI streams).
 		runID := "stack:" + project
-		ctx, finish, ok := s.beginRestoreRun(context.Background(), runID, "stack "+project, targetID, 3*time.Hour, "")
+		ctx, finish, ok := s.beginRestoreRun(context.Background(), runID, "stack "+project, targetID, 3*time.Hour, body.ExecutionID)
 		if !ok {
 			return
 		}
@@ -1330,6 +1331,16 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
+	targetID := strings.TrimSpace(q.Get("target_node"))
+	if targetID == "" {
+		targetID = id
+	}
+	if targetID != id {
+		if _, err := s.store.GetNode(targetID); err != nil {
+			errJSON(w, http.StatusNotFound, "target node not found")
+			return
+		}
+	}
 	entries, atomicBlock, err := s.engine.PlanStack(id, project, strings.TrimSpace(q.Get("group")))
 	if err != nil {
 		// A group missing a service is the client-facing selection error
@@ -1380,7 +1391,7 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 	var facts *hostFacts
 	for i := range entries {
 		b, gerr := s.store.GetBackup(entries[i].BackupID)
-		if gerr != nil || b.NodeID == id || b.ManifestJSON == "" {
+		if gerr != nil || b.NodeID == targetID || b.ManifestJSON == "" {
 			continue // same-host restore, or nothing to judge
 		}
 		var m backup.Manifest
@@ -1394,7 +1405,7 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		if facts == nil {
-			f := s.targetHostFacts(r.Context(), id)
+			f := s.targetHostFacts(r.Context(), targetID)
 			facts = &f
 		}
 		entries[i].Portability = portabilityWarnings(m.Requires, *facts)
@@ -1433,7 +1444,8 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		for _, e := range entries {
-			if d := backup.ResolveStackDir(e.StackWorkingDir, e.TargetName, hostBase, fromPath, toPath); d != "" {
+			layout := &backup.Manifest{StackWorkingDir: e.StackWorkingDir, ProjectFolder: &backup.ProjectFolderRef{Dir: e.ProjectFolderDir}}
+			if d := backup.ResolveRestoreProjectDir(layout, e.TargetName, project, hostBase, fromPath, toPath); d != "" {
 				targetDirs[e.Service] = d
 			}
 		}
@@ -1450,6 +1462,9 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 		// so the dialog shows the gap whether or not the source node answers.
 		"missing_members": s.stackMissingMembers(id, project),
 	}
+	if warnings := s.previewProjectDirectories(r.Context(), targetID, targetDirs, selectedEntries(q, entries)); len(warnings) > 0 {
+		out["project_dir_warnings"] = warnings
+	}
 	// #37: what this restore will write, and what the destination filesystem has
 	// left — reported before the operator commits, not after the bytes land.
 	if bindFrom, bindTo, ok := s.plannedRemap(q, id, project); ok {
@@ -1462,7 +1477,7 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 		// about disk space has to describe the set being restored — deselecting
 		// half a stack and still being refused for the whole stack's bytes is a
 		// refusal the operator cannot act on.
-		if capacity := s.restoreCapacity(r.Context(), id, selectedEntries(q, entries), hostBase, bindFrom, bindTo); capacity != nil {
+		if capacity := s.restoreCapacity(r.Context(), targetID, selectedEntries(q, entries), hostBase, bindFrom, bindTo); capacity != nil {
 			out["capacity"] = capacity
 		}
 	}
@@ -1655,10 +1670,9 @@ func (s *Server) attachBindPlans(ctx context.Context, q url.Values, sourceNodeID
 const stackBindProbeTimeout = 45 * time.Second
 
 // stackServiceUniverse is the set of service names a stack has a successful backup
-// for, from the catalog — the same universe RestoreStack requires a group to cover,
-// so StackGroups' "complete" flag agrees exactly with which groups can restore the
-// whole stack. Catalog-derived (no live node round-trip) so it works offline and
-// cross-host.
+// for, from the catalog. New consistent captures also record the planned set
+// so that a first snapshot cannot look complete as each row is published.
+// Both checks work offline and cross-host.
 func (s *Server) stackServiceUniverse(id, project string) []string {
 	backups, err := s.store.ListBackupsForStack(id, project, 10000)
 	if err != nil {

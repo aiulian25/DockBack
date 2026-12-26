@@ -141,8 +141,9 @@ func AsideName(base string) string {
 // HostReconstructResult reports what a successful stack-directory reconstruction
 // wrote, so the caller can log it precisely for the user.
 type HostReconstructResult struct {
-	Path string // absolute host path of the compose file that was written
-	Dir  string // absolute host stack directory that now holds it
+	Path       string // absolute host path of the compose file that was written
+	Dir        string // absolute host stack directory that now holds it
+	CreatedDir bool   // absent before this reconstruction; existing directory modes must be preserved
 	// EnvPath is where the .env was written, when the caller supplied one and
 	// it needed writing (F194). Empty otherwise.
 	EnvPath string
@@ -368,6 +369,29 @@ func ReconstructStackDir(ctx context.Context, c *client.Client, stackDir, compos
 	return ReconstructStackDirWithEnv(ctx, c, stackDir, composeName, compose, nil, "", ReplaceExisting)
 }
 
+// ProjectDirMissing records only confirmed absence before a restore can create
+// the directory implicitly through one of its bind mounts. An unreadable probe
+// is never permission to replace an existing destination directory's mode.
+func ProjectDirMissing(ctx context.Context, c *client.Client, dir string) (bool, error) {
+	parent, base, err := validateHostStackDir(dir)
+	if err != nil {
+		return false, err
+	}
+	hostDir := path.Join(parent, base)
+	kinds, err := ProbeHostPaths(ctx, c, []string{hostDir})
+	if err != nil {
+		return false, fmt.Errorf("checking project directory %s: %w", hostDir, err)
+	}
+	switch kinds[hostDir] {
+	case HostPathMissing:
+		return true, nil
+	case HostPathDir:
+		return false, nil
+	default:
+		return false, fmt.Errorf("project path %s is not a confirmed directory", hostDir)
+	}
+}
+
 // ReconstructStackDirWithEnv is ReconstructStackDir plus an optional .env
 // written beside the compose file (F194).
 //
@@ -392,7 +416,7 @@ func ReconstructStackDir(ctx context.Context, c *client.Client, stackDir, compos
 // of these files, and lists them in Kept. Under either policy a file is created
 // only where nothing is, and a beside file that cannot be written is named in
 // Failed rather than skipped in silence.
-func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir, composeName string, compose, envFile []byte, preferOwner string, policy HostWritePolicy, beside ...NamedFile) (*HostReconstructResult, error) {
+func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir, composeName string, compose, envFile []byte, preferOwner string, policy HostWritePolicy, beside ...NamedFile) (result *HostReconstructResult, resultErr error) {
 	parent, base, err := validateHostStackDir(stackDir)
 	if err != nil {
 		return nil, err
@@ -404,6 +428,10 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	defer cancel()
 
 	if err := ensureSidecar(ctx, c); err != nil {
+		return nil, err
+	}
+	createdDir, err := ProjectDirMissing(ctx, c, hostDir)
+	if err != nil {
 		return nil, err
 	}
 	// Bind the stack directory itself read-write, and nothing beside it. Docker
@@ -420,6 +448,22 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
 		return nil, fmt.Errorf("host-write sidecar start: %w", err)
 	}
+	defer func() {
+		if result == nil {
+			return
+		}
+		result.CreatedDir = createdDir
+		var files []string
+		for _, file := range append(append([]string{result.Path}, result.Beside...), result.Kept...) {
+			if file != "" {
+				files = append(files, hostReconstructMount+"/"+path.Base(file))
+			}
+		}
+		if len(envFile) > 0 {
+			files = append(files, hostReconstructMount+"/"+envFileName)
+		}
+		resultErr = errors.Join(resultErr, verifyHostProjectAccess(ctx, c, created.ID, hostReconstructMount, result.Owner, files))
+	}()
 
 	dir := hostReconstructMount
 	// Read the directory's own ownership so what is written into it matches.
@@ -443,14 +487,15 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	if preferOwner != "" && ownerRe.MatchString(preferOwner) && (owner == "" || owner == "0:0") {
 		owner = preferOwner
 	}
+	owner, err = applyHostMetadata(ctx, c, created.ID, dir, owner, "")
+	if err != nil {
+		return nil, fmt.Errorf("project directory %s: %w", hostDir, err)
+	}
 
 	// Step 15: no compose file to place under the canonical name — a
 	// reconstruction that failed the Compose check goes only beside it, under a
 	// name Compose does not read. The folder, the .env and those files still land.
 	if len(compose) == 0 {
-		if owner != "" {
-			_, _ = ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "chown " + owner + " " + shQuote(dir) + " 2>/dev/null || true"})
-		}
 		res := &HostReconstructResult{Dir: hostDir, Owner: owner}
 		err := writeEnvBeside(ctx, c, created.ID, dir, owner, envFile, policy, res)
 		writeFilesBeside(ctx, c, created.ID, dir, owner, beside, policy, res)
@@ -537,10 +582,10 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 		res.Kept = append(res.Kept, res.Path)
 	}
 
-	// Stamp ownership (best-effort — a directory Docker made for a restore that
-	// knows no owner just stays root-owned, which the caller surfaces).
-	if owner != "" && !composeKept {
-		_, _ = ExecCapture(ctx, c, created.ID, []string{"sh", "-c", "chown " + owner + " " + shQuote(dir) + " " + shQuote(dir+"/"+target) + " 2>/dev/null || true"})
+	if !composeKept {
+		if _, err := applyHostMetadata(ctx, c, created.ID, dir+"/"+target, owner, "600"); err != nil {
+			return res, fmt.Errorf("compose metadata: %w", err)
+		}
 	}
 
 	err = writeEnvBeside(ctx, c, created.ID, dir, owner, envFile, policy, res)
@@ -573,12 +618,8 @@ func writeEnvBeside(ctx context.Context, c *client.Client, sidecarID, dir, owner
 	}
 	// 0600 always — even when the content already matched, the mode is part of
 	// the contract this file exists under.
-	cmd := "chmod 600 " + shQuote(envPath)
-	if owner != "" {
-		cmd += " && chown " + owner + " " + shQuote(envPath)
-	}
-	_, _ = ExecCapture(ctx, c, sidecarID, []string{"sh", "-c", cmd + " 2>/dev/null || true"})
-	return nil
+	_, err = applyHostMetadata(ctx, c, sidecarID, envPath, owner, "600")
+	return err
 }
 
 // replaceEnvFile leaves an identical .env alone, and otherwise moves a different
@@ -647,8 +688,9 @@ func writeFilesBeside(ctx context.Context, c *client.Client, sidecarID, dir, own
 			res.Failed = append(res.Failed, hostPath+": "+err.Error())
 			continue
 		}
-		if owner != "" {
-			_, _ = ExecCapture(ctx, c, sidecarID, []string{"sh", "-c", "chown " + owner + " " + shQuote(target) + " 2>/dev/null || true"})
+		if _, err := applyHostMetadata(ctx, c, sidecarID, target, owner, "600"); err != nil {
+			res.Failed = append(res.Failed, hostPath+": "+err.Error())
+			continue
 		}
 		res.Beside = append(res.Beside, hostPath)
 	}

@@ -1,11 +1,33 @@
 package backup
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/go-connections/nat"
 )
+
+func TestCaptureRecordsRuntimeRequirementsForRestore(t *testing.T) {
+	insp := inspWithMounts(types.MountPoint{Type: "bind", Source: DockerSocketPath, Destination: DockerSocketPath, RW: false})
+	insp.Config.Env = []string{"PUID=1234", "PGID=2345", "TOKEN=fixture"}
+	insp.HostConfig.PortBindings = nat.PortMap{"61208/tcp": {{HostPort: "61208"}}}
+	var m Manifest
+	m.recordRuntimeRequirements(insp)
+	if m.Requires == nil || m.Requires.DockerSocket != "ro" || DockerSocketWidened(m.Requires.DockerSocket, dockerSocketMode(insp)) {
+		t.Fatal("the unchanged Glances socket must be recognized as read-only")
+	}
+	if len(m.PublishedPorts) != 1 || m.PublishedPorts[0].HostPort != 61208 {
+		t.Fatal("the host port must be available to the restore plan")
+	}
+	if m.RunAsIDs == nil || m.RunAsIDs.UID != 1234 || m.RunAsIDs.GID != 2345 {
+		t.Fatal("service ownership missing")
+	}
+	if !slices.Contains(m.ContainerEnvKeys, "TOKEN") || slices.Contains(m.ContainerEnvKeys, "TOKEN=fixture") {
+		t.Fatal("the manifest should contain only environment names")
+	}
+}
 
 func inspWithMounts(mounts ...types.MountPoint) types.ContainerJSON {
 	return types.ContainerJSON{

@@ -91,6 +91,24 @@ func TestGradeReasons(t *testing.T) {
 	}
 }
 
+func TestConfigurationOmissionsAffectGradeAndSummary(t *testing.T) {
+	man := &backup.Manifest{ProjectFolder: &backup.ProjectFolderRef{Dir: "/srv/app", Omitted: []backup.ConfigurationOmission{{Path: "/srv/app/settings.toml", Reason: "could not capture"}}}}
+	b := &store.Backup{Verified: "verified"}
+	grade, reasons := gradeBackup(b, man, []backup.Location{destOK()}, drillPass(), nil)
+	if grade != "C" || !strings.Contains(strings.Join(reasons, " "), "/srv/app/settings.toml") {
+		t.Fatalf("configuration omission must be visible even with healthy data: %s %v", grade, reasons)
+	}
+	summarizeListRow(b, man, []backup.Location{destOK()})
+	if b.Summary == nil || !b.Summary.Partial {
+		t.Fatal("configuration omission absent from list summary")
+	}
+	legacy := &store.Backup{Verified: "verified"}
+	summarizeListRow(legacy, &backup.Manifest{}, nil)
+	if legacy.Summary.Partial {
+		t.Fatal("legacy capture must not invent omissions")
+	}
+}
+
 // Perf Fix 8: the slim list-row summary carries exactly what the chips read,
 // with F83 covered-skip semantics, and blanks the raw blobs.
 func TestSummarizeListRow(t *testing.T) {

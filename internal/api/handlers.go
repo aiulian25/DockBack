@@ -2220,11 +2220,9 @@ type restoreReq struct {
 	// the name, forces isolation, and stamps the clone with an expiry so it is
 	// removed automatically. Set INSTEAD of as_name/isolated, not alongside.
 	TestClone bool `json:"test_clone"`
-	// ReconstructHost rebuilds the on-host stack directory + compose file when the
-	// container is recreated (disaster recovery onto a fresh machine). Opt-in.
-	// HostBaseDir is the fallback base dir for a non-compose container's folder; when
-	// empty the last-used value (setting restore.host_base_dir) is reused, and a
-	// provided value is remembered for next time.
+	// ReconstructHost restores the project files during a recreate or in-place
+	// restore. HostBaseDir can place a standalone project under a different
+	// base. The last-used base is a fallback for backups without a project path.
 	ReconstructHost bool `json:"reconstruct_host"`
 	// PromoteRestartPolicy sets a policy that will not survive a reboot to
 	// `unless-stopped` (#8). Opt-in: the capture-time finding is the default
@@ -2651,8 +2649,8 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	if req.TestClone {
 		action = "restore.test_clone"
 	}
-	// Host-side stack reconstruction (opt-in DR): remember/reuse the base directory
-	// used for a non-compose container's folder so the user needn't retype it.
+	// Fall back to the remembered base only for backups that have no project
+	// path. A prior cross-host restore may have saved a different base.
 	baseDir := strings.TrimSpace(req.HostBaseDir)
 	if req.ReconstructHost {
 		if baseDir != "" {
@@ -2662,7 +2660,11 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = s.store.SetSetting("restore.host_base_dir", baseDir)
 		} else {
-			baseDir, _ = s.store.GetSetting("restore.host_base_dir", "")
+			var man backup.Manifest
+			if json.Unmarshal([]byte(b.ManifestJSON), &man) != nil ||
+				backup.ResolveRestoreProjectDir(&man, b.TargetName, b.Stack, "", "", "") == "" {
+				baseDir, _ = s.store.GetSetting("restore.host_base_dir", "")
+			}
 		}
 	}
 	// Host-IP remap (opt-in, cross-host): resolve the source/target machine IPs,

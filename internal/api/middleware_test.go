@@ -311,3 +311,11 @@ func TestReadCookieAcceptsBothNames(t *testing.T) {
 		t.Errorf("readCookie should accept plain name, got %q", got)
 	}
 }
+
+// form-action has no fallback to default-src, so it is stated.
+func TestCSPKeepsFormsOnTheSameOrigin(t *testing.T) {
+	csp := runHeaders(t, headerServer(false), "/index.html", false).Get("Content-Security-Policy")
+	if !strings.Contains(csp, "form-action 'self'") {
+		t.Errorf("forms may post to another origin: %q", csp)
+	}
+}

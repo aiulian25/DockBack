@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
+	"dockback/internal/backup"
 	"dockback/internal/notify"
 )
 
@@ -319,6 +321,9 @@ func (s *Server) restoreOutcome(id string, err error, doneMsg string) {
 		s.finishRestoreExecution(id, runOutcomeInterrupted, msg)
 		s.notify(notify.KindRestoreFailed, "Restore interrupted: "+s.restoreLabel(id),
 			"DockBack stopped during this restore, so it did not finish. Data already written stays written. "+err.Error())
+	case errors.Is(err, backup.ErrRestoreIncomplete):
+		s.logSink(id, "WARN", "Restore incomplete: "+strings.TrimPrefix(err.Error(), backup.ErrRestoreIncomplete.Error()+": "))
+		s.finishRestoreExecution(id, runOutcomeIncomplete, err.Error())
 	default:
 		s.logSink(id, "ERR", "Restore failed: "+err.Error())
 		s.finishRestoreExecution(id, runOutcomeFailed, err.Error())

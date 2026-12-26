@@ -1456,8 +1456,10 @@ services:
   app:
     image: alpine
     command: ["sleep", "600"]
+    env_file: .env
     environment:
       TOKEN: \${TOKEN}
+      WEBHOOK_TOKEN: runtime-only-$SUFFIX
       HASH: "\$\$apr1\$\$e2e"
     volumes:
       - data:/data
@@ -1535,7 +1537,9 @@ print("  one zip: %s, holding the decrypted backup with its project folder" % na
   step "Assert your own compose file and .env are the files Compose runs"
   cmp -s "$HOSTDIR/original-compose.yml" "$DIR/docker-compose.yml" || fail "docker-compose.yml is not the operator's own file"
   [ -f "$DIR/docker-compose.dockback.yml" ] || fail "the reconstruction is not beside it as docker-compose.dockback.yml"
-  head -n 1 "$DIR/.env" | cmp -s - "$HOSTDIR/original.env" || fail "the .env does not start with the operator's own lines"
+  cmp -s "$DIR/.env" "$HOSTDIR/original.env" || fail "generated values changed the project's .env"
+  [ "$(stat -c %a "$DIR/docker-compose.dockback.env")" = "600" ] || fail "the reconstruction's own environment must be private"
+  grep -Fxq "WEBHOOK_TOKEN=runtime-only-$SUFFIX" "$DIR/docker-compose.dockback.env" || fail "the reconstructed environment lost a runtime-only value"
   [ "$(grep -c 'TOKEN=' "$DIR/.env")" = "1" ] || fail "the .env defines TOKEN more than once (the cloudflare duplicate)"
   [ "$(stat -c %a "$DIR/.env")" = "600" ] || fail "the .env is mode $(stat -c %a "$DIR/.env"), not 600"
   [ "$(tr -d '\n' < "$DIR/config/app.ini")" = "setting=$SUFFIX" ] || fail "the stack's config folder did not come back"
@@ -1550,7 +1554,7 @@ print("  one zip: %s, holding the decrypted backup with its project folder" % na
   step "Assert the reconstruction beside it is valid, joins what it shares, and keeps \$ literal"
   local RECON_JSON RECON_ERR
   RECON_ERR="$(mktemp)"
-  RECON_JSON="$(docker compose -p "$PROJ" --project-directory "$DIR" -f "$DIR/docker-compose.dockback.yml" config --format json 2>"$RECON_ERR")" \
+  RECON_JSON="$(docker compose -p "$PROJ" --project-directory "$DIR" --env-file "$DIR/docker-compose.dockback.env" -f "$DIR/docker-compose.dockback.yml" config --format json 2>"$RECON_ERR")" \
     || { cat "$RECON_ERR" >&2; rm -f "$RECON_ERR"; fail "the reconstruction is not a valid Compose file"; }
   if grep -q 'variable is not set' "$RECON_ERR"; then
     cat "$RECON_ERR" >&2; rm -f "$RECON_ERR"; fail "Compose interpolated a literal \$ in the reconstruction"
@@ -1575,8 +1579,8 @@ print("  shared network external, named volume declared, $ kept literal")
   [ "$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$PROJ")" = "$BEFORE" ] \
     || fail "docker compose up -d recreated the restored containers"
   case "$SLOG" in
-    *"Checked with Docker Compose"*"docker-compose.yml is valid, and"*"will change nothing"*)
-      echo "  the restore's own Compose check (step 15) agrees: nothing would change" ;;
+    *"Checked with Docker Compose"*"docker-compose.yml is valid."*"Configuration hashes match for the services checked. Hash checks are advisory."*)
+      echo "  the restore reported matching configuration hashes and the redeploy kept the container IDs" ;;
     *) fail "the restore did not check the written compose file with Docker Compose (step 15)" ;;
   esac
 
@@ -1653,7 +1657,7 @@ EOF
     *) fail "the missing data folder was not reported" ;;
   esac
   case "$SLOG" in
-    *"Checked with Docker Compose"*"is valid, and"*"will change nothing"*) echo "  the restored compose file was checked with Docker Compose" ;;
+    *"Checked with Docker Compose"*"is valid."*"Configuration hashes match for the services checked. Hash checks are advisory."*) echo "  the restored compose file was checked with Docker Compose" ;;
     *) fail "the files-only restore did not check the compose file with Docker Compose" ;;
   esac
 

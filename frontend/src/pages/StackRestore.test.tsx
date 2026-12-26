@@ -109,7 +109,7 @@ function buttonLabelled(label: string): HTMLButtonElement {
 }
 
 const restoreButton = () => buttonLabelled("Restore stack");
-const rebuildBox = () => [...holder.querySelectorAll("label")].find((label) => label.textContent?.includes("Reconstruct stack folder on host"))?.querySelector("input");
+const rebuildBox = () => [...holder.querySelectorAll("label")].find((label) => label.textContent?.includes("Restore project files on the host"))?.querySelector("input");
 const passwordField = () => holder.querySelector<HTMLInputElement>('input[type="password"]');
 
 function sourcePicker(): HTMLSelectElement {
@@ -333,13 +333,13 @@ describe("StackRestore submits what the operator reviewed", () => {
       expect(restoreRequests[0].params.get("reconstruct_host")).toBe("true");
     });
 
-    it("is off for a restore in place", async () => {
+    it("is on for a restore in place", async () => {
       await openPage();
-      expect(rebuildBox()?.checked).toBe(false);
+      expect(rebuildBox()?.checked).toBe(true);
 
       await clickAndSettle(restoreButton());
 
-      expect(restoreRequests[0].params.has("reconstruct_host")).toBe(false);
+      expect(restoreRequests[0].params.get("reconstruct_host")).toBe("true");
     });
 
     it("stays off on another machine when the operator unticks it", async () => {

@@ -37,6 +37,20 @@ func TestComposeCheckerJudgesFoldersAndFiles(t *testing.T) {
 		t.Errorf("Compose's warning about a blank variable must be kept: %v", check.Warnings)
 	}
 
+	// Validate and hash the merged project, including recovery storage that
+	// the original alone does not declare.
+	const override = "compose.override.yaml"
+	writeFiles(t, good, map[string]string{override: "services:\n  app:\n    volumes: [recovered:/data]\nvolumes:\n  recovered: {}\n"})
+	merged, err := checker.CheckFolderWithOverride(ctx, good, "docker-compose.yml", "stack", override)
+	if err != nil || !merged.Valid || merged.Hashes["app"] == "" || merged.Hashes["app"] == check.Hashes["app"] {
+		t.Fatalf("the override must change the service hash: %+v, %v", merged, err)
+	}
+	writeFiles(t, good, map[string]string{override: "services:\n  app:\n    volumes: [missing:/data]\n"})
+	merged, err = checker.CheckFolderWithOverride(ctx, good, "docker-compose.yml", "stack", override)
+	if err != nil || merged.Valid || !strings.Contains(merged.Problem, "missing") {
+		t.Fatalf("the undeclared override volume must fail validation: %+v, %v", merged, err)
+	}
+
 	bad := filepath.Join(t.TempDir(), "stack")
 	writeFiles(t, bad, map[string]string{"docker-compose.yml": "services:\n  app:\n    image: alpine\n    env_file: ./app.env\n"})
 	check, err = checker.CheckFolder(ctx, bad, "docker-compose.yml", "stack")

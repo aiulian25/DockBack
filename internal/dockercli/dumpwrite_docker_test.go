@@ -129,6 +129,44 @@ func restoredAsARestoreDoes(ctx context.Context, t *testing.T, c *client.Client,
 	}
 }
 
+func TestValkeyRestoresItsSnapshotWithoutAMount(t *testing.T) {
+	const image = "valkey/valkey:9@sha256:546304417feac0874c3dd576e0952c6bb8f06bb4093ea0c9ca303c73cf458f63"
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), engineTestTimeout)
+	defer cancel()
+	if _, _, err := c.ImageInspectWithRaw(ctx, image); err != nil {
+		t.Skipf("pull %s on the test daemon: %v", image, err)
+	}
+	engine, err := c.ContainerCreate(ctx, &container.Config{Image: image}, nil, nil, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { removeContainer(c, engine.ID) })
+	startTheEngine(ctx, t, c, engine.ID)
+	dump := filledAndSaved(ctx, t, c, engine.ID)
+	if got := askTheEngine(ctx, c, engine.ID, "flushall"); got != engineSaidOK {
+		t.Fatalf("creating a different destination state: %q", got)
+	}
+	if err := c.ContainerStop(ctx, engine.ID, container.StopOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := RedisSnapshotInContainerLayer(ctx, c, engine.ID, whereTheEngineKeepsData)
+	if err != nil || meta == nil {
+		t.Fatalf("expected a snapshot in the stopped container's layer: %v, %v", meta, err)
+	}
+	meta.Size = int64(len(dump))
+	if err := WriteRedisSnapshotToContainer(ctx, c, engine.ID, whereTheEngineKeepsData, *meta, bytes.NewReader(dump)); err != nil {
+		t.Fatal(err)
+	}
+	startTheEngine(ctx, t, c, engine.ID)
+	theEngineHoldsItsKeys(ctx, t, c, engine.ID)
+	got, err := ExecCapture(ctx, c, engine.ID, []string{"stat", "-c", formatOfAModeAndOwner, "/data/dump.rdb"})
+	want := fmt.Sprintf("600 %d:%d", meta.UID, meta.GID)
+	if err != nil || strings.TrimSpace(string(got)) != want {
+		t.Fatalf("snapshot mode and owner: got %q, want %q, err %v", got, want, err)
+	}
+}
+
 func theEngineHoldsItsKeys(ctx context.Context, t *testing.T, c *client.Client, engine string) {
 	t.Helper()
 	if got := askTheEngine(ctx, c, engine, engineIsAskedHowManyKeys); got != strconv.Itoa(keysOfTheEngine) {

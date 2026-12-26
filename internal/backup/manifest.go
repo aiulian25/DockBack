@@ -37,6 +37,10 @@ type Manifest struct {
 	// seconds). Empty for ordinary per-container backups.
 	ConsistencyGroup string `json:"consistency_group,omitempty"`
 	ConsistencyAt    int64  `json:"consistency_at,omitempty"`
+	// ConsistencyServices is the planned service set before any preparation
+	// or capture can fail. Successful rows alone cannot reconstruct that set
+	// on a first backup. Older snapshots omit it.
+	ConsistencyServices []string `json:"consistency_services,omitempty"`
 
 	// QuiesceRequested and QuiesceAchieved say how the container was to be held for
 	// the copy, and how it was. Quiesce* values. Absent on older backups, which
@@ -186,14 +190,16 @@ type Manifest struct {
 	DBFallback string `json:"db_fallback,omitempty"`
 	HasConfig  bool   `json:"has_config"`  // config/inspect.json present
 	HasCompose bool   `json:"has_compose"` // config/docker-compose.yml (reconstructed) present
-	// HasOriginalCompose is set when the GENUINE host compose file(s) were captured
-	// over SSH into config/original-compose/ (F57) — the hand-tuned, commented
-	// original, preferred over the reconstruction when rebuilding by hand. Only ever
-	// set for SSH-transport nodes; the socket-proxy transports can't read host files.
+	// HasOriginalCompose says at least one original was captured. ConfigInputs
+	// records whether every declared input is available, on every transport.
 	HasOriginalCompose bool `json:"has_original_compose,omitempty"`
 	// ProjectFolder is the compose project's own folder (scripts, READMEs,
 	// config), captured without its bind-mounted data (step 24).
 	ProjectFolder *ProjectFolderRef `json:"project_folder,omitempty"`
+	// ConfigInputs preserves the source order and capture outcome of every
+	// Compose and environment input. Older archives omit it: absence is unknown,
+	// not proof that a file was missing.
+	ConfigInputs []ConfigInput `json:"config_inputs,omitempty"`
 
 	// SQLiteDumps records SQLite database files found under the captured volumes
 	// that were snapshotted CONSISTENTLY (sqlite3 online backup) into a sidecar
@@ -755,6 +761,10 @@ type DBDump struct {
 	// target — the exact class of break behind the Immich pgvecto.rs -> VectorChord
 	// upgrade failure. Empty for non-Postgres engines or when unavailable.
 	Extensions []string `json:"extensions,omitempty"`
+
+	// DataDir is where the engine said its data was when this dump was taken
+	// (enginedatadir.go). Empty when it was not asked or did not answer.
+	DataDir string `json:"data_dir,omitempty"`
 
 	// Dump integrity contract (F87). Recorded AT CAPTURE by streaming the dump
 	// through the same tally the restore path uses, so what the dump declared when

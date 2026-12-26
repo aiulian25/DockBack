@@ -69,6 +69,16 @@ type RestoreOptions struct {
 	// fire again and refuse the very restore that guard exists to steer people
 	// towards. Not settable from the API (unexported).
 	stackMember bool
+	redisVolume *string // assigned only for full-stack project reconstruction
+
+	// recordIncomplete carries confirmed post-copy access problems back to the
+	// enclosing restore without turning them into data failures/rollback triggers.
+	// Each Restore installs its own collector, including internal rollbacks.
+	recordIncomplete func(error)
+	// coveredRecoveryMount is scoped to the selected stack snapshot. A label
+	// naming a different backup alone is not proof this run restores its data.
+	coveredRecoveryMount        func(SkippedMount) bool
+	projectDirsInitiallyMissing map[string]bool
 
 	// rollback marks an INTERNAL rollback restore of a pre-restore safety snapshot
 	// (F4). It skips the post-restore health gate so returning to a
@@ -95,13 +105,13 @@ type RestoreOptions struct {
 	// themselves is theirs to keep, and nothing sweeps it.
 	TestCloneTTL time.Duration
 
-	// ReconstructHost, when set, rebuilds the on-host compose project layout after a
-	// disaster-recovery RECREATE: it creates the stack directory and writes the
+	// ReconstructHost, when set, rebuilds the on-host compose project layout after
+	// successful service/data recovery: it creates the stack directory and writes the
 	// reconstructed docker-compose.yml back to where the container lived, so a
 	// restore onto a fresh machine reproduces the organized <base>/<stack>/ folder,
 	// not just the container. Opt-in; never overwrites an existing compose file
-	// (writes a clearly-named sibling instead). Ignored for clones and for in-place
-	// restores where the container already exists.
+	// (writes a clearly-named sibling instead). Applies to in-place restores too;
+	// clones never write the original host's project files.
 	ReconstructHost bool
 	// HostBaseDir is the fallback base directory (e.g. /opt/docker) under
 	// which a NON-compose container's stack folder is placed (<HostBaseDir>/<name>)
@@ -176,6 +186,17 @@ type RestoreOptions struct {
 // . Image re-pull-by-digest and full stack recreation are driven by
 // the manifest; v1 restores the irreplaceable state (volumes + databases).
 func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
+	var recoveryIssues []error
+	issueSink := opts.recordIncomplete
+	recordRecoveryIssue := func(err error) {
+		if err != nil {
+			recoveryIssues = append(recoveryIssues, err)
+			if issueSink != nil && !opts.rollback {
+				issueSink(err)
+			}
+		}
+	}
+	opts.recordIncomplete = func(err error) { recordRecoveryIssue(requiredAccessIncomplete(err)) }
 	// DBC-005: the backup is held before it is read from the catalog, and every
 	// generation under it before anything else happens, so none of them can be
 	// deleted from here until this restore returns.
@@ -196,6 +217,9 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	man := &Manifest{}
 	if b.ManifestJSON != "" {
 		_ = unmarshal(b.ManifestJSON, man)
+	}
+	if !opts.rollback && !opts.FilesOnly {
+		e.noteSkippedRestoreMounts(b.ID, b.TargetName, man)
 	}
 	// F86: install the offline private key for the duration of THIS restore only.
 	// Validated up front so a wrong or missing key fails before anything is
@@ -294,6 +318,10 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	cli, err := e.Reg.Get(opts.NodeID)
 	if err != nil {
 		return err
+	}
+	if opts.ReconstructHost && !opts.stackMember && !opts.rollback && opts.AsName == "" && opts.projectDirsInitiallyMissing == nil {
+		dir := ResolveRestoreProjectDir(man, b.TargetName, b.Stack, opts.HostBaseDir, opts.RemapFromPath, opts.RemapToPath)
+		opts.projectDirsInitiallyMissing = e.projectDirsBeforeRestore(ctx, cli, []string{dir}, b.ID)
 	}
 
 	// Clone mode (F10): restore as an isolated copy under a NEW name. The clone
@@ -482,7 +510,7 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 				e.logf(b.ID, "WARN", "Host-path remap skipped: %v", rerr)
 			} else if n > 0 {
 				inspectBytes = out
-				e.logf(b.ID, "INFO", "Remapped host path %s → %s in %d place(s) of the recreated config (bind mounts)", opts.RemapFromPath, opts.RemapToPath, n)
+				e.logf(b.ID, "INFO", "Remapped host path %s → %s in %d place(s) of the recreated config (bind mounts and project metadata)", opts.RemapFromPath, opts.RemapToPath, n)
 			}
 		}
 		// F114: the operator moved the app to a different address. Env-recorded
@@ -573,7 +601,12 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 		// "nothing happened", so it goes to the same recovery a later one does.
 		hostTouched := false
 		if !clone {
-			for _, w := range e.ensureRecordedVolumes(ctx, cli, man) {
+			var detachedVolume string
+			inspectBytes, detachedVolume, err = prepareRedisVolume(inspectBytes, man, opts)
+			if err != nil {
+				return fmt.Errorf("planning persistent Redis storage: %w", err)
+			}
+			for _, w := range e.ensureRecordedVolumes(ctx, cli, man, detachedVolume) {
 				e.logf(b.ID, "WARN", "Volume: %s", w)
 			}
 			// A bind whose root is a FILE is written to the host now, before the
@@ -651,21 +684,6 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 			e.logf(b.ID, "INFO", "Created isolated clone %q (%s)", name, short(newID))
 		} else {
 			e.logf(b.ID, "INFO", "Recreated container %q (%s)", name, short(newID))
-			// Optionally rebuild the on-host stack directory + compose file so a
-			// restore onto a fresh machine reproduces the organized layout, not just
-			// the container. Non-fatal: the container is already up either way.
-			// F190: skipped for a stack member. Every service in a project shares
-			// one working directory and one compose filename, so writing per
-			// service means five files racing for one path and the last one
-			// winning — a compose file describing one service out of five. The
-			// stack restore writes a single merged file once, after every member
-			// is in place.
-			if opts.ReconstructHost && !opts.stackMember {
-				_ = e.reconstructHostStack(ctx, cli, b, man, opts, inspectBytes)
-			}
-			if !opts.stackMember {
-				e.noteUnwrittenOriginals(b.ID, man, opts.ReconstructHost)
-			}
 		}
 		opts.TargetID = newID
 	}
@@ -744,8 +762,27 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	if opts.rollback {
 		return nil
 	}
+	if opts.Volumes && (missing || opts.Recreate || b.NodeID != opts.NodeID) {
+		recordRecoveryIssue(requiredMountsIncomplete(requiredMountRecoveryError(man, opts.coveredRecoveryMount)))
+	}
 	if gerr := e.gateRestoreHealth(ctx, cli, b, man, opts, snapID, replaced); gerr != nil {
-		return gerr
+		return errors.Join(gerr, recoveryIssueDetails(recoveryIssues))
+	}
+	// Project files can be missing while the existing container still runs.
+	// Honor the request after either an in-place restore or a recreate, using
+	// the effective target configuration. A file failure cannot undo recovered
+	// service data. Stack members leave this to the single project-level writer.
+	var hostFilesErr error
+	if !opts.stackMember {
+		if opts.ReconstructHost {
+			_, raw, ierr := cli.ContainerInspectWithRaw(ctx, opts.TargetID, false)
+			if ierr != nil {
+				hostFilesErr = fmt.Errorf("could not read the restored container's effective configuration for host-file reconstruction: %w", ierr)
+			} else {
+				hostFilesErr = e.reconstructHostStack(ctx, cli, b, man, opts, raw)
+			}
+		}
+		e.noteUnwrittenOriginals(b.ID, man, opts.ReconstructHost)
 	}
 	// F113/F114: only once the restore is actually green. The app's own CLI needs
 	// it running, and guidance on a failed restore is noise on top of a problem.
@@ -760,6 +797,10 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	e.probeUpstream(ctx, cli, b, man, opts)
 	if man.NodeID != "" && man.NodeID != opts.NodeID && !opts.stackMember {
 		e.logMovedChecklist(b.ID, man.NodeID, opts.NodeID, AddressEnvKeys(man))
+	}
+	if err := errors.Join(hostReconstructionIncomplete(hostFilesErr), errors.Join(recoveryIssues...)); err != nil {
+		e.logf(b.ID, "WARN", "%v", err)
+		return err
 	}
 	return nil
 }
@@ -1929,7 +1970,7 @@ func (e *Engine) restoreEmbeddedDBApp(ctx context.Context, cli *client.Client, b
 	// already do. This path was the one that did not, so the operator had to
 	// delete the directory by hand before every cross-host restore.
 	if d != nil && strings.TrimSpace(d.DataDir) != "" {
-		if perr := e.proveBeforeClearing(ctx, b, man, opts, d.DataDir); perr != nil {
+		if _, perr := e.proveBeforeClearing(ctx, b, man, &opts, d.DataDir); perr != nil {
 			return perr
 		}
 		e.logf(b.ID, "INFO", "Clearing the bundled %s data directory %s so it re-initialises fresh for the dump", eng, d.DataDir)
@@ -2325,6 +2366,7 @@ func (e *Engine) originalsForHost(ctx context.Context, b *store.Backup, source, 
 // backup holds the operator's own compose file: beside it, under a name
 // `docker compose` does not read unless it is passed with -f.
 const reconstructionComposeName = "docker-compose.dockback.yml"
+const reconstructionEnvName = "docker-compose.dockback.env"
 
 // stackFolderLayout is the compose file `docker compose` will read in a restored
 // stack folder, and the files written beside it.
@@ -2332,6 +2374,22 @@ type stackFolderLayout struct {
 	Primary         []byte
 	PrimaryOriginal bool
 	Beside          []dockercli.NamedFile
+	ComparisonEnv   string
+	Override        string
+}
+
+// A project's .env may also be an env_file for one or more services. Adding
+// variables there would inject the reconstruction's secrets into those
+// containers on the next Compose up. Keep the two inputs independent.
+func (layout *stackFolderLayout) planEnv(original, generated []byte) []byte {
+	if !layout.PrimaryOriginal {
+		return MergeEnvFiles(original, generated)
+	}
+	if len(generated) > 0 {
+		layout.ComparisonEnv = reconstructionEnvName
+		layout.Beside = append(layout.Beside, dockercli.NamedFile{Name: reconstructionEnvName, Content: generated})
+	}
+	return original
 }
 
 // planStackFolder makes the operator's own compose file the one Compose reads
@@ -2409,16 +2467,23 @@ func (e *Engine) logStackFolder(logID string, res *dockercli.HostReconstructResu
 		e.logf(logID, "WARN", "This backup holds no original compose file, so that one is rebuilt from the containers' AS-RESTORED configuration — env_file, profiles and comments are not in it. Read it before you rely on it.")
 	}
 	if layout.PrimaryOriginal && slices.Contains(res.Beside, path.Join(res.Dir, reconstructionComposeName)) {
-		e.logf(logID, "INFO", "DockBack's reconstruction from the restored containers is beside it as %s, for comparison. Compose ignores it unless you pass it with -f.",
-			path.Join(res.Dir, reconstructionComposeName))
+		flags := "-f " + reconstructionComposeName
+		if layout.ComparisonEnv != "" {
+			flags = "--env-file " + layout.ComparisonEnv + " " + flags
+			e.logf(logID, "INFO", "The reconstruction uses a separate %s (mode 600). Keep this file out of version control.", layout.ComparisonEnv)
+		}
+		e.logf(logID, "INFO", "DockBack's reconstruction is beside it as %s for comparison. Check it separately with `docker compose %s config -q`.",
+			path.Join(res.Dir, reconstructionComposeName), flags)
 	}
-	captured := slices.DeleteFunc(slices.Clone(res.Beside), func(p string) bool { return path.Base(p) == reconstructionComposeName })
+	captured := slices.DeleteFunc(slices.Clone(res.Beside), func(p string) bool {
+		return path.Base(p) == reconstructionComposeName || path.Base(p) == layout.ComparisonEnv
+	})
 	if !layout.PrimaryOriginal && len(captured) > 0 {
 		e.logf(logID, "INFO", "Also restored the compose file(s) captured from the source host as %s. Compose ignores them; compare them with the reconstruction before adopting either.",
 			strings.Join(captured, ", "))
 	}
 	switch {
-	case res.EnvPath != "" && movedSecrets > 0:
+	case res.EnvPath != "" && !layout.PrimaryOriginal && movedSecrets > 0:
 		e.logf(logID, "INFO", "Wrote the .env to %s (mode 600), with %d secret value(s) the reconstruction references as ${VAR}. Keep the .env out of version control.", res.EnvPath, movedSecrets)
 	case res.EnvPath != "":
 		e.logf(logID, "INFO", "Wrote the .env to %s (mode 600). Keep the .env out of version control.", res.EnvPath)
@@ -2458,10 +2523,11 @@ func (e *Engine) warnDuplicateEnvKeys(logID string, env []byte) {
 // backup's recorded compose working_dir — falling back to the container's own
 // compose labels in inspect.json for older backups, or, for a NON-compose
 // container, to HostBaseDir + the container name. Everything here is logged, and
-// what could not be written is also returned: a full restore treats it as
-// best-effort, because the container has already been recreated, while a
-// files-only restore exists only to write these files and fails without them.
-func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions, inspectBytes []byte) error {
+// what could not be written is also returned. A full restore reports an
+// incomplete outcome after service/data recovery; a files-only restore reports
+// the same missing artifacts without changing any container.
+func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions, inspectBytes []byte) (resultErr error) {
+	defer func() { resultErr = errors.Join(resultErr, configurationRecoveryError(man)) }()
 	workingDir, composeFile := man.StackWorkingDir, man.ComposeFile
 	name := man.TargetName
 	if name == "" {
@@ -2491,18 +2557,14 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 		}
 	}
 
-	// Shared with the F82 plan preview (ResolveStackDir), so what the dialog
-	// shows is exactly where the restore writes.
-	stackDir := ResolveStackDir(workingDir, name, opts.HostBaseDir, "", "")
+	// The initial existence probe and preview use the same destination. Legacy
+	// manifests may supply their working directory only through inspect labels.
+	layoutManifest := *man
+	layoutManifest.StackWorkingDir = workingDir
+	stackDir := ResolveRestoreProjectDir(&layoutManifest, name, b.Stack, opts.HostBaseDir, opts.RemapFromPath, opts.RemapToPath)
 	if stackDir == "" {
 		e.logf(b.ID, "INFO", "Skipping host stack reconstruction — %q has no recorded compose directory and no base directory was provided", name)
-		return nil
-	}
-	// F81: relocate the stack folder itself under the new base, so the compose
-	// file and the data land together on the target machine's layout.
-	if remapped := ResolveStackDir(workingDir, name, opts.HostBaseDir, opts.RemapFromPath, opts.RemapToPath); remapped != stackDir {
-		e.logf(b.ID, "INFO", "Remapped stack folder %s → %s", stackDir, remapped)
-		stackDir = remapped
+		return fmt.Errorf("the requested host files for %q have no destination: the backup has no recorded compose directory and no base directory was provided", name)
 	}
 
 	// F193: the source of the written file is the AS-RESTORED configuration —
@@ -2547,25 +2609,10 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 		}
 	}
 
-	// F192: never a deployment tool's numeric id as the folder name when the
-	// project's own name and a target base are both known.
-	if fixed, changed := PreferProjectLeaf(stackDir, b.Stack, firstNonEmpty(opts.RemapToPath, opts.HostBaseDir)); changed {
-		e.logf(b.ID, "INFO", "The recorded compose folder %s looks like a deployment tool's internal path — writing to %s instead, named after the project", stackDir, fixed)
-		stackDir = fixed
-	}
-
-	// F194: secrets move to a .env beside the file, referenced as ${VAR}.
-	composeBytes, envFile, movedSecrets := splitComposeSecrets(composeBytes)
-	// F231: and the operator's OWN .env, remapped, goes underneath — theirs wins
-	// on any key both define. Without it the stack came back beside a file
-	// holding only DockBack's extracted secrets, and every ${VAR} their compose
-	// depended on was simply gone.
-	if orig := e.stackEnvFromArchive(ctx, b, opts.Source, b.ID,
+	composeBytes, generatedEnv, movedSecrets := splitComposeSecrets(composeBytes)
+	originalEnv := e.stackEnvFromArchive(ctx, b, opts.Source, b.ID,
 		opts.RemapFromIP, opts.RemapToIP, opts.RemapFromDomain, opts.RemapToDomain,
-		opts.RemapFromPath, opts.RemapToPath); len(orig) > 0 {
-		envFile = MergeEnvFiles(orig, envFile)
-	}
-	e.warnDuplicateEnvKeys(b.ID, envFile)
+		opts.RemapFromPath, opts.RemapToPath)
 
 	e.logf(b.ID, "INFO", "Reconstructing on-host stack layout at %s", stackDir)
 	// F230: who the folder belongs to when Docker has just created it.
@@ -2574,6 +2621,11 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 		opts.RemapFromIP, opts.RemapToIP, opts.RemapFromDomain, opts.RemapToDomain,
 		opts.RemapFromPath, opts.RemapToPath)
 	layout := planStackFolder(composeFile, composeBytes, originals)
+	envFile := layout.planEnv(originalEnv, generatedEnv)
+	if configReplayOwnsDefaultEnv(man) {
+		envFile = nil // the ordered input replay owns the original .env slot
+	}
+	e.warnDuplicateEnvKeys(b.ID, envFile)
 	checker := e.openComposeChecker(ctx, cli, b.ID)
 	if checker != nil {
 		defer checker.Close()
@@ -2581,16 +2633,24 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 	project := firstNonEmpty(b.Stack, composeProjectName(name))
 	layout = e.guardReconstruction(ctx, checker, layout, envFile, project, b.ID)
 	res, rerr := dockercli.ReconstructStackDirWithEnv(ctx, cli, stackDir, composeFile, layout.Primary, envFile,
-		HostFileOwner(uid, gid, pinned, recordedFolderOwner(man), dockercli.ContainerEnv(inspectBytes)), hostWritePolicy(opts.FilesOnly), layout.Beside...)
+		folderOwnerOnNode(e.NodeFolderOwner(opts.NodeID), HostFileOwner(uid, gid, pinned, recordedFolderOwner(man), dockercli.ContainerEnv(inspectBytes))), hostWritePolicy(opts.FilesOnly), layout.Beside...)
 	if rerr != nil {
 		e.logf(b.ID, "WARN", "Host stack reconstruction skipped: %v", rerr)
 		return fmt.Errorf("the stack folder %s was not written: %w", stackDir, rerr)
 	}
 	e.logStackFolder(b.ID, res, layout, movedSecrets)
-	folderErr := e.restoreProjectFolder(ctx, cli, b, man, opts.Source, b.ID, res.Dir, res.Owner)
-	e.reportComposeCheck(ctx, cli, checker, res, layout, project, b.Stack != "", b.ID)
+	replayErr := e.restoreConfigInputs(ctx, cli, b, man, opts.Source, b.ID, res.Dir, res.Owner, ConfigReplayRemap{
+		FromIP: opts.RemapFromIP, ToIP: opts.RemapToIP, FromDomain: opts.RemapFromDomain, ToDomain: opts.RemapToDomain,
+		FromPath: opts.RemapFromPath, ToPath: opts.RemapToPath,
+	})
+	folderErr := e.restoreProjectFolder(ctx, cli, b, man, opts.Source, b.ID, res.Dir, res.Owner, res.CreatedDir || opts.projectDirsInitiallyMissing[res.Dir])
+	if needsConfigReplay(man) {
+		e.logf(b.ID, "INFO", "The project uses recorded ordered inputs; review %s before a manual Compose redeploy. Checking only the primary file would not verify this input set", configReplayCommand)
+	} else {
+		e.reportComposeCheck(ctx, cli, checker, res, layout, project, b.Stack != "", b.ID)
+	}
 	e.logFolderOwner(b.ID, res)
-	return errors.Join(unwrittenFiles(res), folderErr)
+	return errors.Join(unwrittenFiles(res), replayErr, folderErr)
 }
 
 // logFolderOwner says whose the rebuilt stack folder is. One that came back
@@ -2809,14 +2869,39 @@ func (e *Engine) restorableGeneration(tip *store.Backup, id string) (*store.Back
 // used is how a real recovery lost a database that had survived the incident:
 // the directory was emptied, the restore then stopped, and the dump was never
 // imported. Verifying first costs one extra read of the archive.
-func (e *Engine) proveBeforeClearing(ctx context.Context, b *store.Backup, man *Manifest, opts RestoreOptions, dataDir string) error {
-	if rep := e.Verify(ctx, b, man, opts.Source); !rep.OK {
-		return fmt.Errorf("this backup failed its pre-restore check, so %s was NOT cleared: %s", dataDir, rep.Summary())
+func (e *Engine) proveBeforeClearing(ctx context.Context, b *store.Backup, man *Manifest, opts *RestoreOptions, dataDir string) (*VerificationReport, error) {
+	var failures []string
+	for _, loc := range e.orderLocations(b, opts.Source) {
+		if noData(loc.Status) {
+			continue
+		}
+		source := loc.DestID
+		if loc.Kind == "local" {
+			source = sourceLocal
+		}
+		rep := e.Verify(ctx, b, man, source)
+		if !rep.OK {
+			failures = append(failures, loc.Name+": "+rep.Summary())
+			// The selected bytes were readable and the payload itself failed. A
+			// replica of those bytes will have the same invalid payload.
+			if b.CipherSHA256 != "" && rep.passed(checkCiphertextSHA) && rep.readTheContents() {
+				break
+			}
+			continue
+		}
+		if opts.Source != "" && opts.Source != source {
+			e.warnCopyFallback(ctx, b, loc)
+		}
+		opts.Source = source
+		if !opts.Snapshot && !opts.rollback {
+			e.logf(b.ID, "WARN", "No safety snapshot was taken for this restore — once %s is cleared, DockBack holds no copy of its current contents to bring back if the import fails", dataDir)
+		}
+		return rep, nil
 	}
-	if !opts.Snapshot && !opts.rollback {
-		e.logf(b.ID, "WARN", "No safety snapshot was taken for this restore — once %s is cleared, DockBack holds no copy of its current contents to bring back if the import fails", dataDir)
+	if len(failures) == 0 {
+		failures = append(failures, "no readable copy found")
 	}
-	return nil
+	return nil, fmt.Errorf("this backup failed its pre-restore check, so %s was NOT cleared: %s", dataDir, strings.Join(failures, "; "))
 }
 
 // stopBeforeOverwrite stops the container whose data is about to be replaced.
@@ -2988,7 +3073,9 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 	// #34: and prove the application can WRITE to what it just got back, as its
 	// own uid. After the ownership alignment above, because that is what this
 	// checks the result of.
-	e.verifyWritable(ctx, cli, b, man, opts)
+	if werr := e.verifyWritable(ctx, cli, b, man, opts); werr != nil && opts.recordIncomplete != nil {
+		opts.recordIncomplete(werr)
+	}
 	// #15: "verify by stat, never trust tar" — generally, not only for the
 	// profile secrets F147 already stats. Reads what is actually on disk now and
 	// holds it against what the backup recorded, allowing exactly the changes the
@@ -3314,11 +3401,11 @@ func criticalTableVerdict(critical []CriticalTable, c dockercli.SQLiteRestoreChe
 //
 // A clone is never given these — an isolated clone gets fresh anonymous volumes
 // and must not touch the original's storage.
-func (e *Engine) ensureRecordedVolumes(ctx context.Context, cli *client.Client, man *Manifest) []string {
+func (e *Engine) ensureRecordedVolumes(ctx context.Context, cli *client.Client, man *Manifest, detachedVolume string) []string {
 	var warnings []string
 	seen := map[string]bool{}
 	for _, v := range volumesToEnsure(man) {
-		if v.Type != "volume" || v.Name == "" || seen[v.Name] {
+		if v.Type != "volume" || v.Name == "" || v.Name == detachedVolume || seen[v.Name] {
 			continue
 		}
 		seen[v.Name] = true
@@ -3440,7 +3527,7 @@ func (e *Engine) restoreVolumeOnly(ctx context.Context, b *store.Backup, opts Re
 	if b.ManifestJSON != "" {
 		_ = json.Unmarshal([]byte(b.ManifestJSON), man)
 	}
-	for _, w := range e.ensureRecordedVolumes(ctx, cli, man) {
+	for _, w := range e.ensureRecordedVolumes(ctx, cli, man, "") {
 		e.logf(b.ID, "WARN", "%s", w)
 	}
 
@@ -3577,10 +3664,11 @@ func (e *Engine) restoreDatabaseFromDump(ctx context.Context, cli *client.Client
 		return e.restoreDatabaseSubset(ctx, cli, b, man, opts, eng, subset)
 	}
 	var targetEnv []string
+	var targetMounts []types.MountPoint
 	if target, ierr := cli.ContainerInspect(ctx, opts.TargetID); ierr == nil && target.Config != nil {
-		targetEnv = target.Config.Env
+		targetEnv, targetMounts = target.Config.Env, target.Mounts
 	}
-	dataDir := dockercli.DatabaseDataDir(eng, targetEnv)
+	dataDir := databaseDataDir(ctx, cli, opts.TargetID, eng, man.Databases[0].DataDir, targetEnv, targetMounts)
 	e.logf(b.ID, "INFO", "Database container — restoring from a consistent %s dump (not raw files)", eng)
 
 	// F174: this restore is about to EMPTY the data directory so the engine
@@ -3602,7 +3690,7 @@ func (e *Engine) restoreDatabaseFromDump(ctx context.Context, cli *client.Client
 	}
 
 	if dataDir != "" {
-		if perr := e.proveBeforeClearing(ctx, b, man, opts, dataDir); perr != nil {
+		if _, perr := e.proveBeforeClearing(ctx, b, man, &opts, dataDir); perr != nil {
 			return perr
 		}
 	}
@@ -3664,7 +3752,9 @@ func (e *Engine) restoreDatabaseFromDump(ctx context.Context, cli *client.Client
 	}
 	e.logf(b.ID, "INFO", "Database restored from consistent dump — %s is running with healthy data", eng)
 	if opts.Volumes {
-		e.restoreDatabaseSideMounts(ctx, cli, b, man, opts, dataDir)
+		// Asked again of the engine that now runs on the imported data: its word
+		// decides which mount the backup's other files are kept out of.
+		e.restoreDatabaseSideMounts(ctx, cli, b, man, opts, databaseDataDir(ctx, cli, opts.TargetID, eng, dataDir, nil, nil))
 	}
 	return nil
 }
@@ -3853,25 +3943,52 @@ func (e *Engine) restoreRedisFromDump(ctx context.Context, cli *client.Client, b
 	dataDir := dockercli.DBDataDir("redis") // /data
 	e.logf(b.ID, "INFO", "Redis container — restoring from a consistent RDB snapshot (not raw files)")
 
-	if perr := e.proveBeforeClearing(ctx, b, man, opts, dataDir); perr != nil {
+	proof, perr := e.proveBeforeClearing(ctx, b, man, &opts, dataDir)
+	if perr != nil {
 		return perr
+	}
+	if proof.redisFormat == "VALKEY" {
+		if err := checkValkeyRestoreTarget(ctx, cli, opts.TargetID, man); err != nil {
+			return fmt.Errorf("%s was not cleared: %w", dataDir, err)
+		}
+	}
+	layerFile, err := dockercli.RedisSnapshotInContainerLayer(ctx, cli, opts.TargetID, dataDir)
+	if err != nil {
+		return fmt.Errorf("checking the Redis snapshot destination: %w", err)
 	}
 	e.logf(b.ID, "INFO", "Stopping Redis for a clean restore")
 	if serr := stopBeforeOverwrite(ctx, cli, opts.TargetID, b.TargetName); serr != nil {
 		return serr
 	}
 
-	if dataDir != "" {
+	if layerFile == nil {
 		e.logf(b.ID, "INFO", "Clearing data directory %s so the restored snapshot is what loads", dataDir)
 		if err := dockercli.WipeDir(ctx, cli, opts.TargetID, dataDir); err != nil {
 			return fmt.Errorf("clearing data dir: %w", err)
 		}
+	} else {
+		e.logf(b.ID, "INFO", "Restoring the snapshot into the container's own %s directory", dataDir)
 	}
 
+	snapshotLength, hasTransferMark, err := e.redisSnapshotLength(ctx, b, opts.Source)
+	if err != nil {
+		return fmt.Errorf("reading the snapshot's end: %w", err)
+	}
+	if hasTransferMark {
+		e.logf(b.ID, "INFO", "This snapshot ends with redis-cli's %d-byte end-of-transfer marker, which Redis 8.12 refuses to load — restoring the snapshot without it", redisTransferMarkLength)
+	}
 	wrote := false
-	err := e.streamArchive(ctx, b, opts.Source, func(tr *tar.Reader, hdr *tar.Header) (bool, error) {
+	err = e.streamArchive(ctx, b, opts.Source, func(tr *tar.Reader, hdr *tar.Header) (bool, error) {
 		if strings.HasPrefix(hdr.Name, "db/") {
-			if werr := dockercli.WriteFileToVolume(ctx, cli, opts.TargetID, dataDir+"/dump.rdb", tr); werr != nil {
+			snapshot := io.LimitReader(tr, snapshotLength)
+			var werr error
+			if layerFile != nil {
+				layerFile.Size = snapshotLength
+				werr = dockercli.WriteRedisSnapshotToContainer(ctx, cli, opts.TargetID, dataDir, *layerFile, snapshot)
+			} else {
+				werr = dockercli.WriteFileToVolume(ctx, cli, opts.TargetID, dataDir+"/dump.rdb", snapshot)
+			}
+			if werr != nil {
 				return false, fmt.Errorf("writing rdb: %w", werr)
 			}
 			wrote = true
@@ -3901,6 +4018,42 @@ func (e *Engine) restoreRedisFromDump(ctx context.Context, cli *client.Client, b
 	}
 	e.logf(b.ID, "INFO", "Redis restored from snapshot — container started with the restored data")
 	return nil
+}
+
+// Native Valkey snapshots cannot be opened by Redis or KeyDB. Check before
+// replacing an existing broker's data. An exact recorded image also works for
+// custom Valkey builds whose repository name does not identify the engine.
+func checkValkeyRestoreTarget(ctx context.Context, cli *client.Client, targetID string, man *Manifest) error {
+	info, err := cli.ContainerInspect(ctx, targetID)
+	if err != nil {
+		return fmt.Errorf("inspect destination for the Valkey snapshot: %w", err)
+	}
+	if info.Config != nil && path.Base(imageRepository(info.Config.Image)) == "valkey" {
+		if version, old := unsupportedValkeyVersion(info.Config.Image, info.Config.Env); old {
+			return fmt.Errorf("the native Valkey snapshot requires Valkey 9 or newer; the destination reports %q", version)
+		}
+		return nil
+	}
+	if man.ImageDigest != "" {
+		if target, _, err := cli.ImageInspectWithRaw(ctx, info.Image); err == nil && slices.Contains(target.RepoDigests, man.ImageDigest) {
+			return nil
+		}
+	}
+	return errors.New("this snapshot uses the native Valkey format. Restore it with Valkey or the exact recorded image")
+}
+
+func unsupportedValkeyVersion(image string, env []string) (version string, old bool) {
+	version = strings.TrimSpace(envMap(env)["VALKEY_VERSION"])
+	if version == "" {
+		ref, _, _ := strings.Cut(image, "@")
+		_, version, _ = strings.Cut(path.Base(ref), ":")
+	}
+	number := strings.TrimPrefix(version, "v")
+	if number == "" || number[0] < '0' || number[0] > '9' {
+		return version, false
+	}
+	major, ok := parseMajor(number)
+	return version, ok && major < 9
 }
 
 // redisDumpRecord finds this backup's Redis dump record, so the restore can be
@@ -4343,6 +4496,10 @@ func (e *Engine) restoreFilesOnly(ctx context.Context, b *store.Backup, man *Man
 		return err
 	}
 	logID := firstNonEmpty(opts.SnapshotLogID, b.ID)
+	if !opts.stackMember && opts.projectDirsInitiallyMissing == nil {
+		dir := ResolveRestoreProjectDir(man, b.TargetName, b.Stack, opts.HostBaseDir, opts.RemapFromPath, opts.RemapToPath)
+		opts.projectDirsInitiallyMissing = e.projectDirsBeforeRestore(ctx, cli, []string{dir}, logID)
+	}
 	e.logf(logID, "INFO", "Files-only restore of %s: putting back the files it keeps on the host. No container is stopped or changed, and nothing that exists is overwritten.", b.TargetName)
 	var folderErr error
 	if !opts.stackMember {
@@ -4356,7 +4513,7 @@ func (e *Engine) restoreFilesOnly(ctx context.Context, b *store.Backup, man *Man
 	bindErr := e.restoreMissingBindFiles(ctx, cli, b, man, opts, logID)
 	e.reportMissingDataFolders(ctx, cli, man, opts, logID)
 	if err := errors.Join(folderErr, bindErr); err != nil {
-		return fmt.Errorf("files-only restore of %s did not put back every file: %w", b.TargetName, err)
+		return fmt.Errorf("%w: files-only restore of %s did not put back every file: %w", ErrRestoreIncomplete, b.TargetName, err)
 	}
 	e.logf(logID, "INFO", "Files-only restore of %s finished", b.TargetName)
 	return nil

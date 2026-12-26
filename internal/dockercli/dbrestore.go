@@ -1,6 +1,7 @@
 package dockercli
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
 	"io"
@@ -11,8 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 )
 
 // dbReadyTimeoutOverride is a runtime override (seconds) set from the in-app
@@ -296,6 +299,47 @@ func DatabaseDataDir(engine string, env []string) string {
 	return path.Clean(declared)
 }
 
+// postgresHome is the folder the PostgreSQL images keep their clusters under.
+const postgresHome = "/var/lib/postgresql"
+
+// DatabaseDataDirOf is DatabaseDataDir for a container whose mounts are known.
+//
+// An image can declare one data directory and keep its cluster in another.
+// Immich's PostgreSQL image declares the official /var/lib/postgresql/<major>/docker,
+// and its entrypoint puts the cluster inside the folder its Compose file mounts at
+// /var/lib/postgresql/data. The declared directory then lies in no mount, the
+// mount that holds the live cluster was captured and restored as raw files, and
+// they were written over the freshly imported database.
+//
+// So when no mount holds the declared directory and one mount lies inside
+// PostgreSQL's home, that mount is the database's and is returned whole: the dump
+// captures it, a restore empties it for the engine to initialise, and no raw file
+// goes into it or comes out of it.
+func DatabaseDataDirOf(engine string, env []string, mounts []types.MountPoint) string {
+	declared := DatabaseDataDir(engine, env)
+	if engine != "postgres" || !liesInside(declared, postgresHome) {
+		return declared
+	}
+	var insideHome []string
+	for _, point := range mounts {
+		if point.Destination == declared || liesInside(declared, point.Destination) {
+			return declared
+		}
+		if liesInside(point.Destination, postgresHome) {
+			insideHome = append(insideHome, path.Clean(point.Destination))
+		}
+	}
+	if len(insideHome) != 1 {
+		return declared
+	}
+	return insideHome[0]
+}
+
+// liesInside reports whether a path is below a folder, not the folder itself.
+func liesInside(candidate, folder string) bool {
+	return strings.HasPrefix(candidate, strings.TrimSuffix(folder, "/")+"/")
+}
+
 // DBDataDir returns the conventional data directory for a database engine. Use
 // DatabaseDataDir when the container's environment is at hand.
 func DBDataDir(engine string) string {
@@ -342,6 +386,76 @@ chown -h "$owner" "$2"`
 // script.
 func writeDumpCommand(destPath string) []string {
 	return []string{"sh", "-c", writeDumpScript, nameOfTheDumpScript, path.Dir(destPath), destPath}
+}
+
+// RedisSnapshotInContainerLayer checks where the stopped engine will load its
+// snapshot. A nil result means the data directory is mounted and the volume
+// helper can reset it. Some images, including Valkey 9, store it in the
+// container itself. There we can replace the normal RDB at its exact path.
+func RedisSnapshotInContainerLayer(ctx context.Context, c *client.Client, targetID, dataDir string) (*FileMeta, error) {
+	info, err := c.ContainerInspect(ctx, targetID)
+	if err != nil {
+		return nil, err
+	}
+	mounted := false
+	for _, point := range info.Mounts {
+		dest := path.Clean(point.Destination)
+		switch {
+		case isAtOrBelow(dataDir, dest):
+			if helperSource(point) == "" {
+				return nil, fmt.Errorf("the Redis data directory %s uses a mount unavailable to restore helpers", dataDir)
+			}
+			mounted = true
+		case isAtOrBelow(dest, dataDir):
+			return nil, fmt.Errorf("the Redis data directory %s contains a separate mount at %s", dataDir, dest)
+		}
+	}
+	if mounted {
+		return nil, nil
+	}
+	if info.HostConfig != nil && info.HostConfig.ReadonlyRootfs {
+		return nil, fmt.Errorf("the Redis data directory %s is on a read-only container filesystem", dataDir)
+	}
+
+	// AOF takes precedence over RDB on boot. The volume helper can clear it,
+	// but copying an RDB into a container layer cannot remove stale AOF data.
+	for _, name := range []string{"appendonly.aof", "appendonlydir", "dump.rdb"} {
+		stat, err := c.ContainerStatPath(ctx, targetID, path.Join(dataDir, name))
+		if errdefs.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if name != "dump.rdb" || !stat.Mode.IsRegular() {
+			return nil, fmt.Errorf("cannot replace the Redis snapshot safely with %s present in %s; restore to a fresh container or a mounted data directory", name, dataDir)
+		}
+	}
+	rc, stat, err := c.CopyFromContainer(ctx, targetID, dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	if !stat.Mode.IsDir() {
+		return nil, fmt.Errorf("the Redis data path %s is not a regular directory", dataDir)
+	}
+	hdr, err := tar.NewReader(rc).Next()
+	if err != nil {
+		return nil, fmt.Errorf("reading owner of the Redis data directory %s: %w", dataDir, err)
+	}
+	if hdr.Typeflag != tar.TypeDir || hdr.Name != path.Base(dataDir)+"/" && hdr.Name != path.Base(dataDir) {
+		return nil, fmt.Errorf("unexpected archive entry for the Redis data directory %s", dataDir)
+	}
+	return &FileMeta{Mode: 0o600, UID: hdr.Uid, GID: hdr.Gid}, nil
+}
+
+// WriteRedisSnapshotToContainer writes to the stopped engine's own layer.
+// Keep the tar header's owner. Setting CopyUIDGID would ask Docker to choose
+// the configured container user instead of preserving the data-directory owner.
+func WriteRedisSnapshotToContainer(ctx context.Context, c *client.Client, id, dataDir string, meta FileMeta, r io.Reader) error {
+	pr := singleFileTar("dump.rdb", meta, r)
+	defer pr.Close()
+	return c.CopyToContainer(ctx, id, dataDir, pr, container.CopyToContainerOptions{})
 }
 
 // WriteFileToVolume writes a stream to destPath inside the target container's

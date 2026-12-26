@@ -469,6 +469,36 @@ func TestPlanStackFolderPrefersTheOriginal(t *testing.T) {
 	}
 }
 
+func TestPlanEnvKeepsComparisonSecretsOutOfServiceEnvFile(t *testing.T) {
+	// Both the server and ML service in Immich read .env as an env_file.
+	// Even appending a *different* key changes the deployed containers.
+	source := []byte("# preserved\r\nDB_PASSWORD=fixture\r\n")
+	compose := []byte("services:\n  server:\n    env_file: .env\n")
+	rebuilt, generated, moved := splitComposeSecrets([]byte("services:\n  database:\n    environment:\n      POSTGRES_PASSWORD: fixture\n"))
+	if moved != 1 || !strings.Contains(string(generated), "POSTGRES_PASSWORD=fixture") {
+		t.Fatal("fixture did not generate the database-only variable")
+	}
+	for _, original := range [][]byte{source, nil, []byte("  \n")} {
+		layout := planStackFolder("compose.yml", rebuilt, []dockercli.NamedFile{{Name: "compose.yml", Content: compose}})
+		got := layout.planEnv(original, generated)
+		if string(got) != string(original) || string(layout.Primary) != string(compose) {
+			t.Fatal("comparison variables must never change the original project")
+		}
+		if layout.ComparisonEnv != "docker-compose.dockback.env" || len(layout.Beside) != 2 ||
+			layout.Beside[1].Name != layout.ComparisonEnv || string(layout.Beside[1].Content) != string(generated) {
+			t.Fatal("the comparison Compose file needs its own environment input")
+		}
+	}
+	primary := planStackFolder("compose.yml", rebuilt, nil)
+	if got := primary.planEnv(source, generated); string(got) != string(MergeEnvFiles(source, generated)) || primary.ComparisonEnv != "" {
+		t.Fatal("the reconstructed primary still needs its extracted values")
+	}
+	noSecrets := planStackFolder("compose.yml", rebuilt, []dockercli.NamedFile{{Name: "compose.yml", Content: compose}})
+	if got := noSecrets.planEnv(source, nil); string(got) != string(source) || len(noSecrets.Beside) != 1 || noSecrets.ComparisonEnv != "" {
+		t.Fatal("do not create a comparison env file without generated inputs")
+	}
+}
+
 func TestPlanStackFolderFallsBackToTheReconstruction(t *testing.T) {
 	reconstruction := []byte("services: {rebuilt: {}}\n")
 	// The captured file is not under the stack's compose name (its first file

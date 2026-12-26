@@ -540,6 +540,17 @@ func unitLabel(u nodeRestoreUnit) string {
 // runNodeRestore executes the plan in order, aborting on the first failure so a
 // broken database restore never leaves dependent apps started against it.
 func (s *Server) runNodeRestore(ctx context.Context, run nodeRestoreRun) {
+	s.executeNodeRestore(ctx, run, func(u nodeRestoreUnit) error {
+		if u.Stack != "" {
+			return s.restoreNodeStackUnit(ctx, run, u)
+		}
+		return s.restoreNodeServiceUnit(ctx, run, u.Services[0])
+	})
+}
+
+// executeNodeRestore keeps the node's outcome separate from each unit's result:
+// an incomplete host folder must not strand unrelated recoverable services.
+func (s *Server) executeNodeRestore(ctx context.Context, run nodeRestoreRun, restoreUnit func(nodeRestoreUnit) error) {
 	logID, plan := run.LogID, run.Plan
 	// F211: what is NOT being restored, said FIRST — before the log fills with the
 	// services that are. An operator reading this afterwards must not have to
@@ -557,6 +568,7 @@ func (s *Server) runNodeRestore(ctx context.Context, run nodeRestoreRun) {
 	}
 	units := nodeRestoreUnits(plan)
 	names := make([]string, len(units))
+	var incomplete []error
 	for i, u := range units {
 		names[i] = unitLabel(u)
 	}
@@ -586,12 +598,7 @@ func (s *Server) runNodeRestore(ctx context.Context, run nodeRestoreRun) {
 		// did before this existed.
 		s.logSink(logID, "INFO", fmt.Sprintf("[%d/%d] Restoring %s%s…", i+1, len(units), label, onto))
 
-		var err error
-		if u.Stack != "" {
-			err = s.restoreNodeStackUnit(ctx, run, u)
-		} else {
-			err = s.restoreNodeServiceUnit(ctx, run, u.Services[0])
-		}
+		err := restoreUnit(u)
 		switch {
 		case err == nil:
 			s.logSink(logID, "INFO", fmt.Sprintf("[%d/%d] %s restored%s", i+1, len(units), label, onto))
@@ -602,7 +609,11 @@ func (s *Server) runNodeRestore(ctx context.Context, run nodeRestoreRun) {
 			s.logSink(logID, "WARN", msg)
 			s.finishRestoreExecution(logID, runOutcomeCanceled, msg)
 			return
+		case errors.Is(err, backup.ErrRestoreIncomplete):
+			incomplete = append(incomplete, fmt.Errorf("%s: %w", label, err))
+			s.logSink(logID, "WARN", fmt.Sprintf("[%d/%d] %s has recovered the available service data but has remaining recovery issues: %v — continuing with the remaining services", i+1, len(units), label, err))
 		default:
+			err = errors.Join(append(incomplete, err)...)
 			msg := fmt.Sprintf("[%d/%d] %s failed: %v — aborting node restore", i+1, len(units), label, err)
 			s.logSink(logID, "ERR", msg)
 			s.finishRestoreExecution(logID, runOutcomeFailed, msg)
@@ -610,6 +621,10 @@ func (s *Server) runNodeRestore(ctx context.Context, run nodeRestoreRun) {
 				fmt.Sprintf("Whole-node restore of %s stopped at %s: %v. Services already restored are up; the rest were NOT restored.", run.TargetName, label, err))
 			return
 		}
+	}
+	if len(incomplete) > 0 {
+		s.restoreOutcome(logID, fmt.Errorf("node %q: %w", run.TargetName, errors.Join(incomplete...)), "")
+		return
 	}
 	done := fmt.Sprintf("Node %q restored — all %d service(s) are back up in the proven order", run.TargetName, len(plan))
 	s.logSink(logID, "INFO", done)

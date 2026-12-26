@@ -9,6 +9,7 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 )
 
 // Network topology capture & faithful restore (F89).
@@ -145,10 +146,13 @@ func ensureNetworkSpec(ctx context.Context, c *client.Client, spec NetworkSpec) 
 	}
 	if existing, err := c.NetworkInspect(ctx, spec.Name, network.InspectOptions{}); err == nil {
 		return diffNetwork(spec, existing)
+	} else if !errdefs.IsNotFound(err) {
+		return []string{fmt.Sprintf("network %q could not be inspected (%v) — skipped creation", spec.Name, err)}
 	}
 
 	opts := network.CreateOptions{
 		Driver:     firstNonEmptyStr(spec.Driver, "bridge"),
+		Scope:      spec.Scope,
 		Internal:   spec.Internal,
 		Attachable: spec.Attachable,
 		EnableIPv6: &spec.EnableIPv6,
@@ -163,17 +167,33 @@ func ensureNetworkSpec(ctx context.Context, c *client.Client, spec NetworkSpec) 
 		opts.IPAM = &network.IPAM{Config: cfg}
 	}
 	if _, err := c.NetworkCreate(ctx, spec.Name, opts); err != nil {
-		// Fall back to a plain bridge rather than failing the restore outright: a
-		// container on a default-subnet network is recoverable, a container that
-		// never came back is not. The warning says exactly what was lost.
-		if _, ferr := c.NetworkCreate(ctx, spec.Name, network.CreateOptions{Driver: "bridge"}); ferr == nil {
-			return []string{fmt.Sprintf(
-				"network %q could not be created with its recorded settings (%v) — created as a plain bridge instead; its subnet %s, internal=%v and driver options were NOT applied",
-				spec.Name, err, orNone(spec.Subnet), spec.Internal)}
+		// A Docker-assigned subnet on the source may be in use here. Retry
+		// only that conflict, changing only address allocation. A bare bridge
+		// would lose isolation and the labels Compose needs for up and down.
+		if subnet := spec.replaceableSubnet(); subnet != "" && strings.Contains(strings.ToLower(err.Error()), "pool overlaps") {
+			opts.IPAM = nil
+			if _, retryErr := c.NetworkCreate(ctx, spec.Name, opts); retryErr != nil {
+				return []string{fmt.Sprintf("network %q could not be created with subnet %s (%v) or with automatic addressing (%v)", spec.Name, subnet, err, retryErr)}
+			}
+			return []string{fmt.Sprintf("network %q used automatic addressing because its recorded subnet %s overlaps another network here. Check any references to the old addresses.", spec.Name, subnet)}
 		}
 		return []string{fmt.Sprintf("network %q could not be created (%v) — the container may not reach its stack", spec.Name, err)}
 	}
 	return nil
+}
+
+// A single local bridge pool can move when the endpoint uses dynamic
+// addressing. A static endpoint, explicit allocation range or multiple pools
+// would lose recorded constraints if we left address allocation to Docker.
+func (s NetworkSpec) replaceableSubnet() string {
+	if s.Driver != "bridge" || (s.Scope != "" && s.Scope != "local") || endpointIPAM(s) != nil {
+		return ""
+	}
+	pools := s.allPools()
+	if len(pools) != 1 || pools[0].IPRange != "" {
+		return ""
+	}
+	return pools[0].Subnet
 }
 
 // diffNetwork reports the recorded properties an EXISTING network does not

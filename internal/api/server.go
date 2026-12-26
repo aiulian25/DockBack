@@ -1036,10 +1036,11 @@ type runDoneEvent struct {
 	Message string `json:"message"`
 }
 
-// Run outcomes. Named so a caller cannot invent a fourth spelling.
+// Run outcomes shared by the event stream and persisted restore history.
 const (
 	runOutcomeOK          = "ok"
 	runOutcomeFailed      = "failed"
+	runOutcomeIncomplete  = "incomplete"
 	runOutcomeCanceled    = "canceled"
 	runOutcomeInterrupted = "interrupted"
 )
@@ -1448,7 +1449,9 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/critical", s.auth(s.csrf(http.HandlerFunc(s.handleSetCritical))))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/autosnap", s.auth(s.csrf(http.HandlerFunc(s.handleSetAutosnap))))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/bind-threshold", s.auth(s.csrf(http.HandlerFunc(s.handleSetBindThreshold))))
-	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/regenerable", s.auth(s.csrf(http.HandlerFunc(s.handleSetExcludeRegenerable))))      // F132 regenerable-path exclusion
+	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/regenerable", s.auth(s.csrf(http.HandlerFunc(s.handleSetExcludeRegenerable)))) // F132 regenerable-path exclusion
+	mux.Handle("GET /api/nodes/{id}/restore-folder-owner", s.auth(http.HandlerFunc(s.handleGetNodeFolderOwner)))
+	mux.Handle("PUT /api/nodes/{id}/restore-folder-owner", s.auth(s.csrf(http.HandlerFunc(s.handleSetNodeFolderOwner))))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/restore-ownership", s.auth(s.csrf(http.HandlerFunc(s.handleSetRestoreOwnership))))  // F184 per-container restore uid:gid
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/export-cleanup", s.auth(s.csrf(http.HandlerFunc(s.handleSetCleanupExport))))        // F151 empty the export dir after capture
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/require-write-only", s.auth(s.csrf(http.HandlerFunc(s.handleSetRequireWriteOnly)))) // F163 refuse a backup that is not write-only

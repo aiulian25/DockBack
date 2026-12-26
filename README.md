@@ -55,9 +55,12 @@ Shipped as a single, hardened, distroless image — **just pull and run**.
   and the limits and hardening that were really set (memory, CPU quota, GPUs,
   `pids_limit`, `security_opt`, `cap_add`/`cap_drop`, `read_only`, `devices`,
   `tmpfs`, `ulimits`, `sysctls`, `dns`, `extra_hosts`, `shm_size`, `init`,
-  `stop_grace_period`), with environment **diffed against the image**. Every file
-  a restore writes is then **checked with Docker Compose itself**: valid or not,
-  what it warns about, and whether `docker compose up -d` would change anything.
+  `stop_grace_period`), with environment **diffed against the image**. Generated
+  values for that comparison file go into a private `docker-compose.dockback.env`
+  when needed, leaving the project's `.env` free of extra variables.
+  DockBack checks the restored file with Docker Compose when available and
+  reports warnings and differences in service configuration hashes. Even when
+  hashes match, `docker compose up -d` can replace containers.
   A reconstruction Compose rejects never takes the compose file's name.
 - **Machine page** — per node, the actual hardware (vendor, model, BIOS date, CPU,
   GPU, disks, NICs) beside its live host utilisation: CPU, memory, disk and
@@ -122,6 +125,13 @@ Shipped as a single, hardened, distroless image — **just pull and run**.
   exist on the new host, and **proxy trust**, which is cleared when the container
   lands somewhere else so it cannot keep believing a machine no longer in the
   path. Every one of those prints the command that puts it back.
+  On a machine that numbers its users differently, the restore dialogs take a
+  **folder owner for that machine** (`uid:gid`, remembered per node and filled
+  in from the SSH account when there is one), so the rebuilt stack folder, its
+  compose file and its `.env` belong to the person who runs Compose there.
+  A database's dump is restored into **the folder the engine reports it uses**,
+  not the one its image declares, and a Redis snapshot is restored without the
+  transfer marker current Redis refuses to load.
   A restore in flight reports **which service of how many** has landed, finishes
   on the whole stack instead of on its first container, and calls a partial
   failure a failure — the console is told the outcome by the server now, rather

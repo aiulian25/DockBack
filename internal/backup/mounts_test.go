@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 
 	"dockback/internal/dockercli"
 	"dockback/internal/store"
@@ -1229,4 +1230,34 @@ func TestDuplicateMountTargetFinding(t *testing.T) {
 			t.Errorf("one mount described twice is one mount: %+v", man.Findings)
 		}
 	})
+}
+
+// Large and unmeasurable binds that contain app data should be included on a
+// first backup, while a user's saved selection stays authoritative.
+func TestRequiredRecoveryMountKeepsApplicationDataOverSizeDefault(t *testing.T) {
+	image := "ghcr.io/immich-app/immich-server:v2.5.6"
+	for _, dest := range []string{"/data", "/data/library", "/usr/src/app/upload"} {
+		if !requiredRecoveryMount(image, dest) {
+			t.Errorf("Immich destination %q is required for a full restore", dest)
+		}
+	}
+	if requiredRecoveryMount("ghcr.io/immich-app/immich-machine-learning:v2.5.6", "/cache") || requiredRecoveryMount(image, "/database") {
+		t.Fatal("an unrelated destination was treated as Immich upload data")
+	}
+	cands := []MountInfo{{Type: "bind", Destination: "/data", SizeKnown: true, SizeBytes: 6 << 30}}
+	if on, _ := sizeDefaultSelected(cands[0], 5<<30); on {
+		t.Fatal("expected the normal size rule to exclude the test mount")
+	}
+	insp := types.ContainerJSON{Config: &container.Config{Image: image}}
+	e := &Engine{Log: func(string, string, string) {}}
+	chosen := map[string]bool{}
+	e.includeRecoveryMounts(insp, cands, chosen, nil, false, "")
+	if !chosen["/data"] {
+		t.Fatal("an initial backup would omit required Immich data")
+	}
+	chosen = map[string]bool{}
+	e.includeRecoveryMounts(insp, cands, chosen, map[string]bool{"/data": true}, true, "")
+	if chosen["/data"] {
+		t.Fatal("an explicit saved exclusion was overridden")
+	}
 }
