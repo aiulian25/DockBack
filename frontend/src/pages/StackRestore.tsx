@@ -98,6 +98,9 @@ export default function StackRestore() {
   const [err, setErr] = useState("");
   const planSeq = useRef(0);
 
+  const sourceServer = nodes.find((n) => n.id === sourceNodeID);
+  const managerID = sourceServer?.portainer_manager || sourceNodeID;
+  const managerName = nodes.find((n) => n.id === managerID)?.name || managerID;
   const crossHost = targetNode !== sourceNodeID;
   // On another machine the stack's folder, compose file and .env are not there
   // yet, so rebuilding them is the default. It never overwrites what is there.
@@ -221,7 +224,7 @@ export default function StackRestore() {
     const total = plan?.services.length || 0;
     const scope = partial ? `${n} of ${total} service(s)` : `ALL ${n} service(s)`;
     const head = register
-      ? `Create "${project}" in local Portainer from the saved Compose file and variables. Services start before their data is restored. This will restore ${scope} in place.`
+      ? `Create "${project}" on ${targetName} via Portainer on ${managerName} from the saved Compose file and variables. Services start before their data is restored. This will restore ${scope} in place.`
       : recreate
       ? `REVERT STACK UPDATE "${project}" — recreate ${scope} from the planned backups' saved images (rolling a broken upgrade back), in the order shown, on node ${targetName}${crossHost ? " (CROSS-HOST)" : ""}.`
       : `RESTORE STACK "${project}" — recreate and restore ${scope} in the order shown on node ${targetName}${crossHost ? " (CROSS-HOST — recreating the stack there)" : ""}.`;
@@ -370,7 +373,7 @@ export default function StackRestore() {
           <span className="ml-auto text-sm text-on-surface-variant">
             source catalog: <b className="text-on-surface">{nodes.find((n) => n.id === sourceNodeID)?.name || sourceNodeID}</b>
           </span>
-          {sourceNodeID === "local" && plan?.portainer_enabled && <ExportDownloadButton icon={<Download size={15} />} label="Portainer files"
+          {plan?.portainer_enabled && <ExportDownloadButton icon={<Download size={15} />} label="Portainer files"
             request={async (password, code) => {
               const { ticket } = await api.stackExportGrant(sourceNodeID, project, password, code, group);
               return api.stackDownloadURL(sourceNodeID, project, ticket) + "&portainer=1&group=" + encodeURIComponent(group);
@@ -784,7 +787,7 @@ export default function StackRestore() {
             </Card>
           )}
 
-          {sourceNodeID === "local" && plan?.portainer_enabled && (
+          {plan?.portainer_enabled && (
             <Card className="p-4">
               <label className="flex items-start gap-2 text-sm font-medium">
                 <input type="checkbox" className="mt-1" checked={register} onChange={(e) => {
@@ -794,15 +797,15 @@ export default function StackRestore() {
                 }} />
                 Register missing stack in Portainer
               </label>
-              <p className="mt-2 text-xs text-on-surface-variant">Create the stack from its saved YAML and variables, then restore data in place. Existing stacks are left alone.</p>
+              <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Deploy the saved YAML and variables, then restore data in place. Existing stacks are left alone.</p>
               {register && <>
                 <p className="my-2 text-xs text-error">Services can start with empty data before recovery. Isolate any external side effects first.</p>
                 <label className="text-xs">Portainer access token for this run
                   <input type="password" autoComplete="off" value={portainerToken} onChange={(e) => setPortainerToken(e.target.value)}
                     className="mt-1 w-full rounded border border-outline-variant bg-surface-lowest px-3 py-2 text-sm" />
                 </label>
-                <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from Portainer → My account → Access tokens. DockBack does not save it.</p>
-                {registrationConflict && <p className="mt-2 text-xs text-error">Select a complete, verified backup of the entire local stack. Turn off remapping, recreation and host folder reconstruction. Offline-key backups are unsupported.</p>}
+                <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from {managerName} → Portainer → My account → Access tokens. DockBack does not save it.</p>
+                {registrationConflict && <p className="mt-2 text-xs text-error">Select a complete, verified backup of the entire stack on its original server. Turn off remapping, recreation and host folder reconstruction. Offline-key backups are unsupported.</p>}
               </>}
             </Card>
           )}

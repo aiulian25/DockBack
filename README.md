@@ -676,7 +676,7 @@ See `.env.example` for the full list.
 
 ---
 
-## Recover a local Portainer stack
+## Recover a Portainer stack on Docker Standalone
 
 Portainer can keep the original Compose file and saved variables inside its own
 container under `/data/compose/<id>`. To capture them with the service backups,
@@ -692,11 +692,28 @@ services:
       - "host.docker.internal:host-gateway"
 ```
 
-Capture uses the local Docker API. Only registration needs the host gateway and
-a Portainer access token. It connects to HTTPS port 9443, checks the live
-certificate against `/data/certs/cert.pem` in Portainer and verifies the local
-Docker engine ID. If you enforce outbound filtering, allow the gateway hostname
-and its private IP. Use a trusted HTTPS connection to DockBack.
+Use a trusted HTTPS connection to DockBack. Configure each Docker host once.
+
+- **Local server** — Keep the existing local connection. The local Portainer
+  API must be reachable at `host.docker.internal:9443` for registration and
+  for agents managed here. Allow that gateway in any outbound policy.
+- **Remote Portainer server** — In **Servers → Connect New Node**, choose
+  **SSH**, enter `ssh://user@host:22` and leave **Portainer server** set to
+  **This host (auto-detect)**. The SSH account needs Docker socket access
+  and stream-local forwarding. The manager also needs local TCP forwarding
+  to its own `127.0.0.1:9443`. Verify the SSH host fingerprint.
+- **Standard Portainer Agent** — Add the manager first. Connect over SSH to
+  the Docker host running the agent. Select its manager and enter a token
+  from that manager with access to environments, Docker info and stacks.
+  **Test Connection** and **Save** match the SSH engine ID to a single
+  accessible agent. The same environment number can exist on other managers.
+
+Direct captures read files through Docker. For agents, DockBack encrypts the
+backup token with the SSH credentials and verifies the engine, environment,
+stack ID, project name and path before reading the manager's files. Verify
+the manager and re-enter the token after a certificate change. HTTPS uses
+the certificate from `/data/certs/cert.pem` in the manager container.
+Remote Docker data uses SSH even when Portainer manages the agent.
 
 1. Take an app-consistent stack backup. Check the service logs for the original
    Compose file and any saved `stack.env`. **Restore stack → Portainer files**
@@ -706,14 +723,15 @@ and its private IP. Use a trusted HTTPS connection to DockBack.
    bind paths. **Services start before their data is restored.** Isolate any
    service that sends messages or changes external systems on startup.
 3. Select a complete verified recovery point. Choose **Register missing stack in
-   Portainer**, enter a Portainer access token with deployment rights, and choose
+   Portainer**, enter a separate deployment token from the displayed manager, and choose
    **Register and restore**. Confirm your DockBack credentials. The token is used
    for this request only. Revoke it in Portainer when finished.
 4. Check the application and take another backup. If a deployment times out or a
    data restore fails, inspect Portainer before retrying. A registered stack can
    remain. For a healthy deployment, retry the same point with registration off.
 
-Registration supports one local Docker Standalone socket endpoint, one
+Registration targets the original Docker Standalone host through its own
+socket environment or its linked standard agent. It supports one
 self-contained Compose file, one container per service and simple single-line
 `NAME=value` variables. Preserve Git sources, registry credentials, external
 secrets and Portainer access policies separately. A new stack gets a new ID.

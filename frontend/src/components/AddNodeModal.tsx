@@ -83,8 +83,11 @@ function ComposeSnippet() {
 }
 
 export default function AddNodeModal({
-  open, onClose, onAdded, edit,
-}: { open: boolean; onClose: () => void; onAdded: () => void; edit?: Node | null }) {
+  open, onClose, onAdded, edit, nodes,
+}: { open: boolean; onClose: () => void; onAdded: () => void; edit?: Node | null; nodes: Node[] }) {
+  const [manager, setManager] = useState("");
+  const [agentToken, setAgentToken] = useState("");
+  const managers = nodes.filter((n) => n.id !== edit?.id && (n.id === "local" || n.transport === "ssh") && !n.portainer_manager);
   const [name, setName] = useState("");
   const [cluster, setCluster] = useState("default");
   const [transport, setTransport] = useState("tcp-proxy");
@@ -100,6 +103,7 @@ export default function AddNodeModal({
   // node's actual auth method (ssh_auth) so a password node edits as a password node.
   useEffect(() => {
     if (!open) return;
+    setManager(edit?.portainer_manager || ""); setAgentToken("");
     setTest(null); setSecret(""); setPassphrase(""); setPassword("");
     if (edit) {
       setName(edit.name); setCluster(edit.cluster || "default");
@@ -117,14 +121,14 @@ export default function AddNodeModal({
   const switchingTransport = !!edit && transport !== edit.transport;
   const credEdit = !!edit && !switchingTransport; // editing the SAME transport → keep-stored applies
   const changeTransport = (t: string) => {
-    setTransport(t); setSecret(""); setPassphrase(""); setPassword(""); setSshAuth("key"); setTest(null);
+    setManager(""); setAgentToken(""); setTransport(t); setSecret(""); setPassphrase(""); setPassword(""); setSshAuth("key"); setTest(null);
   };
 
   // Credential fields for the chosen transport/auth method. SSH sends auth_method +
   // only the relevant field; a blank field on edit keeps the stored value.
   const creds = () =>
     transport === "ssh"
-      ? { auth_method: sshAuth, ...(sshAuth === "key" ? { secret, passphrase } : { password }) }
+      ? { portainer_manager: manager, ...(manager && agentToken ? { portainer_agent_token: agentToken.trim() } : {}), auth_method: sshAuth, ...(sshAuth === "key" ? { secret, passphrase } : { password }) }
       : { secret };
 
   const doTest = async () => {
@@ -181,7 +185,7 @@ export default function AddNodeModal({
         </div>
         <div>
           <Label>Address (DOCKER_HOST)</Label>
-          <Input value={address} onChange={(e) => setAddress(e.target.value)} placeholder={placeholder} />
+          <Input value={address} onChange={(e) => { setAddress(e.target.value); setTest(null); }} placeholder={placeholder} />
           {transport === "ssh" && (
             <p className="mt-1 text-xs text-on-surface-variant">
               Include the SSH port if it isn't 22 — e.g. <span className="font-mono">ssh://user@host:2222</span>
@@ -189,6 +193,22 @@ export default function AddNodeModal({
           )}
           {(transport === "tcp-proxy" || transport === "local-proxy") && <ComposeSnippet />}
         </div>
+        {transport === "ssh" && (
+          <div className="space-y-2">
+            <Label>Portainer server</Label>
+            <Select value={manager} onChange={(e) => { setManager(e.target.value); setAgentToken(""); setTest(null); }}>
+              <option value="">This host (auto-detect)</option>
+              {manager && !managers.some((m) => m.id === manager) && <option value={manager}>Unavailable manager — choose another</option>}
+              {managers.map((m) => <option key={m.id} value={m.id}>{m.name} — manages this agent</option>)}
+            </Select>
+            {manager ? <>
+              <Label>Portainer access token for agent backups</Label>
+              <Input type="password" autoComplete="off" value={agentToken} onChange={(e) => { setAgentToken(e.target.value); setTest(null); }}
+                placeholder={manager === edit?.portainer_manager && address === edit.address ? "Leave blank to keep the saved token" : "From the selected Portainer server"} />
+              <p className="text-xs text-on-surface-variant">Use a token that can view this environment, Docker info and its stacks. Saved encrypted for scheduled backups. Test Connection matches the agent to the SSH engine automatically.</p>
+            </> : <p className="text-xs text-on-surface-variant">Leave this selected for a standalone Portainer server. If this host runs an agent, choose the Portainer server that manages it.</p>}
+          </div>
+        )}
         {transport === "mtls" && (
           <div>
             <Label>TLS bundle: CA --- CERT --- KEY</Label>

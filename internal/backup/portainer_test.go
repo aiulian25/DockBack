@@ -6,11 +6,12 @@ import (
 	"testing"
 )
 
-func TestPortainerLocalOnly(t *testing.T) {
+func TestPortainerProjectRoots(t *testing.T) {
 	for _, tc := range []struct{ node, setting, dir, want string }{
 		{"local", "auto", "/data/compose/8", "/data/compose/8"},
 		{"local", "portainer", "/data/compose/8/nested", "/data/compose/8"},
-		{"remote", "auto", "/data/compose/8", ""},
+		{"remote", "auto", "/data/compose/8", "/data/compose/8"},
+		{"", "auto", "/data/compose/8", ""},
 		{"local", "", "/data/compose/8", ""},
 		{"local", "auto", "/data/compose/eight", ""},
 		{"local", "auto", "/data/compose/8/../9", ""},

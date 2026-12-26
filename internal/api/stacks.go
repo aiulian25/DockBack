@@ -877,8 +877,15 @@ func (s *Server) stackServiceBackupOptions(nodeID, containerID, name string, des
 	return opts
 }
 
-func portainerEnabled(nodeID string) bool {
-	return nodeID == "local" && os.Getenv("DOCKBACK_PORTAINER_CONTAINER") != ""
+func (s *Server) portainerEnabled(nodeID string) bool {
+	if os.Getenv("DOCKBACK_PORTAINER_CONTAINER") == "" {
+		return false
+	}
+	if nodeID == "local" {
+		return true
+	}
+	n, err := s.store.GetNode(nodeID)
+	return err == nil && n.Transport == dockercli.TransportSSH
 }
 
 // handleRestoreStack rebuilds an entire compose project in dependency order.
@@ -1105,8 +1112,8 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	protected := s.protectedRestoreMembers(targetID, memberNames)
 	portainerToken := ""
 	if body.PortainerToken != nil {
-		if !portainerEnabled(sourceID) {
-			errJSON(w, http.StatusBadRequest, "Local Portainer integration is disabled.")
+		if !s.portainerEnabled(sourceID) {
+			errJSON(w, http.StatusBadRequest, "Portainer integration requires a local or SSH server.")
 			return
 		}
 		portainerToken = strings.TrimSpace(*body.PortainerToken)
@@ -1114,8 +1121,8 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 			errJSON(w, http.StatusBadRequest, "Enter a Portainer access token for this restore.")
 			return
 		}
-		if targetID != "local" || len(selectedServices) > 0 || len(missing) > 0 || filesOnly || recreate || reconstructHost || remapFrom != "" || remapFromPath != "" || remapFromDomain != "" || privateKey != "" {
-			errJSON(w, http.StatusBadRequest, "Portainer registration requires the full local stack, without remapping, offline keys or recreation.")
+		if targetID != sourceID || len(selectedServices) > 0 || len(missing) > 0 || filesOnly || recreate || reconstructHost || remapFrom != "" || remapFromPath != "" || remapFromDomain != "" || privateKey != "" {
+			errJSON(w, http.StatusBadRequest, "Portainer registration requires the full stack on its original server, without remapping, offline keys or recreation.")
 			return
 		}
 	}
@@ -1474,7 +1481,7 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 		// F216: members the restore CANNOT bring back, from the cached inventory —
 		// so the dialog shows the gap whether or not the source node answers.
 		"missing_members":   s.stackMissingMembers(id, project),
-		"portainer_enabled": portainerEnabled(id),
+		"portainer_enabled": s.portainerEnabled(id),
 	}
 	// #37: what this restore will write, and what the destination filesystem has
 	// left — reported before the operator commits, not after the bytes land.

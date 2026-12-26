@@ -3681,9 +3681,12 @@ func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client,
 	}
 	envLabel := insp.Config.Labels["com.docker.compose.project.environment_file"]
 	setting := os.Getenv("DOCKBACK_PORTAINER_CONTAINER")
+	if _, _, ok := e.Reg.PortainerNode(nodeID); !ok {
+		setting = ""
+	}
 	if root := portainerRoot(nodeID, setting, insp.Config.Labels[composeWorkingDirLabel]); root != "" {
 		var err error
-		readHostFile, envLabel, err = e.portainerReader(ctx, cli, id, setting, root, insp)
+		readHostFile, envLabel, err = e.portainerReader(ctx, cli, id, nodeID, setting, root, insp)
 		if err != nil {
 			e.logf(id, "WARN", "Portainer originals unavailable: %v", err)
 			return false, false

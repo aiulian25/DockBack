@@ -355,11 +355,11 @@ describe("StackRestore submits what the operator reviewed", () => {
   });
 });
 
-describe("Local Portainer registration", () => {
-  it("sends the token only in the body and keeps it through reauthentication", async () => {
+describe("Portainer registration", () => {
+  it.each(["local", NODE])("keeps the token in the request body through reauthentication on %s", async (node) => {
     restoreReplies = [STEP_UP_REPLY()];
     portainerEnabled = true;
-    await openPage("local");
+    await openPage(node);
     const box = [...holder.querySelectorAll("label")].find((l) => l.textContent?.includes("Register missing stack in Portainer"))?.querySelector("input");
     if (!box) throw new Error("missing registration option");
     await clickAndSettle(box);
@@ -391,8 +391,7 @@ describe("Local Portainer registration", () => {
     expect(holder.textContent).not.toContain("Portainer files");
   });
 
-  it("does not offer local Portainer registration on another node", async () => {
-    portainerEnabled = true;
+  it("hides registration when the remote node does not support it", async () => {
     await openPage();
     expect(holder.textContent).not.toContain("Register missing stack in Portainer");
   });

@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -22,22 +24,31 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// The operator supplies only a one-run key. Neither the browser nor a backup
-// may choose a destination for it. Authenticate Portainer's self-signed leaf
-// against the certificate on the same Docker engine used to restore data.
+// Trust the certificate retrieved from the manager's Docker engine. The
+// registration token is supplied per restore. Scheduled agent captures use
+// a separate credential pinned to the manager certificate at enrollment.
 type portainerAPI struct {
-	client *http.Client
-	key    string
+	client      *http.Client
+	key         string
+	certificate string
 }
 
-func newPortainerAPI(ctx context.Context, cli *client.Client, token string) (*portainerAPI, error) {
+func (e *Engine) newPortainerAPI(ctx context.Context, manager, token, pin string) (*portainerAPI, error) {
+	owner, link, ok := e.Reg.PortainerNode(manager)
+	if !ok || link != nil || owner != manager {
+		return nil, errors.New("select a Portainer server on the main node or a direct SSH node")
+	}
+	cli, err := e.Reg.Get(manager)
+	if err != nil {
+		return nil, err
+	}
 	id, err := portainerID(ctx, cli, os.Getenv("DOCKBACK_PORTAINER_CONTAINER"))
 	if err != nil {
 		return nil, err
 	}
 	rc, _, err := cli.CopyFromContainer(ctx, id, "/data/certs/cert.pem")
 	if err != nil {
-		return nil, errors.New("could not read the local Portainer HTTPS certificate")
+		return nil, errors.New("could not read the selected Portainer HTTPS certificate")
 	}
 	defer rc.Close()
 	data, err := portainerBytes(rc, "cert.pem", 65536)
@@ -50,9 +61,17 @@ func newPortainerAPI(ctx context.Context, cli *client.Client, token string) (*po
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return nil, errors.New("invalid local Portainer certificate")
+		return nil, errors.New("invalid Portainer certificate")
 	}
-	transport := &http.Transport{DialContext: egress.GuardDialDefault(nil), TLSClientConfig: &tls.Config{
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256(cert.Raw))
+	if pin != "" && fingerprint != pin {
+		return nil, errors.New("Portainer manager certificate changed. Verify the manager and re-enter its token")
+	}
+	dial := egress.GuardDialDefault(nil)
+	if manager != "local" {
+		dial = func(ctx context.Context, _, _ string) (net.Conn, error) { return e.Reg.DialPortainer(ctx, manager) }
+	}
+	transport := &http.Transport{DialContext: dial, TLSClientConfig: &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		// Portainer's generated certificate has no DNS name. Require an exact,
 		// in-date leaf match instead of a CA chain and hostname for this connection.
@@ -65,7 +84,7 @@ func newPortainerAPI(ctx context.Context, cli *client.Client, token string) (*po
 			return nil
 		},
 	}}
-	return &portainerAPI{client: &http.Client{Transport: transport, Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, key: token}, nil
+	return &portainerAPI{client: &http.Client{Transport: transport, Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, key: token, certificate: fingerprint}, nil
 }
 
 func (p *portainerAPI) call(ctx context.Context, route string, input, output any) error {
@@ -90,7 +109,7 @@ func (p *portainerAPI) call(ctx context.Context, route string, input, output any
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("cannot reach or authenticate the local Portainer HTTPS server on port 9443")
+		return errors.New("cannot reach or authenticate the selected Portainer HTTPS server on port 9443")
 	}
 	defer resp.Body.Close()
 	// Portainer errors can echo Compose contents. Never forward a response body to logs.
@@ -194,8 +213,12 @@ func (p *portainerAPI) localEndpoint(ctx context.Context, engineID string) (int,
 	return eid, nil
 }
 
-func (e *Engine) registerPortainer(ctx context.Context, project string, members map[string]*stackService, opts StackRestoreOptions) error {
-	cli, err := e.Reg.Get("local")
+func (e *Engine) registerPortainer(ctx context.Context, nodeID, project string, members map[string]*stackService, opts StackRestoreOptions) error {
+	manager, link, ok := e.Reg.PortainerNode(nodeID)
+	if !ok {
+		return errors.New("Portainer restore requires local Docker or SSH")
+	}
+	cli, err := e.Reg.Get(nodeID)
 	if err != nil {
 		return err
 	}
@@ -203,12 +226,16 @@ func (e *Engine) registerPortainer(ctx context.Context, project string, members 
 	if err != nil {
 		return err
 	}
-	p, err := newPortainerAPI(ctx, cli, opts.PortainerToken)
+	pin := ""
+	if link != nil {
+		pin = link.Certificate
+	}
+	p, err := e.newPortainerAPI(ctx, manager, opts.PortainerToken, pin)
 	if err != nil {
 		return err
 	}
 	defer p.client.CloseIdleConnections()
-	endpoint, err := p.localEndpoint(ctx, info.ID)
+	endpoint, err := p.boundEndpoint(ctx, link, info.ID)
 	if err != nil {
 		return err
 	}
@@ -223,8 +250,8 @@ func (e *Engine) registerPortainer(ctx context.Context, project string, members 
 	}
 	var plan []StackPlanEntry
 	for _, m := range members {
-		if m.backup.Verified != "verified" || m.man.HasUncoveredSkip() || m.man.Stack != project || m.man.NodeID != "local" {
-			return errors.New("registration requires complete, verified local backups for all services")
+		if m.backup.Verified != "verified" || m.man.HasUncoveredSkip() || m.man.Stack != project || m.man.NodeID != nodeID || m.backup.NodeID != nodeID {
+			return errors.New("registration requires complete, verified backups from this node for all services")
 		}
 		plan = append(plan, StackPlanEntry{BackupID: m.backup.ID})
 	}
@@ -252,7 +279,7 @@ func (e *Engine) registerPortainer(ctx context.Context, project string, members 
 			}
 		}
 	}
-	e.logf("stack:"+project, "INFO", "Creating missing stack in Portainer on local endpoint %d", endpoint)
+	e.logf("stack:"+project, "INFO", "Creating missing stack in Portainer on manager %s endpoint %d", manager, endpoint)
 	var st portainerStack
 	if err = p.call(ctx, fmt.Sprintf("stacks/create/standalone/string?endpointId=%d", endpoint), payload, &st); err != nil {
 		return fmt.Errorf("%w. Check Portainer before retrying. No data restore started", err)

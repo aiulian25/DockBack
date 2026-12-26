@@ -543,10 +543,10 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 	defer releaseMembers()
 	registered := sopts.PortainerToken != ""
 	if registered {
-		if sourceNodeID != "local" || targetNodeID != "local" || sopts.FilesOnly || sopts.Recreate || len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0 {
-			return fmt.Errorf("Portainer registration requires a complete local stack restore in place")
+		if sourceNodeID != targetNodeID || sourceNodeID == "" || sopts.FilesOnly || sopts.Recreate || len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0 {
+			return fmt.Errorf("Portainer registration requires a complete same-node stack restore in place")
 		}
-		if err := e.registerPortainer(ctx, project, byService, sopts); err != nil {
+		if err := e.registerPortainer(ctx, sourceNodeID, project, byService, sopts); err != nil {
 			return err
 		}
 		sopts.PortainerToken = ""

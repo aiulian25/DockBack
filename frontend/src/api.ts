@@ -144,6 +144,7 @@ export interface ContainerDetailResp {
   restore_ownership?: string; run_as?: string;
 }
 export interface Node {
+  portainer_manager?: string; portainer_endpoint?: number;
   id: string; name: string; cluster: string; transport: string; address: string;
   status: string; last_seen: number; created_at: number;
   summary?: NodeSummary; reachable: boolean; error?: string;
@@ -153,7 +154,7 @@ export interface Node {
 }
 // Credential fields accepted by add/update/test-node. auth_method selects the SSH
 // credential ("key" | "password"); a blank field on edit keeps the stored value.
-type NodeCreds = { secret?: string; passphrase?: string; password?: string; auth_method?: string };
+type NodeCreds = { portainer_agent_token?: string; secret?: string; passphrase?: string; password?: string; auth_method?: string };
 export interface Mount { type: string; name: string; source: string; destination: string; rw: boolean; }
 export interface Container {
   id: string; name: string; image: string; image_id: string; state: string;

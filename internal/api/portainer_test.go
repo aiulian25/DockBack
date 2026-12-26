@@ -42,3 +42,15 @@ func TestPortainerExportTicketScope(t *testing.T) {
 		seen[purpose] = true
 	}
 }
+
+func TestPortainerAgentSecret(t *testing.T) {
+	plain := []byte(`{"password":"placeholder","agent":{"Manager":"local","Token":"test-token"}}`)
+	if agentSealed("ssh", plain, plain) {
+		t.Error("accepted plaintext agent token")
+	}
+	key := make([]byte, 32)
+	enc := SealNodeSecret(plain, key)
+	if !agentSealed("ssh", plain, enc) || strings.Contains(string(enc), "test-token") || string(OpenNodeSecret(enc, key)) != string(plain) {
+		t.Fatal("failed to encrypt and recover agent credential")
+	}
+}

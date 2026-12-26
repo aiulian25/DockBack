@@ -22,10 +22,10 @@ import (
 var portainerProject = regexp.MustCompile("^/data/compose/[1-9][0-9]*(/|$)")
 
 // Portainer's project paths belong to the Portainer container, not to the
-// Docker host. Only opt in on the local endpoint. Never derive the container
+// Docker host. The registry decides node eligibility. Never derive the container
 // to read from an application's labels.
 func portainerRoot(nodeID, setting, dir string) string {
-	if setting == "" || nodeID != "local" || path.Clean(dir) != dir || dockercli.ValidateFetchPath(dir) != nil {
+	if setting == "" || nodeID == "" || path.Clean(dir) != dir || dockercli.ValidateFetchPath(dir) != nil {
 		return ""
 	}
 	return strings.TrimSuffix(portainerProject.FindString(dir), "/")
@@ -114,7 +114,21 @@ func readPortainerFile(ctx context.Context, cli *client.Client, id, root, file s
 	return portainerBytes(rc, path.Base(file), limit)
 }
 
-func (e *Engine) portainerReader(ctx context.Context, cli *client.Client, id, setting, root string, insp types.ContainerJSON) (hostFileReader, string, error) {
+func (e *Engine) portainerReader(ctx context.Context, cli *client.Client, id, nodeID, setting, root string, insp types.ContainerJSON) (hostFileReader, string, error) {
+	manager, link, ok := e.Reg.PortainerNode(nodeID)
+	if !ok {
+		return nil, "", errors.New("Portainer requires a local or SSH node")
+	}
+	if link != nil {
+		if err := e.verifyAgentStack(ctx, cli, link, root, insp.Config.Labels["com.docker.compose.project"]); err != nil {
+			return nil, "", err
+		}
+		var err error
+		cli, err = e.Reg.Get(manager)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	cid, err := portainerID(ctx, cli, setting)
 	if err != nil {
 		return nil, "", err

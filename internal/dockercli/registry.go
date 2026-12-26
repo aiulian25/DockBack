@@ -428,6 +428,7 @@ func (r *Registry) build(spec NodeConn) (*client.Client, *sshTunnel, error) {
 // password. Key auth is preferred; password auth is the fallback for hosts that
 // don't use keys. Both may be present (tried key-first).
 type SSHCreds struct {
+	Agent      *AgentLink
 	Key        []byte
 	Passphrase string
 	Password   string
@@ -437,14 +438,15 @@ type SSHCreds struct {
 // "password"}). A bare PEM (legacy) is treated as a key with no passphrase.
 func ParseSSHCreds(b []byte) SSHCreds {
 	var s struct {
-		Key        string `json:"key"`
-		Passphrase string `json:"passphrase"`
-		Password   string `json:"password"`
+		Agent      *AgentLink `json:"agent"`
+		Key        string     `json:"key"`
+		Passphrase string     `json:"passphrase"`
+		Password   string     `json:"password"`
 	}
 	// A valid JSON object is our own format (a raw PEM is never valid JSON), so trust
 	// it even when empty — that's an unset credential, not a raw key of "{}".
 	if json.Unmarshal(b, &s) == nil {
-		return SSHCreds{Key: []byte(s.Key), Passphrase: s.Passphrase, Password: s.Password}
+		return SSHCreds{Agent: s.Agent, Key: []byte(s.Key), Passphrase: s.Passphrase, Password: s.Password}
 	}
 	return SSHCreds{Key: b} // legacy: raw PEM, no passphrase
 }
