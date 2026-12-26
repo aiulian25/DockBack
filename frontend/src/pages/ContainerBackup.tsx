@@ -457,7 +457,7 @@ export default function ContainerBackup() {
       // full-cluster dump so today's behavior is unchanged.
       const dbSel = c?.is_database && dbList && dbList.length > 0 && selDbs.size < dbList.length
         ? Array.from(selDbs) : undefined;
-      const res = await api.createBackup(id, cid, false, compression, Array.from(selDests), useExport, mounts ? Array.from(selMounts) : undefined, saveImage, pauseMode, dbSel, { enabled: incremental, full_every: incFullEvery });
+      const res = await api.createBackup(id, cid, false, compression, Array.from(selDests), useExport, mounts?.some((m) => m.selected !== selMounts.has(m.destination)) ? Array.from(selMounts) : undefined, saveImage, pauseMode, dbSel, { enabled: incremental, full_every: incFullEvery });
       if (res.status === "already_running" || res.status === "already_queued") {
         // Server coalesced a duplicate click onto the pending run — nothing new
         // started. Track that run so the button reflects it.

@@ -3550,6 +3550,14 @@ func (s *Store) SetSetting(key, value string) error {
 // makes sense together — a retention policy, a schedule and the baseline it is
 // measured from — must not be left half-applied by a crash between two writes.
 func (s *Store) SetSettings(values map[string]string) error {
+	return s.SetSettingsIf(nil, values)
+}
+
+var ErrSettingsChanged = errors.New("settings changed since review")
+
+// SetSettingsIf compares and writes the batch inside the same transaction.
+// An absent key matches the empty string, as in GetSetting(key, "").
+func (s *Store) SetSettingsIf(expected, values map[string]string) error {
 	if len(values) == 0 {
 		return nil
 	}
@@ -3558,6 +3566,15 @@ func (s *Store) SetSettings(values map[string]string) error {
 		return err
 	}
 	defer tx.Rollback()
+	for key, want := range expected {
+		var got string
+		if err := tx.QueryRow("SELECT value FROM settings WHERE key=?", key).Scan(&got); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if got != want {
+			return ErrSettingsChanged
+		}
+	}
 	stmt, err := tx.Prepare(`INSERT INTO settings(key,value) VALUES(?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
 	if err != nil {
@@ -3802,4 +3819,16 @@ func (s *Store) GetSidecarPin(nodeID string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// LastMountBackup reads only the latest attempt for this container, without
+// loading credentials, location details or historical manifests into the API.
+func (s *Store) LastMountBackup(node, name string) (*Backup, error) {
+	var b Backup
+	err := s.db.QueryRow(`SELECT status,verified,created_at,manifest_json FROM backups
+ WHERE node_id=? AND target_name=? ORDER BY created_at DESC,id DESC LIMIT 1`, node, name).Scan(&b.Status, &b.Verified, &b.CreatedAt, &b.ManifestJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &b, err
 }

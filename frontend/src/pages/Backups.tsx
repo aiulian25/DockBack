@@ -12,7 +12,7 @@ import {
   Wifi, WifiOff, ChevronLeft, ChevronRight, Link2, Network, Loader2,
   CheckCircle2, AlertTriangle, Layers, KeyRound, Search, Lock, Play, Clock, Pin, Tag, ChevronDown, FolderOpen, FileText, Info, FlaskConical, Timer,
 } from "lucide-react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { baseDirProblem } from "../lib/absoluteBase";
 import { followRun, subscribeLines } from "../lib/logStream";
 import { newExecutionId } from "../lib/runDone";
@@ -395,7 +395,10 @@ export default function Backups() {
 
   return (
     <div>
-      <h1 className="text-2xl font-bold">Backups</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-2xl font-bold">Backups</h1>
+        <Link className="flex items-center gap-2 rounded border border-outline-variant px-3 py-2 text-sm hover:text-primary" to="/backups/mounts"><FolderOpen size={16} /> Review mounts</Link>
+      </div>
       <p className="mb-6 mt-1 text-on-surface-variant">{ALWAYS_ON_VERIFICATION_SUMMARY}</p>
 
       {/* F100: a restore outlives the page that started it. Without this, reloading

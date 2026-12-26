@@ -666,6 +666,26 @@ existing series, so anything already summing them keeps working and gains a free
 
 ---
 
+## Choose mounts for future backups
+
+Open **Backups → Review mounts**, select a server and search by container,
+stack or path. **Skipped last run** filters the latest recorded attempt per
+container. A matching source and destination in the manifest show what that
+run included or skipped. Shared paths are grouped on the selected server.
+They can have different choices in different containers.
+
+Choose **Include**, **Exclude** or **Automatic** per mount. Automatic lets
+the engine evaluate that path again on each run. **Remembered** means an
+earlier selection or an automatic first run saved a decision. A group change
+applies only to visible, editable rows. Docker labels can lock a selection.
+
+Choose **Review changes** to see every pending change across filters, then
+**Save**. Saving updates future backups without starting a run or enrolling
+containers in a schedule. Recheck choices when changing a source at the same
+container name and destination. Required volume sets, database dumps and
+shared copies still follow the engine's consistency rules. Verify recovery
+before relying on a backup that omits data.
+
 ## Configuration (environment)
 
 | Variable | Default | Notes |

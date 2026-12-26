@@ -1434,7 +1434,9 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	mux.Handle("GET /api/nodes/{id}/containers/{cid}/databases", s.auth(http.HandlerFunc(s.handleListDatabases)))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/hooks", s.auth(s.csrf(http.HandlerFunc(s.handleSetContainerHooks))))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/pause-mode", s.auth(s.csrf(http.HandlerFunc(s.handleSetPauseMode))))
-	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/backup-options", s.auth(s.csrf(http.HandlerFunc(s.handleSetBackupOptions))))   // F80 stack panel inline edits
+	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/backup-options", s.auth(s.csrf(http.HandlerFunc(s.handleSetBackupOptions)))) // F80 stack panel inline edits
+	mux.Handle("GET /api/nodes/{id}/mount-review", s.auth(http.HandlerFunc(s.handleMountReview)))
+	mux.Handle("PUT /api/nodes/{id}/mount-review", s.auth(s.csrf(http.HandlerFunc(s.handleMountReview))))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/mount-selection", s.auth(s.csrf(http.HandlerFunc(s.handleSetMountSelection)))) // F115 stack panel mount picker
 	mux.Handle("POST /api/nodes/{id}/containers/{cid}/protect", s.auth(s.csrf(http.HandlerFunc(s.handleProtectContainer))))
 	mux.Handle("PUT /api/nodes/{id}/containers/{cid}/export-profile", s.auth(s.csrf(http.HandlerFunc(s.handleSetExportProfile))))

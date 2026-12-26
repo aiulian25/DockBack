@@ -317,6 +317,17 @@ export interface Backup {
 // One persisted line of a run's log (F8).
 export interface RunLogLine { seq: number; ts: number; level: string; msg: string; }
 export interface RegenerablePath { path: string; label: string; cost: string; }
+export type MountChoice = "auto" | "include" | "exclude";
+export interface ReviewMount {
+  type: "volume" | "bind"; name: string; source: string; destination: string; rw: boolean;
+  choice: MountChoice; remembered: boolean; result: "included" | "skipped" | "failed" | "unknown";
+}
+export interface ReviewContainer {
+  id: string; name: string; state: string; stack: string; revision: string;
+  locked: boolean; last: number; mounts: ReviewMount[];
+}
+export interface MountChange { id: string; revision: string; choices: Record<string, MountChoice> }
+
 export interface MountInfo {
   destination: string; source: string; type: string; name?: string; driver?: string;
   rw: boolean; size_bytes: number; size_known: boolean; selected: boolean; reason?: string;
@@ -1256,6 +1267,9 @@ export const api = {
   // F115: store a container's mount selection WITHOUT running a backup, so the
   // stack panel's picker writes the same setting the container page writes.
   // `mounts: null` clears the selection back to the size-based default.
+  mountReview: (id: string) => req<ReviewContainer[]>("GET", `/api/nodes/${encodeURIComponent(id)}/mount-review`),
+  saveMountReview: (id: string, changes: MountChange[]) =>
+    req<{ saved: number }>("PUT", `/api/nodes/${encodeURIComponent(id)}/mount-review`, { changes }),
   setMountSelection: (id: string, cid: string, mounts: string[] | null) =>
     req<{ mounts: string[]; total: number }>("PUT", `/api/nodes/${id}/containers/${cid}/mount-selection`, { mounts }),
   // F82: read-only pre-restore plan — the exact per-service backups and order the
