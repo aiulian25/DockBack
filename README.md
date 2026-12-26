@@ -776,8 +776,7 @@ For this transport, remote Docker data uses SSH even when Portainer manages the 
    downloads a decrypted ZIP for inspection. Protect it like a password.
 2. If the stack still exists, use the regular in-place restore. For a deleted
    stack, check the saved definition, image availability, external networks and
-   bind paths. **Services start before their data is restored.** Isolate any
-   service that sends messages or changes external systems on startup.
+   bind paths. Review the recovery order and access options below.
 3. Select a complete verified recovery point. Choose **Register missing stack in
    Portainer**. API nodes use their saved manager credential. For local socket
    or SSH nodes, enter a separate deployment token for this restore only.
@@ -791,7 +790,49 @@ Registration targets the original Docker Standalone host through its own
 socket environment or its linked standard agent. It supports one
 self-contained Compose file, one container per service and simple single-line
 `NAME=value` variables. Preserve Git sources, registry credentials, external
-secrets and Portainer access policies separately. A new stack gets a new ID.
+secrets and Portainer accounts separately. A new stack gets a new ID.
+### Recovery before application startup
+
+Leave **Deploy first for unsupported layouts** unchecked. DockBack compares
+the backed-up container mounts with the saved Compose file and checks the
+reviewed backup IDs. It takes local safety copies of existing data, restores
+application files through stopped containers and imports standalone database
+dumps in temporary containers with networking disabled. Portainer deploys the
+application only after those steps succeed. Monitor **Logs** for the results.
+
+This path supports project-owned local named volumes and individually
+captured application directories with absolute host paths. Standalone database
+imports require a single named data volume. The original image must be
+available locally, bundled or retrievable by digest. A shared volume, an
+active consumer, overlapping binds, relative paths, file binds, external volume
+drivers, missing mount data or an unsupported layout can block deployment.
+If the original application is still there, use the ordinary in-place restore.
+
+Treat recovery as a maintenance window. Stop unrelated writers and check
+external dependencies before starting. A failure can leave restored volumes,
+directories or a deployed stack. Check **Logs** and Portainer before retrying.
+Rollback of staged data is manual. Use the logged safety copies and keep the
+original recovery point. **Deploy first for unsupported layouts** explicitly
+permits services to start with empty data. Isolate external effects before
+choosing it. DockBack never switches to this mode on its own.
+
+### Recovering Portainer access and Git automation
+
+Take a new backup through a Portainer API node or an authenticated SSH agent
+connection with permission to read stack access, users and teams. After
+selecting the original Git source when applicable, review **Restore Portainer
+access**. This optional checkbox can reopen access, resume automatic updates
+and reactivate a saved webhook. The secret is stored inside the encrypted
+backup. The readable catalog only describes the access scope and automation.
+Recovery checks the saved user and team IDs and names on the original manager.
+A missing or renamed identity blocks that operation before deployment.
+
+The option requires matching settings on every member and recovery before
+startup. If absent or left unchecked, review permissions and automation
+manually in Portainer. Polling intervals stay with the Git source. Check them
+after replacing a source. Preserve Portainer itself, its accounts, source
+credentials and external secrets independently.
+
 ### Restoring a Portainer Git stack
 
 In **Backups**, open a saved member and choose **Restore stack**. Confirm the
@@ -811,16 +852,15 @@ without embedded credentials or query parameters. Prefer HTTPS.
 
 Portainer checks out the current reference. The recorded commit is for
 comparison only. DockBack checks the Compose file against the archive before
-creation and checks the deployed file, source, reference, path and variables
-before restoring data. A mismatch during deployment can leave a running
+restoring data and rechecks the Git preview before deployment. It verifies
+the deployed file, source, reference, path and variables after creation. A mismatch during deployment can leave a running
 stack. Inspect the restore log and Portainer before retrying. To use the
 saved YAML on its own, clear **Keep stack linked to Git**. That creates an
 editable stack without a repository connection.
 
 Keep the DockBack encryption key outside the Docker host. Keep a separate
 copy of the repository, related files, build contexts and credentials. Changes outside the Compose file and changes to image tags can
-affect the recovered application. Recreate access rules, automatic updates
-and webhooks in Portainer and update any callers that use the old stack ID.
+affect the recovered application. Update any callers that use the old stack ID.
 
 Leave `DOCKBACK_PORTAINER_CONTAINER` unset to disable capture on socket and SSH nodes. Explicit Portainer API connections are independent of that setting.
 

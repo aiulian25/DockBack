@@ -65,7 +65,7 @@ async function serveFakeApi(path: string, init?: RequestInit): Promise<Response>
   if (url.pathname.endsWith("/portainer/git-sources")) return reply(200, [{ id: 4, type: "git", url: git.url }]);
   if (url.pathname.endsWith("/restore-plan")) return reply(200, {
     ...TWO_SERVICE_PLAN, portainer_enabled: portainerEnabled,
-    services: TWO_SERVICE_PLAN.services.map(s => ({ ...s, portainer_file: git.file, portainer_git: hasGit ? git : undefined })),
+    services: TWO_SERVICE_PLAN.services.map(s => ({ ...s, portainer_file: git.file, portainer_settings: hasGit ? { access: "administrators only", updates: true, webhook: true } : undefined, portainer_git: hasGit ? git : undefined })),
   });
   if (url.pathname.endsWith("/restore-defaults")) return reply(200, {});
   if (url.pathname.endsWith("/groups")) return reply(200, []);
@@ -366,6 +366,37 @@ describe("StackRestore submits what the operator reviewed", () => {
 
 describe("Portainer registration", () => {
   const checkbox = (label: string) => [...holder.querySelectorAll("label")].find(l => l.textContent?.includes(label))!.querySelector("input")!;
+  it("requires explicit approval for Portainer access and webhook recovery and binds it to the reviewed backups", async () => {
+    apiNode = portainerEnabled = hasGit = true;
+    restoreReplies = [STEP_UP_REPLY()];
+    await openPage();
+    await clickAndSettle(checkbox("Register missing stack"));
+    expect(checkbox("Deploy first for unsupported layouts").checked).toBe(false);
+    expect(checkbox("Safety snapshot first").disabled).toBe(true);
+    const settings = checkbox("Restore Portainer access");
+    expect(settings.checked).toBe(false);
+    await clickAndSettle(settings);
+    await clickAndSettle(buttonLabelled("Register and restore"));
+    await confirmPassword();
+    expect(confirmDialog.mock.calls[0][0]).toContain("Reapply access for administrators only");
+    for (const r of restoreRequests) {
+      expect(r.body.portainer_restore_settings).toBe(true);
+      expect(r.body.portainer_backups).toEqual({ db: "b-db", web: "b-web" });
+      expect(r.body).not.toHaveProperty("portainer_deploy_first");
+    }
+  });
+  it("drops authorization for automation when the operator chooses to deploy before restoring data", async () => {
+    apiNode = portainerEnabled = hasGit = true;
+    await openPage();
+    await clickAndSettle(checkbox("Register missing stack"));
+    await clickAndSettle(checkbox("Restore Portainer access"));
+    await clickAndSettle(checkbox("Deploy first for unsupported layouts"));
+    expect(holder.textContent).not.toContain("Restore Portainer access");
+    await clickAndSettle(buttonLabelled("Register and restore"));
+    expect(confirmDialog.mock.calls[0][0]).toContain("empty data");
+    expect(restoreRequests[0].body.portainer_deploy_first).toBe(true);
+    expect(restoreRequests[0].body).not.toHaveProperty("portainer_restore_settings");
+  });
   it.each([true, false])("uses a captured Git link only when selected (%s) through fresh auth", async (keep) => {
     apiNode = portainerEnabled = hasGit = true;
     restoreReplies = [STEP_UP_REPLY()];

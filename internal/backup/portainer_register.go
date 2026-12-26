@@ -94,13 +94,18 @@ func (e *Engine) newPortainerAPI(ctx context.Context, manager, token, pin string
 }
 
 func (p *portainerAPI) call(ctx context.Context, route string, input, output any) error {
-	if p.native != nil {
-		return p.native.Call(ctx, route, input, output)
-	}
 	method := "GET"
-	var body io.Reader
 	if input != nil {
 		method = "POST"
+	}
+	return p.request(ctx, method, route, input, output)
+}
+func (p *portainerAPI) request(ctx context.Context, method, route string, input, output any) error {
+	if p.native != nil {
+		return p.native.Request(ctx, method, route, input, output)
+	}
+	var body io.Reader
+	if input != nil {
 		raw, err := json.Marshal(input)
 		if err != nil {
 			return err
@@ -136,6 +141,8 @@ type portainerVar struct {
 	Value string `json:"value"`
 }
 type portainerStack struct {
+	AutoUpdate             *stackUpdates
+	ResourceControl        *stackAccess
 	GitSourceID            int
 	GitConfig              *struct{ URL, ReferenceName, ConfigFilePath, ConfigHash string }
 	EntryPoint             string
@@ -312,18 +319,44 @@ func (e *Engine) registerPortainer(ctx context.Context, nodeID, project string, 
 		}
 		kind = "repository"
 	}
+	var policy *stackPolicy
+	if opts.PortainerRestoreSettings {
+		if opts.PortainerDeployFirst {
+			return errors.New("restoring Portainer settings requires staging before deployment")
+		}
+		policy, err = e.loadStackPolicy(ctx, p, fmt.Sprintf("%d_%s", endpoint, project), members, opts)
+		if err != nil {
+			return err
+		}
+	}
+	if !opts.PortainerDeployFirst {
+		if err = e.stagePortainer(ctx, cli, payload, members, opts); err != nil {
+			return fmt.Errorf("before deployment: %w. No stack created. Check volumes and safety snapshots before retrying", err)
+		}
+		if git := opts.PortainerGit; git != nil {
+			if _, err = p.gitPayload(ctx, *git, payload, members); err != nil {
+				return fmt.Errorf("data staged, deployment stopped: %w", err)
+			}
+		}
+	}
 	e.logf("stack:"+project, "INFO", "Creating missing stack in Portainer on manager %s endpoint %d", manager, endpoint)
 	if err = p.call(ctx, fmt.Sprintf("stacks/create/standalone/%s?endpointId=%d", kind, endpoint), input, &st); err != nil {
-		return fmt.Errorf("%w. Check Portainer before retrying. No data restore started", err)
+		return fmt.Errorf("%w. Check Portainer and volumes before retrying", err)
 	}
 	if st.ID < 1 || st.EndpointID != endpoint || st.Name != project || st.ProjectPath != fmt.Sprintf("/data/compose/%d", st.ID) {
 		return errors.New("unexpected Portainer stack identity. Check Portainer before retrying")
 	}
 	e.logf("stack:"+project, "INFO", "Portainer assigned stack ID %d. Waiting for the registered services", st.ID)
 	if err = p.awaitServices(ctx, cli, st, members, opts.PortainerGit, payload); err != nil {
-		return fmt.Errorf("Portainer stack %d needs attention: %w. No data restore started", st.ID, err)
+		return fmt.Errorf("Portainer stack %d needs attention: %w. Check stack and volume state before retrying", st.ID, err)
 	}
-	e.logf("stack:"+project, "INFO", "Portainer stack %d is ready. Restoring data in place", st.ID)
+	if policy != nil {
+		if err = p.applyPolicy(ctx, st, policy, opts.PortainerGit, payload.Env); err != nil {
+			return fmt.Errorf("stack %d is deployed with restored data but settings need attention: %w. Check access and updates in Portainer", st.ID, err)
+		}
+		e.logf("stack:"+project, "INFO", "Verified restored Portainer access and update settings")
+	}
+	e.logf("stack:"+project, "INFO", "Portainer stack %d is ready", st.ID)
 	return nil
 }
 
@@ -379,4 +412,22 @@ func (p *portainerAPI) awaitServices(ctx context.Context, cli *client.Client, st
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// The "latest" selection can change while the password dialog is open.
+// An access grant must always be tied to the exact reviewed archives.
+func reviewPortainerMembers(members map[string]*stackService, opts StackRestoreOptions) error {
+	if opts.PortainerReviewed == nil && !opts.PortainerRestoreSettings {
+		return nil
+	}
+	changed := errors.New("Portainer recovery points changed. Review the new stack plan before restoring")
+	if len(opts.PortainerReviewed) != len(members) {
+		return changed
+	}
+	for name, m := range members {
+		if opts.PortainerReviewed[name] == "" || opts.PortainerReviewed[name] != m.backup.ID {
+			return changed
+		}
+	}
+	return nil
 }

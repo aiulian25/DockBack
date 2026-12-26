@@ -1671,3 +1671,12 @@ func removeContainer(c *client.Client, id string) error {
 	defer cancel()
 	return c.ContainerRemove(ctx, id, container.RemoveOptions{Force: true})
 }
+
+// FetchStageImage pulls only a pinned digest. The caller also checks the
+// immutable image ID against the archived inspection before creating a helper.
+func FetchStageImage(ctx context.Context, c *client.Client, ref string) error {
+	if !strings.Contains(ref, "@sha256:") {
+		return fmt.Errorf("isolated restore needs the original image or its repository digest")
+	}
+	return ensureImage(ctx, c, ref)
+}

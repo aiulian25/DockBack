@@ -117,34 +117,34 @@ func TestPortainerNativeTokenAndEngine(t *testing.T) {
 }
 
 func TestPortainerNativeInput(t *testing.T) {
-	for _, data := range [][]byte{nil, bytes.Repeat([]byte{255, 10, 0, 13, 77}, 1000000)} {
-		var buf, got bytes.Buffer
-		if err := packInput(&buf, bytes.NewReader(data)); err != nil {
-			t.Fatal(err)
-		}
-		r := tar.NewReader(&buf)
-		for i := 0; ; i++ {
+	for _, data := range [][]byte{nil, bytes.Repeat([]byte{1}, 4<<20), bytes.Repeat([]byte{255, 10, 0, 13, 77}, 1000000)} {
+		var got bytes.Buffer
+		count := 0
+		err := stageParts(context.Background(), bytes.NewReader(data), func(part io.Reader) error {
+			r := tar.NewReader(part)
 			h, err := r.Next()
-			if err == io.EOF {
-				if i == 0 {
-					t.Fatal("empty input needs one file")
-				}
-				break
-			}
-			if err != nil || h.Name != fmt.Sprintf("part-%012d", i) || h.Size > 4<<20 {
+			if err != nil || h.Name != fmt.Sprintf("part-%012d", count) || h.Size > 4<<20 {
 				t.Fatal("invalid part", h, err)
 			}
+			count++
 			if _, err = io.Copy(&got, r); err != nil {
-				t.Fatal(err)
+				return err
 			}
-		}
-		if !bytes.Equal(data, got.Bytes()) {
-			t.Fatal("binary input changed")
+			if _, err = r.Next(); err != io.EOF {
+				t.Fatal("each upload must be a complete, single-part archive")
+			}
+			return nil
+		})
+		if err != nil || count != max(1, (len(data)+(4<<20)-1)/(4<<20)) || !bytes.Equal(data, got.Bytes()) {
+			t.Fatal("invalid upload", count, err)
 		}
 	}
 	sentinel := errors.New("failed input")
-	if err := packInput(io.Discard, brokenStage{sentinel}); !errors.Is(err, sentinel) {
+	if err := stageParts(context.Background(), brokenStage{sentinel}, func(io.Reader) error { t.Fatal("unexpected upload"); return nil }); !errors.Is(err, sentinel) {
 		t.Fatal("lost upstream read failure")
+	}
+	if err := stageParts(context.Background(), bytes.NewReader([]byte("x")), func(io.Reader) error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatal("lost upload failure")
 	}
 }
 

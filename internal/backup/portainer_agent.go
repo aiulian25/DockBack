@@ -110,6 +110,7 @@ func (p *portainerAPI) checkAgentStack(ctx context.Context, id, endpoint int, ro
 		return errors.New("stack does not belong to this Portainer agent")
 	}
 	man.PortainerGit = st.gitLink()
+	man.policy, _ = p.readPolicy(ctx, st)
 	return nil
 }
 

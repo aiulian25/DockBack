@@ -195,6 +195,11 @@ export default function StackRestore() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceNodeID, project, group, deselected, reconstructHost, hostBaseDir, remapPath, pathFrom, pathTo, targetNode]);
 
+  const [deployFirst, setDeployFirst] = useState(false);
+  const [restoreSettings, setRestoreSettings] = useState(false);
+  const savedSettings = plan?.services[0]?.portainer_settings;
+  const sameSettings = !!savedSettings && plan?.services.every(s => JSON.stringify(s.portainer_settings) === JSON.stringify(savedSettings));
+  const staged = register && !deployFirst;
   const savedGit = plan?.services.find(s => s.portainer_git)?.portainer_git;
   const [gitChoice, setGitChoice] = useState<boolean | null>(null);
   const [gitSources, setGitSources] = useState<PortainerGitSource[] | null>(null);
@@ -205,6 +210,8 @@ export default function StackRestore() {
   const [gitError, setGitError] = useState("");
   const gitRequest = useRef(0);
   const useGit = gitChoice ?? !!savedGit;
+  const canRestoreSettings = staged && sameSettings && (!savedSettings.updates || useGit);
+  const includeSettings = canRestoreSettings && restoreSettings;
   const reference = savedGit?.reference ?? gitRef.trim();
   const file = savedGit?.file ?? gitFile ?? plan?.services[0]?.portainer_file ?? "docker-compose.yml";
   const gitLink: PortainerGit | undefined = gitSource
@@ -212,6 +219,8 @@ export default function StackRestore() {
     : gitSources === null ? savedGit : undefined;
 
   useEffect(() => {
+    setRestoreSettings(false);
+    setDeployFirst(false);
     setGitChoice(null);
     setGitFile(undefined);
     setGitRef("refs/heads/main");
@@ -246,7 +255,10 @@ export default function StackRestore() {
 
   // Everything the destructive confirm agrees to, as one request.
   const reviewedOptions = (): RestoreOptions => ({
-    recreate, snapshot, target_node: targetNode,
+    recreate, snapshot: staged || snapshot, target_node: targetNode,
+    ...(register && plan ? { portainer_backups: Object.fromEntries(plan.services.map(s => [s.service, s.backup_id])) } : {}),
+    ...(register && deployFirst ? { portainer_deploy_first: true } : {}),
+    ...(includeSettings ? { portainer_restore_settings: true } : {}),
     ...(register && useGit && gitLink ? { portainer_git: gitLink } : {}),
     ...(register ? native ? { register_with_portainer: true } : { portainer_token: portainerToken.trim() } : {}),
     // F213: only a partial restore names its services. The engine reads any list
@@ -275,7 +287,7 @@ export default function StackRestore() {
     const total = plan?.services.length || 0;
     const scope = partial ? `${n} of ${total} service(s)` : `ALL ${n} service(s)`;
     const head = register
-      ? `Create "${project}" on ${targetName} via Portainer on ${managerName} from ${useGit && gitLink ? `Git ${gitLink.url} at ${gitLink.reference} (${gitLink.file})` : "archived YAML without a Git link"} and the saved variables. Services start before their data is restored. This will restore ${scope} in place.`
+      ? `Create "${project}" on ${targetName} via Portainer on ${managerName} from ${useGit && gitLink ? `Git ${gitLink.url} at ${gitLink.reference} (${gitLink.file})` : "archived YAML without a Git link"} and the saved variables. ${staged ? "Restore volumes before starting applications." : "Services can start with empty data before recovery."} Restore ${scope}.${includeSettings ? ` Reapply access for ${savedSettings?.access}${savedSettings?.updates ? " and Git automation" : ""}.` : ""}`
       : recreate
       ? `REVERT STACK UPDATE "${project}" — recreate ${scope} from the planned backups' saved images (rolling a broken upgrade back), in the order shown, on node ${targetName}${crossHost ? " (CROSS-HOST)" : ""}.`
       : `RESTORE STACK "${project}" — recreate and restore ${scope} in the order shown on node ${targetName}${crossHost ? " (CROSS-HOST — recreating the stack there)" : ""}.`;
@@ -288,7 +300,7 @@ export default function StackRestore() {
       ? `\n\nWARNING: ${skippedLive.length} stack member(s) have NO backup and will NOT exist after this restore: ${skippedLive.join(", ")}. Run a stack backup first to cover every service.`
       : "";
     const filesHead = `RESTORE FILES ONLY for stack "${project}" on node ${targetName} — put back its compose file, .env, project files and any missing single-file binds. No service is stopped or changed, and nothing that exists is overwritten. Continue?`;
-    if (!confirm(filesOnly ? filesHead : `${head}${snapshot ? " Current state is snapshotted first." : " No safety snapshot will be taken."}${gap}${devicesNote} This is destructive. Continue?`)) return;
+    if (!confirm(filesOnly ? filesHead : `${head}${staged ? " Existing data is backed up for manual rollback." : snapshot ? " Current state is snapshotted first." : " No safety snapshot will be taken."}${gap}${devicesNote} This is destructive. Continue?`)) return;
     return submit(reviewedOptions());
   };
 
@@ -723,8 +735,8 @@ export default function StackRestore() {
               <span className="min-w-0 break-words"><span className="font-medium text-on-surface">Allow a newer image</span> — if a service&apos;s backed-up image is gone from this host and its registry, recreate it from the tag&apos;s current image instead of stopping. Leave off unless you mean it: a newer version can migrate older data beyond going back.</span>
             </label>
             <label className="mb-2 flex cursor-pointer items-start gap-2 rounded border border-outline-variant/50 bg-surface-lowest px-3 py-2 text-sm text-on-surface-variant">
-              <input type="checkbox" className="mt-0.5 shrink-0" checked={snapshot} onChange={(e) => setSnapshot(e.target.checked)} />
-              <span className="min-w-0 break-words"><span className="font-medium text-on-surface">Safety snapshot first</span> — back up each service's current state before overwriting, so a bad restore can roll back.</span>
+              <input type="checkbox" className="mt-0.5 shrink-0" disabled={staged} checked={staged || snapshot} onChange={(e) => setSnapshot(e.target.checked)} />
+              <span className="min-w-0 break-words"><span className="font-medium text-on-surface">Safety snapshot first</span> — {staged ? "save existing data for manual rollback before writing." : "back up each service's current state before overwriting, so a bad restore can roll back."}</span>
             </label>
 
             {/* Host reconstruction + remaps (parity with the per-backup drawer). */}
@@ -848,10 +860,15 @@ export default function StackRestore() {
                 }} />
                 Register missing stack in Portainer
               </label>
-              <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Deploy the stack with saved variables, then restore data in place. Existing stacks are left alone.</p>
+              <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Use the saved stack definition and variables. Existing stacks are left alone.</p>
               {register && <>
                 {!group && <p className="my-2 text-xs text-warning">Using the latest backup of each service. Check the dates above. This can differ from the backup you opened.</p>}
-                <p className="my-2 text-xs text-error">Services can start with empty data before recovery. Isolate any external side effects first.</p>
+                <p className="my-2 text-xs">DockBack restores local named volumes and supported host directories before starting applications. Standalone database imports run without network access. Unsupported mounts stop the restore before deployment.</p>
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={deployFirst} onChange={e => { setDeployFirst(e.target.checked); setRestoreSettings(false); }} />
+                  Deploy first for unsupported layouts
+                </label>
+                {deployFirst && <p className="my-2 text-xs text-error">Services can start with empty data before recovery. Isolate external side effects first. Reapply access and automation manually.</p>}
                 {native ? <p className="text-xs">Register on environment #{sourceServer.portainer_endpoint} using the saved Portainer account. This requires stack deployment rights.</p> : <>
                 <label className="text-xs">Portainer access token for this run
                   <input type="password" autoComplete="off" value={portainerToken} onChange={(e) => setPortainerToken(e.target.value)}
@@ -859,7 +876,7 @@ export default function StackRestore() {
                 </label>
                 <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from {managerName} → Portainer → My account → Access tokens. DockBack does not save it.</p></>}
                 <label className="mt-3 flex items-center gap-2 text-sm">
-                  <input type="checkbox" checked={useGit} onChange={e => setGitChoice(e.target.checked)} />
+                  <input type="checkbox" checked={useGit} onChange={e => { setGitChoice(e.target.checked); setRestoreSettings(false); }} />
                   Keep stack linked to Git
                 </label>
                 {useGit ? <div className="mt-2 space-y-2 text-xs">
@@ -886,7 +903,11 @@ export default function StackRestore() {
                     </label>
                   </>}
                 </div> : <p className="mt-1 text-xs">Restore archived YAML without Git. For older backups or socket connections, select Git above to choose the repository manually.</p>}
-                <p className="mt-2 text-xs text-on-surface-variant">Check external secrets, networks and registry access first. Reapply Portainer access rules, automatic updates and webhooks separately.</p>
+                {canRestoreSettings && <label className="mt-3 flex items-start gap-2 text-sm">
+                  <input type="checkbox" className="mt-1" checked={restoreSettings} onChange={e => setRestoreSettings(e.target.checked)} />
+                  Restore Portainer access for {savedSettings.access}{savedSettings.updates && " and Git updates"}{savedSettings.webhook && " including the original webhook"}
+                </label>}
+                <p className="mt-2 text-xs text-on-surface-variant">Check external secrets, networks and registry access first. {includeSettings ? "DockBack verifies user and team identities. The repository polling interval stays with its Portainer source." : "Reapply access rules and update settings manually unless selected here."}</p>
                 {registrationConflict && <p className="mt-2 text-xs text-error">Select a complete, verified backup of the entire stack on its original server. Turn off remapping, recreation and host folder reconstruction. Offline-key backups are unsupported.</p>}
               </>}
             </Card>
@@ -911,7 +932,7 @@ export default function StackRestore() {
         <p className="min-w-0 flex-1 break-words text-xs text-on-surface-variant">
           {plan
             ? <><b className="text-on-surface">{keptServices.length} of {plan.services.length} service{plan.services.length === 1 ? "" : "s"}</b> onto <b className="text-on-surface">{targetName}</b>
-                {snapshot ? " · safety snapshot first" : " · NO safety snapshot"}
+                {staged || snapshot ? " · safety snapshot first" : " · NO safety snapshot"}
                 {` · ${sourceSummary}`}</>
             : "Loading the plan…"}
         </p>

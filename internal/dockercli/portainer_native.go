@@ -189,17 +189,24 @@ func (m *Manager) send(r *http.Request) (*http.Response, error) {
 
 // Call uses the pinned origin directly. RoundTrip never follows redirects.
 func (m *Manager) Call(ctx context.Context, route string, input, out any) error {
+	method := "GET"
+	if input != nil {
+		method = "POST"
+	}
+	return m.Request(ctx, method, route, input, out)
+}
+
+// Request sends a manager API operation through the same pinned transport.
+func (m *Manager) Request(ctx context.Context, method, route string, input, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var body io.Reader
-	method := "GET"
 	if input != nil {
 		data, err := json.Marshal(input)
 		if err != nil {
 			return err
 		}
 		body = bytes.NewReader(data)
-		method = "POST"
 	}
 	r, err := http.NewRequestWithContext(ctx, method, m.base+route, body)
 	if err != nil {

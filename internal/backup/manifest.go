@@ -24,7 +24,9 @@ type Manifest struct {
 	DependsOn []string `json:"depends_on,omitempty"` // compose depends_on (for stack restore order)
 
 	// Repository coordinates only. Portainer retains the credential.
-	PortainerGit *PortainerGit `json:"portainer_git,omitempty"`
+	policy            *stackPolicy
+	PortainerSettings *PortainerSettingsSummary `json:"portainer_settings,omitempty"`
+	PortainerGit      *PortainerGit             `json:"portainer_git,omitempty"`
 
 	// StackWorkingDir + ComposeFile record the container's ON-HOST compose project
 	// layout (from com.docker.compose.project.working_dir / .config_files), so a

@@ -3695,6 +3695,7 @@ func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client,
 			return false, false
 		}
 	}
+	e.saveStackPolicy(work, id, man)
 	dir := filepath.Join(work, "original-compose")
 	captured := 0
 	written := map[string]bool{}
@@ -3843,6 +3844,8 @@ func layoutPath(rel string) string {
 	switch {
 	case rel == "manifest.json":
 		return "manifest.json"
+	case rel == settingsFile:
+		return "config/" + rel
 	case rel == "inspect.json":
 		return "config/inspect.json"
 	case rel == "docker-compose.yml":

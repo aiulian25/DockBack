@@ -69,6 +69,7 @@ type RestoreOptions struct {
 	// fire again and refuse the very restore that guard exists to steer people
 	// towards. Not settable from the API (unexported).
 	stackMember bool
+	stageOnly   bool // Portainer will start the final application after all members are ready.
 
 	// rollback marks an INTERNAL rollback restore of a pre-restore safety snapshot
 	// (F4). It skips the post-restore health gate so returning to a
@@ -3004,6 +3005,9 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 	// start, so it comes up already looking in the right place rather than
 	// failing to reach the old address first. Only when one was supplied.
 	e.applyUpstreamAddress(ctx, cli, b, man, opts)
+	if opts.stageOnly {
+		return nil
+	}
 
 	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

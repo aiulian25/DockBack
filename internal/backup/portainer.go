@@ -239,6 +239,12 @@ func (e *Engine) managerFiles(ctx context.Context, m *dockercli.Manager, job, ro
 		return nil, "", errors.New("Portainer stack identity mismatch or multiple Compose files")
 	}
 	man.PortainerGit = st.gitLink()
+	policy, policyErr := (&portainerAPI{native: m}).readPolicy(ctx, st)
+	if policyErr == nil {
+		man.policy = policy
+	} else {
+		e.logf(job, "WARN", "Portainer settings unavailable: %v", policyErr)
+	}
 	entry := path.Join(root, st.EntryPoint)
 	if !validPortainerFile(root, entry) || !regexpPortainerYAML.MatchString(path.Base(entry)) {
 		return nil, "", errors.New("invalid Portainer stack entry point")

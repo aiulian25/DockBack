@@ -89,9 +89,12 @@ func (member *stackService) hasItsBackup() bool {
 
 // StackRestoreOptions controls a stack-wide restore.
 type StackRestoreOptions struct {
-	PortainerGit    *PortainerGit `json:"-"`
-	PortainerToken  string        `json:"-"`
-	UseSavedManager bool          `json:"-"`
+	PortainerReviewed        map[string]string `json:"-"`
+	PortainerRestoreSettings bool              `json:"-"`
+	PortainerDeployFirst     bool              `json:"-"`
+	PortainerGit             *PortainerGit     `json:"-"`
+	PortainerToken           string            `json:"-"`
+	UseSavedManager          bool              `json:"-"`
 	// Recreate turns the restore into a "Revert update": each service is
 	// recreated from its backup's image digest (rolling a bad upgrade back to the
 	// backed-up version), not just re-filled with data into the current container.
@@ -357,8 +360,9 @@ func selectStackServicesFrom(all []*store.Backup, project, groupID string) (map[
 // from the destructive run. TargetName/StackWorkingDir feed the API's target
 // folder resolution and are not serialized redundantly.
 type StackPlanEntry struct {
-	PortainerGit  *PortainerGit `json:"portainer_git,omitempty"`
-	PortainerFile string        `json:"portainer_file,omitempty"`
+	PortainerSettings *PortainerSettingsSummary `json:"portainer_settings,omitempty"`
+	PortainerGit      *PortainerGit             `json:"portainer_git,omitempty"`
+	PortainerFile     string                    `json:"portainer_file,omitempty"`
 
 	Order       int    `json:"order"`
 	Service     string `json:"service"`
@@ -459,8 +463,10 @@ func planStackFrom(all []*store.Backup, project, groupID string) ([]StackPlanEnt
 			WriteOnly:       IsWriteOnly(s.man),
 			Atomic:          s.man != nil && s.man.StackAtomic != nil && len(s.man.StackAtomic.Members) >= 2,
 			StackWorkingDir: s.man.StackWorkingDir,
-			PortainerGit:    s.man.PortainerGit,
-			PortainerFile:   portainerComposePath(s.man),
+
+			PortainerSettings: s.man.PortainerSettings,
+			PortainerGit:      s.man.PortainerGit,
+			PortainerFile:     portainerComposePath(s.man),
 		})
 	}
 	return out, blocked, nil
@@ -553,6 +559,9 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		if sourceNodeID != targetNodeID || sourceNodeID == "" || sopts.FilesOnly || sopts.Recreate || len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0 {
 			return fmt.Errorf("Portainer registration requires a complete same-node stack restore in place")
 		}
+		if err := reviewPortainerMembers(byService, sopts); err != nil {
+			return err
+		}
 		if err := e.registerPortainer(ctx, sourceNodeID, project, byService, sopts); err != nil {
 			return err
 		}
@@ -603,7 +612,22 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		e.logf(logID, "INFO", "[%d/%d] Restoring service %q (%s)…", i+1, len(order), s.service, s.backup.TargetName)
 		memberOpts := stackServiceRestoreOptions(s, targetNodeID, sopts)
 		memberOpts.SnapshotLogID = logID
-		err := e.Restore(ctx, memberOpts)
+		var err error
+		if registered && !sopts.PortainerDeployFirst {
+			cli, getErr := e.Reg.Get(targetNodeID)
+			if getErr != nil {
+				return getErr
+			}
+			e.runRestoreHooks(ctx, cli, s.backup.ID, memberOpts.TargetID, manifestImage(s.man, s.backup), targetNodeID, s.backup.TargetName)
+			err = e.gateRestoreHealth(ctx, cli, s.backup, s.man, memberOpts, "", false)
+			if err == nil {
+				e.appAddressFollowUp(ctx, cli, s.backup, s.man, memberOpts)
+				e.reportCarriedAddresses(ctx, cli, s.backup, s.man, memberOpts)
+				e.probeUpstream(ctx, cli, s.backup, s.man, memberOpts)
+			}
+		} else {
+			err = e.Restore(ctx, memberOpts)
+		}
 		switch {
 		case errors.Is(err, ErrRestoreCanceled):
 			e.logf(logID, "WARN", "[%d/%d] Service %q: %v — stopping the stack restore here", i+1, len(order), s.service, err)

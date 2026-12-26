@@ -241,38 +241,50 @@ func stageInput(ctx context.Context, c *client.Client, id string, r io.Reader) (
 	if !privateStage.MatchString(dir) {
 		return "", errors.New("unexpected restore staging directory")
 	}
-	pr, pw := io.Pipe()
-	go func() {
-		err := packInput(pw, r)
-		pw.CloseWithError(err)
-	}()
-	err = c.CopyToContainer(ctx, id, dir, pr, container.CopyToContainerOptions{})
-	pr.CloseWithError(err)
+	// Docker holds the container lock while extracting an archive. Never
+	// open the upload while waiting for input: a restore's symlink guard
+	// may need to exec in this same helper before producing the next byte.
+	err = stageParts(ctx, r, func(part io.Reader) error {
+		return c.CopyToContainer(ctx, id, dir, part, container.CopyToContainerOptions{})
+	})
 	if err != nil {
 		return "", errors.Join(fmt.Errorf("stage restore data: %w", err), removeInput(c, id, dir))
 	}
 	return dir, nil
 }
-func packInput(out io.Writer, r io.Reader) error {
-	tw := tar.NewWriter(out)
+
+// Each upload is a complete archive, independent of the upstream reader.
+// Ordering by the fixed-width part name reconstructs the original stream.
+func stageParts(ctx context.Context, r io.Reader, send func(io.Reader) error) error {
 	buf := make([]byte, 4<<20)
+	var part bytes.Buffer
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n, err := io.ReadFull(r, buf)
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			return err
 		}
 		if n == 0 && i > 0 {
-			break
+			return nil
 		}
+		part.Reset()
+		tw := tar.NewWriter(&part)
 		if e := tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("part-%012d", i), Size: int64(n), Mode: 0644}); e != nil {
 			return e
 		}
-		if _, e := io.Copy(tw, bytes.NewReader(buf[:n])); e != nil {
+		if _, e := tw.Write(buf[:n]); e != nil {
+			return e
+		}
+		if e := tw.Close(); e != nil {
+			return e
+		}
+		if e := send(bytes.NewReader(part.Bytes())); e != nil {
 			return e
 		}
 		if err != nil {
-			break
+			return nil
 		}
 	}
-	return tw.Close()
 }

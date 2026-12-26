@@ -993,6 +993,9 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		stepUpBody
 		PortainerToken *string              `json:"portainer_token"`
 		SavedManager   bool                 `json:"register_with_portainer"`
+		Reviewed       map[string]string    `json:"portainer_backups"`
+		Settings       bool                 `json:"portainer_restore_settings"`
+		DeployFirst    bool                 `json:"portainer_deploy_first"`
 		Git            *backup.PortainerGit `json:"portainer_git"`
 		PrivateKey     string               `json:"private_key"`
 	}
@@ -1117,8 +1120,12 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		memberNames = append(memberNames, p.TargetName)
 	}
 	protected := s.protectedRestoreMembers(targetID, memberNames)
-	if body.Git != nil && !body.SavedManager && body.PortainerToken == nil {
-		errJSON(w, 400, "Git recovery requires Portainer registration")
+	if body.Settings && body.DeployFirst {
+		errJSON(w, 400, "Restoring settings requires staging before deployment")
+		return
+	}
+	if (body.Git != nil || body.DeployFirst || body.Settings) && !body.SavedManager && body.PortainerToken == nil {
+		errJSON(w, 400, "These options require Portainer registration")
 		return
 	}
 	portainerToken := ""
@@ -1188,6 +1195,12 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.SavedManager || portainerToken != "" {
 		detail += " (register missing stack in Portainer)"
+		if body.Settings {
+			detail += " (restore Portainer access and updates)"
+		}
+		if body.DeployFirst {
+			detail += " (deploy before restoring data)"
+		}
 		if body.Git != nil {
 			detail += " (Git source)"
 		}
@@ -1227,7 +1240,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer finish()
-		err := s.engine.RestoreStack(ctx, sourceID, targetID, project, backup.StackRestoreOptions{PortainerGit: body.Git, UseSavedManager: body.SavedManager, PortainerToken: portainerToken, Recreate: recreate, Snapshot: snapshot, ReconstructHost: reconstructHost, HostBaseDir: hostBaseDir, PromoteRestartPolicy: promoteRestart, InjectHealthchecks: injectHealthchecks, RemapFromIP: remapFrom, RemapToIP: remapTo, RemapFromPath: remapFromPath, RemapToPath: remapToPath, GroupID: groupID,
+		err := s.engine.RestoreStack(ctx, sourceID, targetID, project, backup.StackRestoreOptions{PortainerReviewed: body.Reviewed, PortainerRestoreSettings: body.Settings, PortainerDeployFirst: body.DeployFirst, PortainerGit: body.Git, UseSavedManager: body.SavedManager, PortainerToken: portainerToken, Recreate: recreate, Snapshot: snapshot, ReconstructHost: reconstructHost, HostBaseDir: hostBaseDir, PromoteRestartPolicy: promoteRestart, InjectHealthchecks: injectHealthchecks, RemapFromIP: remapFrom, RemapToIP: remapTo, RemapFromPath: remapFromPath, RemapToPath: remapToPath, GroupID: groupID,
 			RemapFromDomain: remapFromDomain, RemapToDomain: remapToDomain, // F195
 			NewSiteAddress: newSiteAddress, NewUpstreamAddress: newUpstreamAddress,
 			PrivateKey:          privateKey, // F209 — in memory for this restore only
