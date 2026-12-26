@@ -89,7 +89,8 @@ func (member *stackService) hasItsBackup() bool {
 
 // StackRestoreOptions controls a stack-wide restore.
 type StackRestoreOptions struct {
-	PortainerToken string `json:"-"`
+	PortainerToken  string `json:"-"`
+	UseSavedManager bool   `json:"-"`
 	// Recreate turns the restore into a "Revert update": each service is
 	// recreated from its backup's image digest (rolling a bad upgrade back to the
 	// backed-up version), not just re-filled with data into the current container.
@@ -541,7 +542,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		return lerr
 	}
 	defer releaseMembers()
-	registered := sopts.PortainerToken != ""
+	registered := sopts.UseSavedManager || sopts.PortainerToken != ""
 	if registered {
 		if sourceNodeID != targetNodeID || sourceNodeID == "" || sopts.FilesOnly || sopts.Recreate || len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0 {
 			return fmt.Errorf("Portainer registration requires a complete same-node stack restore in place")
@@ -550,6 +551,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 			return err
 		}
 		sopts.PortainerToken = ""
+		sopts.UseSavedManager = false
 	}
 
 	if sopts.FilesOnly {

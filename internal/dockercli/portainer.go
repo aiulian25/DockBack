@@ -21,7 +21,7 @@ func (r *Registry) PortainerNode(id string) (string, *AgentLink, bool) {
 	if !ok {
 		return "", nil, false
 	}
-	if id == "local" {
+	if id == "local" || spec.Transport == TransportPortainer {
 		return id, nil, true
 	}
 	if spec.Transport != TransportSSH {

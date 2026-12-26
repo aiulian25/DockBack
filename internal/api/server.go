@@ -1379,6 +1379,7 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 
 	mux.Handle("GET /api/nodes", s.auth(http.HandlerFunc(s.handleListNodes)))
 	mux.Handle("POST /api/nodes", s.auth(s.csrf(http.HandlerFunc(s.handleAddNode))))
+	mux.Handle("POST /api/nodes/portainer", s.auth(s.csrf(http.HandlerFunc(s.handleManagerDiscovery))))
 	mux.Handle("POST /api/nodes/test", s.auth(s.csrf(http.HandlerFunc(s.handleTestNode))))
 	mux.Handle("PUT /api/nodes/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleUpdateNode))))
 	mux.Handle("DELETE /api/nodes/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDeleteNode))))

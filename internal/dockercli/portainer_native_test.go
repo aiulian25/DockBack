@@ -1,0 +1,153 @@
+package dockercli
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestPortainerNativeLogin(t *testing.T) {
+	var auth, actions, reads atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth":
+			if r.Method != "POST" || r.Header.Get("Authorization") != "" {
+				t.Error("bad login request")
+			}
+			fmt.Fprintf(w, `{"jwt":"session-%d"}`, auth.Add(1))
+		case "/api/endpoints":
+			reads.Add(1)
+			if r.Header.Get("Authorization") != "Bearer session-2" {
+				w.WriteHeader(401)
+				return
+			}
+			fmt.Fprint(w, `[{"Id":1,"Name":"direct","Type":1},{"Id":2,"Type":2,"Name":"agent"},{"Id":3,"Type":5}]`)
+		case "/api/stacks/create/standalone/string":
+			actions.Add(1)
+			w.WriteHeader(401)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	pin, err := ManagerFingerprint(ctx, server.URL)
+	if err != nil || auth.Load() != 0 {
+		t.Fatal("certificate probe must not authenticate", err)
+	}
+	creds := PortainerCredentials{Pin: strings.Repeat("a", 64), User: "test", Password: "example"}
+	wrong, err := NewManager(server.URL, creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = wrong.Environments(ctx); err == nil || auth.Load() != 0 {
+		t.Fatal("password sent to an untrusted server")
+	}
+	wrong.Close()
+	creds.Pin = pin
+	m, err := NewManager(server.URL, creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	envs, err := m.Environments(ctx)
+	if err != nil || len(envs) != 2 || envs[1].Name != "agent" || reads.Load() != 2 {
+		t.Fatal("read retry or environment filtering failed", err, envs)
+	}
+	if _, err = m.Environments(ctx); err != nil || auth.Load() != 2 {
+		t.Error("session was not reused", err)
+	}
+	if err = m.Call(ctx, "stacks/create/standalone/string", struct{}{}, nil); err == nil || actions.Load() != 1 || auth.Load() != 2 {
+		t.Error("deployment retried on auth failure")
+	}
+}
+
+func TestPortainerNativeTokenAndEngine(t *testing.T) {
+	for _, bad := range []string{"http://server", "https://user:password@host", "https://host/api", "https://host?secret", "https://host/#secret"} {
+		if _, err := managerURL(bad); err == nil {
+			t.Errorf("accepted invalid URL %s", bad)
+		}
+	}
+	var writes atomic.Int32
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "example" || r.Header.Get("Authorization") != "" {
+			t.Error("wrong token headers")
+		}
+		switch r.URL.Path {
+		case "/api/endpoints/7/docker/info":
+			fmt.Fprint(w, `{"ID":"another-engine"}`)
+		case "/api/endpoints":
+			http.Redirect(w, r, "/unexpected", http.StatusFound)
+		default:
+			writes.Add(1)
+			w.WriteHeader(403)
+		}
+	}))
+	defer s.Close()
+	ctx := context.Background()
+	pin, err := ManagerFingerprint(ctx, s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(s.URL, PortainerCredentials{Pin: pin, Token: "example", Endpoint: 7, Engine: "expected-engine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if _, err = m.Environments(ctx); err == nil {
+		t.Error("accepted redirect")
+	}
+	c, err := m.dockerClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err = c.ContainerKill(ctx, "test", "USR1"); err == nil || writes.Load() != 0 {
+		t.Fatal("request reached a reassigned endpoint")
+	}
+}
+
+func TestPortainerNativeInput(t *testing.T) {
+	for _, data := range [][]byte{nil, bytes.Repeat([]byte{255, 10, 0, 13, 77}, 1000000)} {
+		var buf, got bytes.Buffer
+		if err := packInput(&buf, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		r := tar.NewReader(&buf)
+		for i := 0; ; i++ {
+			h, err := r.Next()
+			if err == io.EOF {
+				if i == 0 {
+					t.Fatal("empty input needs one file")
+				}
+				break
+			}
+			if err != nil || h.Name != fmt.Sprintf("part-%012d", i) || h.Size > 4<<20 {
+				t.Fatal("invalid part", h, err)
+			}
+			if _, err = io.Copy(&got, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(data, got.Bytes()) {
+			t.Fatal("binary input changed")
+		}
+	}
+	sentinel := errors.New("failed input")
+	if err := packInput(io.Discard, brokenStage{sentinel}); !errors.Is(err, sentinel) {
+		t.Fatal("lost upstream read failure")
+	}
+}
+
+type brokenStage struct{ err error }
+
+func (s brokenStage) Read([]byte) (int, error) { return 0, s.err }

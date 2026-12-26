@@ -3681,6 +3681,9 @@ func (e *Engine) captureOriginalCompose(ctx context.Context, cli *client.Client,
 	}
 	envLabel := insp.Config.Labels["com.docker.compose.project.environment_file"]
 	setting := os.Getenv("DOCKBACK_PORTAINER_CONTAINER")
+	if _, ok := e.Reg.Manager(nodeID); ok {
+		setting = "api"
+	}
 	if _, _, ok := e.Reg.PortainerNode(nodeID); !ok {
 		setting = ""
 	}

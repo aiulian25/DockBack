@@ -30,8 +30,10 @@ import (
 // ---------------- Nodes ----------------
 
 type nodeView struct {
-	Manager  string `json:"portainer_manager,omitempty"`
-	Endpoint int    `json:"portainer_endpoint,omitempty"`
+	Pin         string `json:"portainer_pin,omitempty"`
+	ManagerAuth string `json:"portainer_auth,omitempty"`
+	Manager     string `json:"portainer_manager,omitempty"`
+	Endpoint    int    `json:"portainer_endpoint,omitempty"`
 	*store.Node
 	Summary   *dockercli.NodeSummary `json:"summary,omitempty"`
 	Reachable bool                   `json:"reachable"`
@@ -78,6 +80,17 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	views := make([]*nodeView, len(nodes))
 	for i, n := range nodes {
 		nv := &nodeView{Node: n, SSHAuth: s.sshAuthMethod(n)}
+		if n.Transport == dockercli.TransportPortainer {
+			var c dockercli.PortainerCredentials
+			if json.Unmarshal(OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey), &c) == nil {
+				nv.Pin = c.Pin
+				nv.Endpoint = c.Endpoint
+				nv.ManagerAuth = "token"
+				if c.User != "" {
+					nv.ManagerAuth = "login"
+				}
+			}
+		}
 		if n.Transport == dockercli.TransportSSH && len(n.SecretEnc) > 0 {
 			if link := dockercli.ParseSSHCreds(OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey)).Agent; link != nil {
 				nv.Manager, nv.Endpoint = link.Manager, link.Endpoint
@@ -97,6 +110,9 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 type addNodeReq struct {
+	Pin        string  `json:"portainer_pin,omitempty"`
+	Endpoint   int     `json:"portainer_endpoint,omitempty"`
+	Username   string  `json:"portainer_username,omitempty"`
 	Manager    *string `json:"portainer_manager,omitempty"`
 	AgentToken string  `json:"portainer_agent_token,omitempty"`
 	// ID is set only when EDITING an existing node (Test Connection / Update), so a

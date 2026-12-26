@@ -48,6 +48,7 @@ let holder: HTMLDivElement;
 let root: Root;
 let restoreReplies: Response[];
 let restoreRequests: { params: URLSearchParams; body: Record<string, string> }[];
+let apiNode = false;
 let portainerEnabled = false;
 let confirmDialog: ReturnType<typeof vi.fn>;
 
@@ -57,7 +58,7 @@ async function serveFakeApi(path: string, init?: RequestInit): Promise<Response>
     restoreRequests.push({ params: url.searchParams, body: JSON.parse(String(init?.body ?? "{}")) });
     return restoreReplies.shift() ?? reply(202, { status: "started" });
   }
-  if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true }, { id: OTHER_NODE, name: "other-node", reachable: true }]);
+  if (url.pathname === "/api/nodes") return reply(200, [{ id: NODE, name: "source-node", reachable: true, ...(apiNode ? { transport: "portainer", address: "https://manager:9443", portainer_endpoint: 2 } : {}) }, { id: OTHER_NODE, name: "other-node", reachable: true }]);
   if (url.pathname === `/api/nodes/${NODE}/containers` || url.pathname === "/api/nodes/local/containers") return reply(200, { containers: [], stacks: [] });
   if (url.pathname.endsWith("/restore-plan")) return reply(200, { ...TWO_SERVICE_PLAN, portainer_enabled: portainerEnabled });
   if (url.pathname.endsWith("/restore-defaults")) return reply(200, {});
@@ -356,6 +357,26 @@ describe("StackRestore submits what the operator reviewed", () => {
 });
 
 describe("Portainer registration", () => {
+  it("uses the enrolled API account through fresh authentication without resending its secret", async () => {
+    apiNode = true;
+    try {
+      portainerEnabled = true;
+      restoreReplies = [STEP_UP_REPLY()];
+      await openPage(NODE);
+      const box = [...holder.querySelectorAll("label")].find(l => l.textContent?.includes("Register missing stack in Portainer"))?.querySelector("input");
+      if (!box) throw new Error("missing checkbox");
+      await clickAndSettle(box);
+      expect(holder.textContent).toContain("environment #2");
+      expect(passwordField()).toBeFalsy();
+      await clickAndSettle(buttonLabelled("Register and restore"));
+      await confirmPassword(passwordField()!);
+      expect(restoreRequests).toHaveLength(2);
+      for (const r of restoreRequests) {
+        expect(r.body.register_with_portainer).toBe(true);
+        expect(r.body).not.toHaveProperty("portainer_token");
+      }
+    } finally { apiNode = false; }
+  });
   it.each(["local", NODE])("keeps the token in the request body through reauthentication on %s", async (node) => {
     restoreReplies = [STEP_UP_REPLY()];
     portainerEnabled = true;

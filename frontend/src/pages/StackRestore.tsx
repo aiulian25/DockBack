@@ -99,8 +99,9 @@ export default function StackRestore() {
   const planSeq = useRef(0);
 
   const sourceServer = nodes.find((n) => n.id === sourceNodeID);
+  const native = sourceServer?.transport === "portainer";
   const managerID = sourceServer?.portainer_manager || sourceNodeID;
-  const managerName = nodes.find((n) => n.id === managerID)?.name || managerID;
+  const managerName = native ? sourceServer.address : nodes.find((n) => n.id === managerID)?.name || managerID;
   const crossHost = targetNode !== sourceNodeID;
   // On another machine the stack's folder, compose file and .env are not there
   // yet, so rebuilding them is the default. It never overwrites what is there.
@@ -197,7 +198,7 @@ export default function StackRestore() {
   // Everything the destructive confirm agrees to, as one request.
   const reviewedOptions = (): RestoreOptions => ({
     recreate, snapshot, target_node: targetNode,
-    ...(register ? { portainer_token: portainerToken.trim() } : {}),
+    ...(register ? native ? { register_with_portainer: true } : { portainer_token: portainerToken.trim() } : {}),
     // F213: only a partial restore names its services. The engine reads any list
     // as partial, and a partial restore does not write the compose file it rebuilt.
     ...(partial ? { services: keptServices.map((s) => s.service) } : {}),
@@ -347,7 +348,7 @@ export default function StackRestore() {
     (reconstructHost && baseDirInvalid(hostBaseDir));
   const registrationConflict = !plan?.portainer_enabled || keptServices.some((s) => s.partial || s.verified !== "verified") ||
     crossHost || partial || recreate || filesOnly || reconstructHost || remapIP || remapDomain || remapPath || needsKey || skippedLive.length > 0;
-  const blocked = (register && (!portainerToken.trim() || registrationConflict)) || busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
+  const blocked = (register && ((!native && !portainerToken.trim()) || registrationConflict)) || busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
   const targetName = nodes.find((n) => n.id === targetNode)?.name || targetNode;
   // The prompt completes the request that was confirmed, so it is offered only
   // while the page still shows that request. Any other choice, including one made
@@ -800,11 +801,12 @@ export default function StackRestore() {
               <p className="mt-2 text-xs text-on-surface-variant">Portainer server <b>{managerName}</b> · Docker host <b>{sourceServer?.name || sourceNodeID}</b>. Deploy the saved YAML and variables, then restore data in place. Existing stacks are left alone.</p>
               {register && <>
                 <p className="my-2 text-xs text-error">Services can start with empty data before recovery. Isolate any external side effects first.</p>
+                {native ? <p className="text-xs">Register on environment #{sourceServer.portainer_endpoint} using the saved Portainer account. This requires stack deployment rights.</p> : <>
                 <label className="text-xs">Portainer access token for this run
                   <input type="password" autoComplete="off" value={portainerToken} onChange={(e) => setPortainerToken(e.target.value)}
                     className="mt-1 w-full rounded border border-outline-variant bg-surface-lowest px-3 py-2 text-sm" />
                 </label>
-                <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from {managerName} → Portainer → My account → Access tokens. DockBack does not save it.</p>
+                <p className="mt-1 text-xs text-on-surface-variant">Use a token with stack deployment rights from {managerName} → Portainer → My account → Access tokens. DockBack does not save it.</p></>}
                 {registrationConflict && <p className="mt-2 text-xs text-error">Select a complete, verified backup of the entire stack on its original server. Turn off remapping, recreation and host folder reconstruction. Offline-key backups are unsupported.</p>}
               </>}
             </Card>

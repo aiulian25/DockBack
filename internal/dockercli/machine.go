@@ -478,7 +478,7 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 
 	var created container.CreateResponse
 	for _, mounts := range attempts {
-		created, err = c.ContainerCreate(ctx,
+		created, err = createStreamHelper(ctx, c,
 			&container.Config{
 				Image:        sidecarRef(),
 				Cmd:          []string{"/bin/sh", "-c", buildProbeScript()},
@@ -501,12 +501,12 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("machine probe attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return nil, fmt.Errorf("machine probe start: %w", err)
 	}
 

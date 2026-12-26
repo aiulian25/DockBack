@@ -175,7 +175,7 @@ func (s *Server) handleStackExportGrant(w http.ResponseWriter, r *http.Request) 
 	nodeID, project := r.PathValue("id"), r.PathValue("project")
 	purpose, group := stackDownloadScope(r)
 	if purpose != exportPurposeStack && !s.portainerEnabled(nodeID) {
-		errJSON(w, http.StatusBadRequest, "Portainer integration requires a local or SSH server.")
+		errJSON(w, http.StatusBadRequest, "Select a Portainer API node or enable the local/SSH integration.")
 		return
 	}
 	if plan, _, err := s.engine.PlanStack(nodeID, project, group); err != nil || len(plan) == 0 {
@@ -210,7 +210,7 @@ func (s *Server) handleStackDownload(w http.ResponseWriter, r *http.Request) {
 	target := stackExportTarget(nodeID, project)
 	purpose, group := stackDownloadScope(r)
 	if purpose != exportPurposeStack && !s.portainerEnabled(nodeID) {
-		errJSON(w, http.StatusBadRequest, "Portainer integration requires a local or SSH server.")
+		errJSON(w, http.StatusBadRequest, "Select a Portainer API node or enable the local/SSH integration.")
 		return
 	}
 	if !s.requireExportTicket(w, r, purpose, target) {

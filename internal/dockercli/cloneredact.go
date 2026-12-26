@@ -64,7 +64,7 @@ func RunCloneRedaction(ctx context.Context, c *client.Client, cloneID, script st
 	if err != nil {
 		return nil, fmt.Errorf("reading the copy's mounts: %w", err)
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", script},
 			AttachStdout: true, AttachStderr: true, Labels: sidecarLabels(),
@@ -74,12 +74,12 @@ func RunCloneRedaction(ctx context.Context, c *client.Client, cloneID, script st
 		return nil, fmt.Errorf("redaction helper create: %w", err)
 	}
 	defer removeContainer(c, created.ID)
-	attached, err := c.ContainerAttach(ctx, created.ID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	attached, err := attachStreamHelper(ctx, c, created.ID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("redaction helper attach: %w", err)
 	}
 	defer attached.Close()
-	if err := c.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, created.ID, attached); err != nil {
 		return nil, fmt.Errorf("redaction helper start: %w", err)
 	}
 	var output bytes.Buffer

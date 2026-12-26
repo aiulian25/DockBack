@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"dockback/internal/dockercli"
 	"dockback/internal/egress"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
@@ -28,12 +29,16 @@ import (
 // registration token is supplied per restore. Scheduled agent captures use
 // a separate credential pinned to the manager certificate at enrollment.
 type portainerAPI struct {
+	native      *dockercli.Manager
 	client      *http.Client
 	key         string
 	certificate string
 }
 
 func (e *Engine) newPortainerAPI(ctx context.Context, manager, token, pin string) (*portainerAPI, error) {
+	if _, ok := e.Reg.Manager(manager); ok {
+		return nil, errors.New("use this Portainer API server directly")
+	}
 	owner, link, ok := e.Reg.PortainerNode(manager)
 	if !ok || link != nil || owner != manager {
 		return nil, errors.New("select a Portainer server on the main node or a direct SSH node")
@@ -88,6 +93,9 @@ func (e *Engine) newPortainerAPI(ctx context.Context, manager, token, pin string
 }
 
 func (p *portainerAPI) call(ctx context.Context, route string, input, output any) error {
+	if p.native != nil {
+		return p.native.Call(ctx, route, input, output)
+	}
 	method := "GET"
 	var body io.Reader
 	if input != nil {
@@ -127,6 +135,9 @@ type portainerVar struct {
 	Value string `json:"value"`
 }
 type portainerStack struct {
+	EntryPoint             string
+	Env                    []portainerVar
+	AdditionalFiles        []string
 	ID, EndpointID, Status int
 	Name, ProjectPath      string
 }
@@ -230,11 +241,20 @@ func (e *Engine) registerPortainer(ctx context.Context, nodeID, project string, 
 	if link != nil {
 		pin = link.Certificate
 	}
-	p, err := e.newPortainerAPI(ctx, manager, opts.PortainerToken, pin)
-	if err != nil {
-		return err
+	var p *portainerAPI
+	if opts.UseSavedManager {
+		m, found := e.Reg.Manager(nodeID)
+		if !found || manager != nodeID || link != nil || opts.PortainerToken != "" {
+			return errors.New("saved registration requires the original Portainer API node")
+		}
+		p = &portainerAPI{native: m}
+	} else {
+		p, err = e.newPortainerAPI(ctx, manager, opts.PortainerToken, pin)
+		if err != nil {
+			return err
+		}
+		defer p.client.CloseIdleConnections()
 	}
-	defer p.client.CloseIdleConnections()
 	endpoint, err := p.boundEndpoint(ctx, link, info.ID)
 	if err != nil {
 		return err

@@ -55,6 +55,13 @@ func (p *portainerAPI) matchAgent(ctx context.Context, manager, engine string) (
 }
 
 func (p *portainerAPI) boundEndpoint(ctx context.Context, link *dockercli.AgentLink, engine string) (int, error) {
+	if p.native != nil {
+		id, err := p.native.Verify(ctx)
+		if err != nil || id != engine {
+			return 0, errors.New("cannot verify the selected Portainer environment")
+		}
+		return p.native.EndpointID(), nil
+	}
 	if link == nil {
 		return p.localEndpoint(ctx, engine)
 	}

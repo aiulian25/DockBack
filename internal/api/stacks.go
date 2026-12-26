@@ -878,6 +878,11 @@ func (s *Server) stackServiceBackupOptions(nodeID, containerID, name string, des
 }
 
 func (s *Server) portainerEnabled(nodeID string) bool {
+	if nodeID != "local" && s.store != nil {
+		if n, err := s.store.GetNode(nodeID); err == nil && n.Transport == dockercli.TransportPortainer {
+			return true
+		}
+	}
 	if os.Getenv("DOCKBACK_PORTAINER_CONTAINER") == "" {
 		return false
 	}
@@ -987,6 +992,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 		// for the same reason the key does — a password has no business in a URL.
 		stepUpBody
 		PortainerToken *string `json:"portainer_token"`
+		SavedManager   bool    `json:"register_with_portainer"`
 		PrivateKey     string  `json:"private_key"`
 	}
 	if r.ContentLength != 0 {
@@ -1111,22 +1117,31 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	}
 	protected := s.protectedRestoreMembers(targetID, memberNames)
 	portainerToken := ""
-	if body.PortainerToken != nil {
-		if !s.portainerEnabled(sourceID) {
-			errJSON(w, http.StatusBadRequest, "Portainer integration requires a local or SSH server.")
+	if body.SavedManager {
+		n, err := s.store.GetNode(sourceID)
+		if err != nil || n.Transport != dockercli.TransportPortainer || body.PortainerToken != nil {
+			errJSON(w, 400, "Choose a Portainer API node to use its saved login.")
 			return
 		}
-		portainerToken = strings.TrimSpace(*body.PortainerToken)
-		if portainerToken == "" || len(portainerToken) > 1024 || strings.ContainsAny(portainerToken, "\r\n") {
-			errJSON(w, http.StatusBadRequest, "Enter a Portainer access token for this restore.")
+	}
+	if body.PortainerToken != nil || body.SavedManager {
+		if !s.portainerEnabled(sourceID) {
+			errJSON(w, http.StatusBadRequest, "Select a Portainer API node or enable the local/SSH integration.")
 			return
+		}
+		if !body.SavedManager {
+			portainerToken = strings.TrimSpace(*body.PortainerToken)
+			if portainerToken == "" || len(portainerToken) > 1024 || strings.ContainsAny(portainerToken, "\r\n") {
+				errJSON(w, http.StatusBadRequest, "Enter a Portainer access token for this restore.")
+				return
+			}
 		}
 		if targetID != sourceID || len(selectedServices) > 0 || len(missing) > 0 || filesOnly || recreate || reconstructHost || remapFrom != "" || remapFromPath != "" || remapFromDomain != "" || privateKey != "" {
 			errJSON(w, http.StatusBadRequest, "Portainer registration requires the full stack on its original server, without remapping, offline keys or recreation.")
 			return
 		}
 	}
-	if (portainerToken != "" || len(protected) > 0) && !filesOnly && !s.requireFreshAuth(w, r, body.stepUpBody) {
+	if (body.SavedManager || portainerToken != "" || len(protected) > 0) && !filesOnly && !s.requireFreshAuth(w, r, body.stepUpBody) {
 		return
 	}
 
@@ -1166,7 +1181,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	if source != "" {
 		detail += " (source: " + source + ")" // F214
 	}
-	if portainerToken != "" {
+	if body.SavedManager || portainerToken != "" {
 		detail += " (register missing stack in Portainer)"
 	}
 	detail += stepUpDetail(protected) // F210 — parity with the single-container restore
@@ -1204,7 +1219,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer finish()
-		err := s.engine.RestoreStack(ctx, sourceID, targetID, project, backup.StackRestoreOptions{PortainerToken: portainerToken, Recreate: recreate, Snapshot: snapshot, ReconstructHost: reconstructHost, HostBaseDir: hostBaseDir, PromoteRestartPolicy: promoteRestart, InjectHealthchecks: injectHealthchecks, RemapFromIP: remapFrom, RemapToIP: remapTo, RemapFromPath: remapFromPath, RemapToPath: remapToPath, GroupID: groupID,
+		err := s.engine.RestoreStack(ctx, sourceID, targetID, project, backup.StackRestoreOptions{UseSavedManager: body.SavedManager, PortainerToken: portainerToken, Recreate: recreate, Snapshot: snapshot, ReconstructHost: reconstructHost, HostBaseDir: hostBaseDir, PromoteRestartPolicy: promoteRestart, InjectHealthchecks: injectHealthchecks, RemapFromIP: remapFrom, RemapToIP: remapTo, RemapFromPath: remapFromPath, RemapToPath: remapToPath, GroupID: groupID,
 			RemapFromDomain: remapFromDomain, RemapToDomain: remapToDomain, // F195
 			NewSiteAddress: newSiteAddress, NewUpstreamAddress: newUpstreamAddress,
 			PrivateKey:          privateKey, // F209 — in memory for this restore only

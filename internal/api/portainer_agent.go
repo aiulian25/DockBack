@@ -14,6 +14,9 @@ import (
 // Keep the agent link inside the node's encrypted SSH record so it is rotated,
 // backed up and removed along with the SSH credentials.
 func (s *Server) linkedSecret(ctx context.Context, req addNodeReq, existing *store.Node, secret []byte) ([]byte, error) {
+	if req.Transport == dockercli.TransportPortainer {
+		return s.nativeSecret(ctx, req, existing)
+	}
 	if req.Transport != dockercli.TransportSSH {
 		return secret, nil
 	}
@@ -71,5 +74,8 @@ func (s *Server) linkedSecret(ctx context.Context, req addNodeReq, existing *sto
 
 // SealNodeSecret supports legacy plaintext nodes. Never use that fallback for an agent token.
 func agentSealed(transport string, plain, sealed []byte) bool {
+	if transport == dockercli.TransportPortainer {
+		return isSealedNodeSecret(sealed)
+	}
 	return transport != dockercli.TransportSSH || isSealedNodeSecret(sealed) || dockercli.ParseSSHCreds(plain).Agent == nil
 }

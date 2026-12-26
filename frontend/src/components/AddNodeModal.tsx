@@ -4,11 +4,12 @@
 // stored key).
 import { useEffect, useState } from "react";
 import { Copy, Check, AlertTriangle } from "lucide-react";
-import { api, Node } from "../api";
+import { api, Node, PortainerEnvironment } from "../api";
 import { Button, Input, Label, Modal, Select } from "./ui";
 import ClusterSelect from "./ClusterSelect";
 
 const transports = [
+  { v: "portainer", label: "Portainer API (HTTPS)", ph: "https://portainer.example.org:9443" },
   { v: "local-proxy", label: "Local socket-proxy (tcp)", ph: "tcp://socket-proxy:2375" },
   { v: "tcp-proxy", label: "Remote socket-proxy (tcp)", ph: "tcp://10.168.1.172:2375" },
   { v: "ssh", label: "SSH", ph: "ssh://user@10.168.1.172:22" },
@@ -85,6 +86,12 @@ function ComposeSnippet() {
 export default function AddNodeModal({
   open, onClose, onAdded, edit, nodes,
 }: { open: boolean; onClose: () => void; onAdded: () => void; edit?: Node | null; nodes: Node[] }) {
+  const [fingerprint, setFingerprint] = useState("");
+  const [trusted, setTrusted] = useState(false);
+  const [username, setUsername] = useState("");
+  const [mode, setMode] = useState("login");
+  const [environments, setEnvironments] = useState<PortainerEnvironment[]>([]);
+  const [endpoint, setEndpoint] = useState(0);
   const [manager, setManager] = useState("");
   const [agentToken, setAgentToken] = useState("");
   const managers = nodes.filter((n) => n.id !== edit?.id && (n.id === "local" || n.transport === "ssh") && !n.portainer_manager);
@@ -103,6 +110,9 @@ export default function AddNodeModal({
   // node's actual auth method (ssh_auth) so a password node edits as a password node.
   useEffect(() => {
     if (!open) return;
+    setFingerprint(edit?.portainer_pin || ""); setTrusted(!!edit?.portainer_pin);
+    setUsername(""); setMode(edit?.portainer_auth || "login");
+    setEnvironments([]); setEndpoint(edit?.transport === "portainer" ? edit.portainer_endpoint || 0 : 0);
     setManager(edit?.portainer_manager || ""); setAgentToken("");
     setTest(null); setSecret(""); setPassphrase(""); setPassword("");
     if (edit) {
@@ -120,17 +130,36 @@ export default function AddNodeModal({
   // fresh and prompt for new credentials rather than "leave blank to keep stored".
   const switchingTransport = !!edit && transport !== edit.transport;
   const credEdit = !!edit && !switchingTransport; // editing the SAME transport → keep-stored applies
+  const native = transport === "portainer";
+  const resetManager = () => {
+    setFingerprint(""); setTrusted(false); setEnvironments([]); setEndpoint(0);
+    setUsername(""); setSecret(""); setTest(null);
+  };
   const changeTransport = (t: string) => {
+    resetManager();
+    if (native || t === "portainer") setAddress("");
     setManager(""); setAgentToken(""); setTransport(t); setSecret(""); setPassphrase(""); setPassword(""); setSshAuth("key"); setTest(null);
   };
 
   // Credential fields for the chosen transport/auth method. SSH sends auth_method +
   // only the relevant field; a blank field on edit keeps the stored value.
   const creds = () =>
-    transport === "ssh"
+    native ? { auth_method: mode, portainer_username: username, secret, portainer_endpoint: endpoint, portainer_pin: fingerprint }
+    : transport === "ssh"
       ? { portainer_manager: manager, ...(manager && agentToken ? { portainer_agent_token: agentToken.trim() } : {}), auth_method: sshAuth, ...(sshAuth === "key" ? { secret, passphrase } : { password }) }
       : { secret };
 
+  const discover = async () => {
+    setBusy(true); setTest(null);
+    try {
+      const result = await api.discoverPortainer({ transport, address, ...(edit ? { id: edit.id } : {}), ...(trusted ? creds() : {}) });
+      if (result.fingerprint) { setFingerprint(result.fingerprint); setTrusted(false); return; }
+      setEnvironments(result.environments || []);
+      if (!result.environments?.length) setTest({ ok: false, msg: "No accessible Docker environments found." });
+    } catch (e) { setTest({ ok: false, msg: (e as Error).message }); }
+    finally { setBusy(false); }
+  };
+  const nativeIncomplete = native && (!trusted || !endpoint);
   const doTest = async () => {
     setBusy(true); setTest(null);
     try {
@@ -158,8 +187,8 @@ export default function AddNodeModal({
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button variant="secondary" onClick={doTest} disabled={busy || !address}>Test Connection</Button>
-          <Button variant="primary" onClick={save} disabled={busy || !name || !address}>{edit ? "Save Changes" : "Add Node"}</Button>
+          <Button variant="secondary" onClick={doTest} disabled={busy || !address || nativeIncomplete}>Test Connection</Button>
+          <Button variant="primary" onClick={save} disabled={busy || !name || !address || nativeIncomplete}>{edit ? "Save Changes" : "Add Node"}</Button>
         </>
       }
     >
@@ -173,7 +202,7 @@ export default function AddNodeModal({
         </div>
         <div>
           <Label>Transport</Label>
-          <Select value={transport} onChange={(e) => changeTransport(e.target.value)}>
+          <Select disabled={busy} value={transport} onChange={(e) => changeTransport(e.target.value)}>
             {transports.map((t) => <option key={t.v} value={t.v}>{t.label}</option>)}
           </Select>
           {switchingTransport && (
@@ -184,8 +213,8 @@ export default function AddNodeModal({
           )}
         </div>
         <div>
-          <Label>Address (DOCKER_HOST)</Label>
-          <Input value={address} onChange={(e) => { setAddress(e.target.value); setTest(null); }} placeholder={placeholder} />
+          <Label>{native ? "Portainer URL" : "Address (DOCKER_HOST)"}</Label>
+          <Input disabled={busy || (native && credEdit)} value={address} onChange={(e) => { if (native) resetManager(); setAddress(e.target.value); setTest(null); }} placeholder={placeholder} />
           {transport === "ssh" && (
             <p className="mt-1 text-xs text-on-surface-variant">
               Include the SSH port if it isn't 22 — e.g. <span className="font-mono">ssh://user@host:2222</span>
@@ -193,6 +222,39 @@ export default function AddNodeModal({
           )}
           {(transport === "tcp-proxy" || transport === "local-proxy") && <ComposeSnippet />}
         </div>
+        {native && <fieldset className="space-y-3" disabled={busy}>
+          {!fingerprint ? <Button variant="secondary" disabled={!address || busy} onClick={discover}>Check certificate</Button> : <>
+            <p className="text-xs text-on-surface-variant">Compare this SHA-256 fingerprint with the certificate on your Portainer server.</p>
+            <div className="break-all rounded border border-outline-variant p-2 font-mono text-xs">{fingerprint}</div>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={trusted} onChange={e => { setTrusted(e.target.checked); setTest(null); }} />
+              I trust this certificate
+            </label>
+            {credEdit && <Button variant="ghost" onClick={() => { resetManager(); setEndpoint(edit?.portainer_endpoint || 0); }}>Check replacement certificate</Button>}
+          </>}
+          {trusted && <>
+            <Label>Portainer authentication</Label>
+            <Select value={mode} onChange={e => { setMode(e.target.value); setSecret(""); setUsername(""); setTest(null); }}>
+              <option value="login">Username and password</option>
+              <option value="token">API token</option>
+            </Select>
+            {mode === "login" && <><Label>Portainer username</Label>
+              <Input value={username} autoComplete="off" placeholder="Portainer account" onChange={e => { setUsername(e.target.value); setTest(null); }} /></>}
+            <Label>{mode === "login" ? "Portainer password" : "Portainer API token"}</Label>
+            <Input type="password" autoComplete="new-password" value={secret} onChange={e => { setSecret(e.target.value); setTest(null); }}
+              placeholder={credEdit && fingerprint === edit?.portainer_pin ? "Leave blank to keep saved credentials" : "Required"} />
+            <p className="text-xs text-on-surface-variant">DockBack encrypts this credential for scheduled jobs and stack recovery. For MFA or SSO, use an API token. This account needs Docker access.</p>
+            {credEdit ? <p className="text-sm">Environment #{edit?.portainer_endpoint}. Add a new node to choose a different environment.</p> :
+              <Button variant="secondary" disabled={busy || !secret || (mode === "login" && !username.trim())} onClick={discover}>Discover environments</Button>}
+            {!!environments.length && <>
+              <Label>Docker environment</Label>
+              <Select value={endpoint} onChange={e => { setEndpoint(Number(e.target.value)); setTest(null); }}>
+                <option value={0}>Select an environment</option>
+                {environments.map(env => <option key={env.id} disabled={env.status === 2} value={env.id}>{env.name} · #{env.id} · {env.type === 2 ? "Agent" : "Direct"}{env.status === 2 ? " · offline" : ""}</option>)}
+              </Select>
+            </>}
+          </>}
+        </fieldset>}
         {transport === "ssh" && (
           <div className="space-y-2">
             <Label>Portainer server</Label>

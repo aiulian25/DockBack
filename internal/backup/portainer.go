@@ -115,6 +115,9 @@ func readPortainerFile(ctx context.Context, cli *client.Client, id, root, file s
 }
 
 func (e *Engine) portainerReader(ctx context.Context, cli *client.Client, id, nodeID, setting, root string, insp types.ContainerJSON) (hostFileReader, string, error) {
+	if m, ok := e.Reg.Manager(nodeID); ok {
+		return e.managerFiles(ctx, m, id, root, insp.Config.Labels["com.docker.compose.project"])
+	}
 	manager, link, ok := e.Reg.PortainerNode(nodeID)
 	if !ok {
 		return nil, "", errors.New("Portainer requires a local or SSH node")
@@ -220,3 +223,51 @@ func (e *Engine) portainerFilesForBackup(ctx context.Context, id, source string)
 }
 
 var regexpPortainerYAML = regexp.MustCompile("^[A-Za-z0-9_][A-Za-z0-9._ -]*[.]ya?ml$")
+
+// API nodes need no filesystem access on the Portainer server. Only serve
+// paths that belong to the manager-verified project and selected environment.
+func (e *Engine) managerFiles(ctx context.Context, m *dockercli.Manager, job, root, project string) (hostFileReader, string, error) {
+	if _, err := m.Verify(ctx); err != nil {
+		return nil, "", err
+	}
+	route := "stacks/" + path.Base(root)
+	var st portainerStack
+	if err := m.Call(ctx, route, nil, &st); err != nil {
+		return nil, "", err
+	}
+	if st.ID < 1 || fmt.Sprintf("/data/compose/%d", st.ID) != root || st.ProjectPath != root || st.EndpointID != m.EndpointID() || project == "" || st.Name != project || len(st.AdditionalFiles) > 0 {
+		return nil, "", errors.New("Portainer stack identity mismatch or multiple Compose files")
+	}
+	entry := path.Join(root, st.EntryPoint)
+	if !validPortainerFile(root, entry) || !regexpPortainerYAML.MatchString(path.Base(entry)) {
+		return nil, "", errors.New("invalid Portainer stack entry point")
+	}
+	var doc struct{ StackFileContent string }
+	if err := m.Call(ctx, route+"/file", nil, &doc); err != nil {
+		return nil, "", err
+	}
+	var env bytes.Buffer
+	for _, v := range st.Env {
+		if !variableName.MatchString(v.Name) || strings.ContainsAny(v.Value, "\r\n\x00") {
+			return nil, "", errors.New("unsupported Portainer variable")
+		}
+		fmt.Fprintf(&env, "%s=%s\n", v.Name, v.Value)
+	}
+	reader := func(ctx context.Context, file string, limit int64) ([]byte, error) {
+		var data []byte
+		switch file {
+		case entry:
+			data = []byte(doc.StackFileContent)
+		case root + "/stack.env":
+			data = env.Bytes()
+		default:
+			return nil, errors.New("file not in Portainer API definition")
+		}
+		if int64(len(data)) > limit {
+			return nil, errors.New("Portainer file too large")
+		}
+		e.logf(job, "INFO", "Read %s from Portainer API (%d bytes)", file, len(data))
+		return data, nil
+	}
+	return reader, root + "/stack.env", nil
+}

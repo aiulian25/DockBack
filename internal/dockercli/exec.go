@@ -245,7 +245,7 @@ func ExecStreamEnv(ctx context.Context, c *client.Client, id string, cmd, env []
 	if err != nil {
 		return fmt.Errorf("exec create: %w", err)
 	}
-	att, err := c.ContainerExecAttach(ctx, resp.ID, container.ExecStartOptions{})
+	att, err := attachExec(ctx, c, resp.ID)
 	if err != nil {
 		return fmt.Errorf("exec attach: %w", err)
 	}
@@ -384,6 +384,10 @@ func ExecStdinCapture(ctx context.Context, c *client.Client, id string, cmd []st
 	ctx, keepAlive, stop := idleContext(ctx, execIdleTimeout)
 	defer stop()
 
+	if nativeClient(c) {
+		return nativeImport(ctx, c, id, cmd, keepAliveReader{r: r, keepAlive: keepAlive})
+	}
+
 	resp, err := c.ContainerExecCreate(ctx, id, container.ExecOptions{
 		Cmd:          cmd,
 		AttachStdin:  true,
@@ -434,7 +438,7 @@ func ExecHook(ctx context.Context, c *client.Client, id string, cmd []string, us
 	if err != nil {
 		return nil, fmt.Errorf("exec create: %w", err)
 	}
-	att, err := c.ContainerExecAttach(ctx, resp.ID, container.ExecStartOptions{})
+	att, err := attachExec(ctx, c, resp.ID)
 	if err != nil {
 		return nil, fmt.Errorf("exec attach: %w", err)
 	}
@@ -642,7 +646,7 @@ func runMountProbe(ctx context.Context, c *client.Client, targetID string, paths
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", mountProbeScript(paths, withSizes)}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig, nil, nil, "")
 	if err != nil {
@@ -651,11 +655,11 @@ func runMountProbe(ctx context.Context, c *client.Client, targetID string, paths
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("mount probe sidecar attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		return nil, nil, nil, fmt.Errorf("mount probe sidecar start: %w", err)
 	}
@@ -742,7 +746,7 @@ func DetectSQLiteFiles(ctx context.Context, c *client.Client, targetID string, m
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig, nil, nil, "")
 	if err != nil {
@@ -751,11 +755,11 @@ func DetectSQLiteFiles(ctx context.Context, c *client.Client, targetID string, m
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("sqlite detect attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		return nil, fmt.Errorf("sqlite detect start: %w", err)
 	}
@@ -945,7 +949,7 @@ func SnapshotSQLite(ctx context.Context, c *client.Client, targetID string, dbPa
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig, nil, nil, "")
 	if err != nil {
@@ -953,12 +957,12 @@ func SnapshotSQLite(ctx context.Context, c *client.Client, targetID string, dbPa
 	}
 	sidecarID := created.ID
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("sqlite snapshot attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("sqlite snapshot start: %w", err)
@@ -1080,7 +1084,7 @@ func OverlaySQLiteRestore(ctx context.Context, c *client.Client, targetID string
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"sh", "-c", script},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
@@ -1093,12 +1097,12 @@ func OverlaySQLiteRestore(ctx context.Context, c *client.Client, targetID string
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{Stream: true, Stdin: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return nil, fmt.Errorf("sqlite overlay attach: %w", err)
 	}
 	defer att.Close()
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return nil, fmt.Errorf("sqlite overlay start: %w", err)
 	}
 	// Drain stdout CONCURRENTLY with the tar upload. The verification pass writes
@@ -1335,7 +1339,7 @@ func TarVolumesExcluding(ctx context.Context, c *client.Client, targetID string,
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: args, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
 		hostConfig,
 		nil, nil, "")
@@ -1344,14 +1348,14 @@ func TarVolumesExcluding(ctx context.Context, c *client.Client, targetID string,
 	}
 	sidecarID := created.ID
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{
 		Stream: true, Stdout: true, Stderr: true,
 	})
 	if err != nil {
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("sidecar attach: %w", err)
 	}
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		att.Close()
 		_ = removeContainer(c, sidecarID)
 		return nil, fmt.Errorf("sidecar start: %w", err)
@@ -1429,7 +1433,7 @@ func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarS
 	if err != nil {
 		return err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createStreamHelper(ctx, c,
 		&container.Config{
 			Image:     sidecarRef(),
 			Cmd:       []string{"tar", "-xf", "-", "-C", "/"},
@@ -1449,7 +1453,7 @@ func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarS
 	sidecarID := created.ID
 	defer removeContainer(c, sidecarID)
 
-	att, err := c.ContainerAttach(ctx, sidecarID, container.AttachOptions{
+	att, err := attachStreamHelper(ctx, c, sidecarID, container.AttachOptions{
 		Stream: true, Stdin: true, Stdout: true, Stderr: true,
 	})
 	if err != nil {
@@ -1457,7 +1461,7 @@ func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarS
 	}
 	defer att.Close()
 
-	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
+	if err := startStreamHelper(ctx, c, sidecarID, att); err != nil {
 		return fmt.Errorf("restore sidecar start: %w", err)
 	}
 	// Drain CONCURRENTLY with the upload, the same shape as the sqlite overlay
