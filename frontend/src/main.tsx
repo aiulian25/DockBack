@@ -47,6 +47,7 @@ const ContainerDetail = lazyPage(() => import("./pages/ContainerDetail"));
 const ContainerBackup = lazyPage(() => import("./pages/ContainerBackup"));
 const StackDetail = lazyPage(() => import("./pages/StackDetail"));
 const StackRestore = lazyPage(() => import("./pages/StackRestore"));
+const MountReview = lazyPage(() => import("./pages/MountReview"));
 const Backups = lazyPage(() => import("./pages/Backups"));
 const Insights = lazyPage(() => import("./pages/Insights"));
 const Recovery = lazyPage(() => import("./pages/Recovery"));
@@ -94,6 +95,7 @@ const router = createBrowserRouter([
   // that used to be modals. Routed so they are linkable and survive a reload.
   { path: "/servers/:id/stacks/:project", element: <Protected><StackDetail /></Protected> },
   { path: "/servers/:id/stacks/:project/restore", element: <Protected><StackRestore /></Protected> },
+  { path: "/backups/mounts", element: <Protected><MountReview /></Protected> },
   { path: "/backups", element: <Protected><Backups /></Protected> },
   { path: "/insights", element: <Protected><Insights /></Protected> },
   { path: "/recovery", element: <Protected><Recovery /></Protected> },

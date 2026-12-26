@@ -666,6 +666,48 @@ existing series, so anything already summing them keeps working and gains a free
 
 ---
 
+## Choose mounts for future backups
+
+Open **Backups → Review mounts**, select a server and search by container,
+stack or path. **Skipped last run** filters the latest recorded attempt per
+container. A matching source and destination in the manifest show what that
+run included or skipped. Shared paths are grouped on the selected server.
+They can have different choices in different containers.
+
+Choose **Include**, **Exclude** or **Automatic** per mount. Automatic lets
+the engine evaluate that path again on each run. **Remembered** means an
+earlier selection or an automatic first run saved a decision. A group change
+applies only to visible, editable rows. Docker labels can lock a selection.
+
+Choose **Review changes** to see every pending change across filters, then
+**Save**. Saving updates future backups without starting a run or enrolling
+containers in a schedule. Recheck choices when changing a source at the same
+container name and destination. Required volume sets, database dumps and
+shared copies still follow the engine's consistency rules. Verify recovery
+before relying on a backup that omits data.
+
+### Include bind mounts by folder
+
+In **Backups → Review mounts**, select a server. Under **Include by folder**,
+choose a parent of one of its bind sources. **Outside folders** narrows the
+list to the remaining bind paths. Use **Preview matches** to check the paths
+inside your folders and set individual exceptions. Select **Review changes**
+and **Save** to apply everything together.
+
+A rule for `/srv/apps` includes `/srv/apps/wiki/config` on that server, even
+if Docker cannot measure its size or it exceeds the normal limit. The rule
+leaves `/srv/apps-old` and a mount of `/srv/apps` itself outside the group.
+It also leaves named volumes, other servers and ineligible system mounts
+alone. Only existing container mounts are used. The folder itself is never
+mounted or scanned by the rule.
+
+The rule applies at backup time to future matching mounts. It does not
+schedule new containers. Older remembered defaults, including exclusions,
+give way to folder rules. Choose **Exclude** to keep an exception, or
+**Automatic** to inherit the rule again. Explicit choices, label policies
+and recovery safeguards still take priority. Removing a rule restores the
+previous choices wherever no other rule applies.
+
 ## Configuration (environment)
 
 | Variable | Default | Notes |

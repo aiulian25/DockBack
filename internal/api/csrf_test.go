@@ -55,6 +55,7 @@ func TestCSRFRequiredOnMutations(t *testing.T) {
 		{"DELETE", "/api/nodes/n1"},
 		{"POST", "/api/nodes/n1/stacks/proj/backup"},
 		{"POST", "/api/nodes/n1/stacks/proj/restore"},
+		{"PUT", "/api/nodes/n1/mount-review"},
 		{"PUT", "/api/nodes/n1/containers/c1/hooks"},
 		{"PUT", "/api/nodes/n1/containers/c1/pause-mode"},
 		{"PUT", "/api/nodes/n1/containers/c1/policy"},

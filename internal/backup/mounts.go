@@ -242,6 +242,7 @@ func MountSelectionKey(nodeID, name string) string { return mountSelKey(nodeID, 
 type storedMountSelection struct {
 	Selected []string `json:"selected"`
 	Offered  []string `json:"offered"`
+	Reviewed []string `json:"reviewed,omitempty"`
 }
 
 // loadMountSelection returns the remembered selection and the candidate set it
@@ -249,25 +250,30 @@ type storedMountSelection struct {
 // recorded, which callers must treat as "unknown", never as "empty".
 func (e *Engine) loadMountSelection(nodeID, name string) (sel []string, offered map[string]bool, ok bool) {
 	v, _ := e.Store.GetSetting(mountSelKey(nodeID, name), "")
+	sel, offered, _, ok = decodeSelection(v)
+	return
+}
+
+func decodeSelection(v string) (sel []string, offered, reviewed map[string]bool, ok bool) {
 	if v == "" {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	// The original shape was a bare array. It is still written by nothing, but it
 	// is still READ from every installation that predates this.
 	if json.Unmarshal([]byte(v), &sel) == nil {
-		return sel, nil, true
+		return sel, nil, nil, true
 	}
 	var stored storedMountSelection
 	if json.Unmarshal([]byte(v), &stored) != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	return stored.Selected, setOf(stored.Offered), true
+	return stored.Selected, setOf(stored.Offered), setOf(stored.Reviewed), true
 }
 
 // saveMountSelection records the choice together with what was on offer when it
 // was made. offered may be nil only where the caller genuinely cannot know it.
 func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) {
-	b, _ := json.Marshal(storedMountSelection{Selected: sel, Offered: offered})
+	b, _ := json.Marshal(storedMountSelection{Selected: sel, Offered: offered, Reviewed: offered})
 	_ = e.Store.SetSetting(mountSelKey(nodeID, name), string(b))
 }
 
@@ -277,7 +283,7 @@ func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) 
 func candidateMountDests(mounts []dockercli.Mount) []string {
 	var out []string
 	for _, m := range mounts {
-		if m.Destination == "" {
+		if m.Destination == "" || dockercli.MemberReadsAsOption(m.Destination) {
 			continue
 		}
 		switch m.Type {
@@ -388,7 +394,8 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 	cancel()
 	unreadableSet := setOf(unreadable)
 
-	sel, offered, hasSel := e.loadMountSelection(nodeID, name)
+	raw, _ := e.Store.GetSetting(mountSelKey(nodeID, name), "")
+	sel, offered, reviewed, hasSel, folders := effectiveMountSelection(raw, cands, e.mountFolders(nodeID), insp.Config.Labels)
 	selSet := setOf(sel)
 	thr := e.bindSkipThreshold(nodeID, name)
 	for i := range cands {
@@ -418,6 +425,15 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 				cands[i].Reason = "excluded by the saved selection; this application needs the data for full recovery"
 			}
 		}
+		if d := cands[i].Destination; folders[d] != "" {
+			cands[i].Reason = "included by folder rule " + folders[d]
+		} else if reviewed[d] && !selSet[d] {
+			if offered[d] && !requiredRecoveryMount(insp.Config.Image, d) {
+				cands[i].Reason = "excluded by mount review"
+			} else if cands[i].Reason == newlyOfferedReason {
+				cands[i].Reason = "automatic mount selection"
+			}
+		}
 	}
 	// PLAN §4.1: a DB engine's data dir is captured via a consistent dump, not a
 	// raw copy — so show it unselected with that reason (unless the user has
@@ -440,7 +456,7 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 		}
 		dumpedMounts := setOf(mountsHolding(dir, destinations))
 		for i := range cands {
-			if dumpedMounts[cands[i].Destination] && !selSet[cands[i].Destination] {
+			if dumpedMounts[cands[i].Destination] && (!selSet[cands[i].Destination] || folders[cands[i].Destination] != "") {
 				cands[i].Selected = false
 				cands[i].Reason = "captured via consistent " + eng + " dump — raw copy skipped"
 			}
@@ -578,11 +594,11 @@ func (e *Engine) includeNewlyOffered(ctx context.Context, cli *client.Client, co
 		}
 		on, why := sizeDefaultSelected(m, thr)
 		if !on {
-			e.logf(id, "INFO", "Leaving out %s — it was not on the list when this container's mount selection was saved, and %s", m.Destination, why)
+			e.logf(id, "INFO", "Leaving out %s — automatic selection: %s", m.Destination, why)
 			continue
 		}
 		chosen[m.Destination] = true
-		e.logf(id, "INFO", "Including %s — it was not on the list when this container's mount selection was saved, so it is captured rather than silently left out", m.Destination)
+		e.logf(id, "INFO", "Including %s — automatic mount selection", m.Destination)
 	}
 }
 
@@ -898,6 +914,14 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	// PostgreSQL 18 is a folder above the data directory, not the directory itself.
 	dumpedMounts := setOf(mountsHolding(dumpedDataDir, offeredNow))
 
+	key := mountSelKey(opts.NodeID, name)
+	raw, _ := e.Store.GetSetting(key, "")
+	var labels map[string]string
+	if insp.Config != nil {
+		labels = insp.Config.Labels
+	}
+	sel, offered, reviewed, hasSelection, folders := effectiveMountSelection(raw, cands, e.mountFolders(opts.NodeID), labels)
+	saved := setOf(sel)
 	var chosen map[string]bool
 	switch {
 	case opts.IncludeMounts != nil:
@@ -905,10 +929,14 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 		// A stack run's shared-bind dedup (F83) computes a one-run selection —
 		// never let it overwrite what the user actually chose.
 		if !opts.SelectionEphemeral {
+			reviewed = nil
 			e.saveMountSelection(opts.NodeID, name, opts.IncludeMounts, offeredNow)
+		} else if hasSelection {
+			e.includeNewlyOffered(ctx, cli, opts.ContainerID, cands, offered, chosen, thr, id)
+			e.includeRecoveryMounts(insp, cands, chosen, offered, true, id)
 		}
 	default:
-		if sel, offered, ok := e.loadMountSelection(opts.NodeID, name); ok {
+		if hasSelection {
 			chosen = setOf(sel)
 			// A run must capture what the picker would show: a mount that was not
 			// on offer when this selection was saved is not an exclusion, and the
@@ -923,7 +951,9 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			for d := range chosen {
 				keep = append(keep, d)
 			}
-			e.saveMountSelection(opts.NodeID, name, keep, offeredNow)
+			// A slow first measurement must never replace a concurrent review.
+			value, _ := json.Marshal(storedMountSelection{Selected: keep, Offered: offeredNow})
+			_ = e.Store.SetSettingsIf(map[string]string{key: ""}, map[string]string{key: string(value)})
 		}
 	}
 
@@ -931,7 +961,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	// engine's raw data directory (a live-file copy is frequently corrupt). Honor
 	// an explicit opt-in if the user really wants the raw files too.
 	for _, m := range cands {
-		explicit := opts.IncludeMounts != nil && setOf(opts.IncludeMounts)[m.Destination]
+		explicit := opts.IncludeMounts != nil && !opts.SelectionEphemeral && setOf(opts.IncludeMounts)[m.Destination]
 		if !dumpedMounts[m.Destination] || !chosen[m.Destination] || explicit {
 			continue
 		}
@@ -970,6 +1000,10 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			}
 			reason := "excluded from the mount selection"
 			switch {
+			case opts.SelectionEphemeral && folders[m.Destination] != "":
+				reason = "shared bind assigned to another stack member"
+			case reviewed[m.Destination] && offered[m.Destination] && !saved[m.Destination]:
+				reason = "excluded by mount review"
 			case m.Type == "bind" && m.SizeKnown && m.SizeBytes > thr:
 				reason = fmt.Sprintf("large bind (%s) excluded by default — select it to include", humanBytes(m.SizeBytes))
 			case m.Type == "bind" && !m.SizeKnown:
