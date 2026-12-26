@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useBlocker } from "react-router-dom";
 import { ArrowLeft, Folder, HardDrive, RefreshCw } from "lucide-react";
-import { api, MountChoice, Node, ReviewContainer, ReviewMount } from "../api";
+import { api, MountChoice, MountSnapshot, Node, ReviewContainer, ReviewMount } from "../api";
 import { Button, Select } from "../components/ui";
 
 type Row = { c: ReviewContainer; m: ReviewMount; key: string };
@@ -9,10 +9,27 @@ const labels = { auto: "Automatic", include: "Include", exclude: "Exclude" };
 const results = { included: "In backup", skipped: "Skipped", failed: "Run failed", unknown: "No matching record" };
 const original = (m: ReviewMount) => m.remembered ? "Remembered · " + labels[m.choice] : labels[m.choice];
 
+// Match directory components exactly as the Linux backup engine does.
+// A broad bind of the rule root itself stays in the individual review.
+function inside(m: ReviewMount, folders: string[]) {
+  return m.type === "bind" && !/\/(?:\.{1,2}\/|\.{1,2}$|\/)|\/$/.test(m.source)
+    && folders.some(folder => m.source.startsWith(folder + "/"));
+}
+
+function inherits(c: ReviewContainer, m: ReviewMount, folders: string[], edit?: MountChoice) {
+  return !c.locked && inside(m, folders) && (edit ? edit === "auto" : m.remembered || m.choice === "auto");
+}
+
 export default function MountReview() {
   const [nodes, setNodes] = useState<Node[]>([]);
   const [node, setNode] = useState("");
-  const [data, setData] = useState<ReviewContainer[]>([]);
+  const [snapshot, setSnapshot] = useState<MountSnapshot>();
+  const [folders, setFolders] = useState<string[]>([]);
+  const data = snapshot?.containers ?? [];
+  const saved = snapshot?.folders ?? [];
+  const added = folders.filter(f => !saved.includes(f));
+  const removed = saved.filter(f => !folders.includes(f));
+  const folderChanges = added.length + removed.length;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -22,7 +39,7 @@ export default function MountReview() {
   const [review, setReview] = useState(false);
   const [edits, setEdits] = useState<Record<string, MountChoice>>({});
   const [refresh, setRefresh] = useState(0);
-  const count = Object.keys(edits).length;
+  const count = Object.keys(edits).length + folderChanges;
   const blocker = useBlocker(count > 0);
   useEffect(() => {
     if (blocker.state !== "blocked") return;
@@ -34,7 +51,8 @@ export default function MountReview() {
     let active = true;
     setLoading(true);
     setError("");
-    setData([]);
+    setSnapshot(undefined);
+    setFolders([]);
     async function load() {
       if (!node) {
         const list = await api.nodes();
@@ -43,7 +61,11 @@ export default function MountReview() {
         if (list.length) { setNode(list[0].id); return; }
       } else {
         const list = await api.mountReview(node);
-        if (active) setData(list);
+        if (active) {
+          setSnapshot(list);
+          setFolders(list.folders);
+          setFilter(list.folders.length ? "outside" : "all");
+        }
       }
       if (active) setLoading(false);
     }
@@ -69,11 +91,40 @@ export default function MountReview() {
     return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [data]);
 
+  const rows = groups.flatMap(([, entries]) => entries);
+  const bindSources = groups.map(([, entries]) => entries[0].m).filter(m => m.type === "bind");
+  const outside = bindSources.filter(m => !inside(m, folders)).length;
+  const exceptions = rows.filter(({ c, m, key }) => inside(m, folders) && !inherits(c, m, folders, edits[key])).length;
+  const rememberedExclusions = rows.filter(({ c, m, key }) => m.remembered && m.choice === "exclude"
+    && !inside(m, saved) && inherits(c, m, folders, edits[key])).length;
+  const suggestions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const [, entries] of groups) {
+      const m = entries[0].m;
+      if (m.type !== "bind") continue;
+      for (let pos = m.source.lastIndexOf("/"); pos > 0; pos = m.source.lastIndexOf("/", pos - 1)) {
+        const parent = m.source.slice(0, pos);
+        counts.set(parent, (counts.get(parent) ?? 0) + 1);
+      }
+    }
+    return (snapshot?.suggestions ?? []).map(path => ({ path, count: counts.get(path) ?? 0 }))
+      .sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
+  }, [snapshot, groups]);
+
+  function updateFolders(next: string[]) {
+    setFolders(next);
+    setQuery("");
+    setFilter(next.length ? "outside" : "all");
+    setNotice("");
+  }
+
   const search = query.trim().toLowerCase();
   const visible = groups.map(([source, rows]) => ({
     source, total: rows.length,
-    rows: rows.filter(({ c, m, key }) => review ? !!edits[key] :
-      (filter === "all" || filter === m.result || filter === m.type ||
+    rows: rows.filter(({ c, m, key }) => review ? !!edits[key] || inside(m, saved) !== inside(m, folders) :
+      (filter === "all" || (filter === "outside" && m.type === "bind" && !inside(m, folders)) ||
+        (filter === "inside" && inside(m, folders)) ||
+        (filter === "exceptions" && inside(m, folders) && !inherits(c, m, folders, edits[key])) || filter === m.result || filter === m.type ||
         (filter === "shared" && rows.length > 1) || (filter === "stopped" && c.state !== "running")) &&
       [c.name, c.stack, m.source, m.name, m.destination].some(v => v.toLowerCase().includes(search))),
   })).filter(g => g.rows.length);
@@ -91,7 +142,7 @@ export default function MountReview() {
   }
 
   function reset() {
-    setEdits({}); setReview(false); setNotice(""); setError("");
+    setEdits({}); setFolders(saved); setReview(false); setNotice(""); setError("");
   }
 
   async function save() {
@@ -103,12 +154,15 @@ export default function MountReview() {
       }
       return Object.keys(choices).length ? [{ id: c.id, revision: c.revision, choices }] : [];
     });
+    if (!snapshot) return;
     setSaving(true);
     setError("");
     try {
-      const res = await api.saveMountReview(node, changes);
+      const res = folderChanges
+        ? await api.saveMountReview(node, changes, { paths: folders, revision: snapshot.revision })
+        : await api.saveMountReview(node, changes);
       reset();
-      setNotice(`Saved ${res.saved} mount choice${res.saved === 1 ? "" : "s"}. No backup was started.`);
+      setNotice(`Saved ${res.saved} change${res.saved === 1 ? "" : "s"}. No backup was started.`);
       setRefresh(n => n + 1);
     } catch (e) { setError((e as Error).message); }
     finally { setSaving(false); }
@@ -120,7 +174,7 @@ export default function MountReview() {
     </Link>
     <h1 className="text-2xl font-bold">Review mounts</h1>
     <p className="max-w-4xl text-sm text-on-surface-variant">
-      Choose what future backups of each container should capture. Automatic follows DockBack’s defaults for bind sizes, named volumes and recovery.
+      Choose what future backups of each container should capture. Automatic follows the server’s folder rules, then DockBack’s defaults.
       Remembered choices may come from a previous backup or a manual selection. Shared sources are grouped for comparison.
     </p>
     <details className="text-sm text-on-surface-variant">
@@ -136,6 +190,8 @@ export default function MountReview() {
       <input type="search" aria-label="Search mounts" placeholder="Search container, stack or path" disabled={review} value={query}
         onChange={e => setQuery(e.target.value)} className="min-w-0 rounded border border-outline-variant bg-surface-lowest px-3 py-2 text-sm" />
       <Select aria-label="Filter mounts" value={filter} disabled={review} onChange={e => setFilter(e.target.value)}>
+        <option value="outside">Outside folders · {outside} paths</option>
+        <option value="inside">Inside folders</option><option value="exceptions">Individual choices and labels</option>
         <option value="all">All mounts</option><option value="skipped">Skipped last run</option>
         <option value="failed">Failed runs</option><option value="unknown">No matching record</option>
         <option value="shared">Shared sources</option><option value="bind">Bind mounts</option>
@@ -145,6 +201,36 @@ export default function MountReview() {
         <RefreshCw size={15} /> Reload
       </Button>
     </div>
+    {snapshot && <section className="space-y-3 rounded-lg border border-outline-variant bg-surface-container p-4 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <Folder size={17} className="text-primary" />
+        <h2 className="font-semibold">Include by folder</h2>
+        <span className="ml-auto text-xs text-on-surface-variant">{bindSources.length - outside} of {bindSources.length} bind paths inside · {exceptions} individual choices or labels</span>
+      </div>
+      <p className="text-on-surface-variant">Include current and future bind mounts below a host folder, even when their size is unknown or above the limit.
+        A mount of the folder itself stays separate. Files outside container mounts are never scanned. Explicit choices and Docker labels take priority.</p>
+      {!review && <Select aria-label="Add folder rule" value="" disabled={!suggestions.some(s => !folders.includes(s.path))}
+        onChange={e => updateFolders([...folders, e.target.value])}>
+        <option value="" disabled>Choose a parent folder on this server…</option>
+        {suggestions.filter(s => !folders.includes(s.path)).map(s =>
+          <option key={s.path} value={s.path}>{s.path} · {s.count} {s.count === 1 ? "path" : "paths"}</option>)}
+      </Select>}
+      {[...folders, ...removed].map(f => <div key={f} className="flex flex-wrap items-center gap-2 rounded bg-surface-lowest px-3 py-2">
+        <code className="min-w-0 flex-1 break-all">{f}</code>
+        <span className="text-xs text-on-surface-variant">{removed.includes(f) ? "Remove rule" : added.includes(f) ? "New rule" : "Saved"}</span>
+        {!review && <Button size="sm" variant="ghost" aria-label={removed.includes(f) ? "Restore " + f : "Remove " + f}
+          onClick={() => updateFolders(removed.includes(f) ? [...folders, f] : folders.filter(dir => dir !== f))}>
+          {removed.includes(f) ? "Undo" : "Remove"}
+        </Button>}
+      </div>)}
+      {!!folders.length && !review && <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant={filter === "outside" ? "primary" : "secondary"} onClick={() => { setQuery(""); setFilter("outside"); }}>Outside folders ({outside})</Button>
+        <Button size="sm" variant={filter === "inside" ? "primary" : "secondary"} onClick={() => { setQuery(""); setFilter("inside"); }}>Preview matches</Button>
+        <Button size="sm" variant="ghost" onClick={() => { setQuery(""); setFilter("all"); }}>All mounts</Button>
+      </div>}
+      {rememberedExclusions > 0 && <p className="text-warning">{rememberedExclusions} previously remembered exclusions will be included. Check the preview and choose Exclude for any you want to keep out.</p>}
+      {!!removed.length && <p>Removing a rule restores the underlying mount choices unless another folder rule applies.</p>}
+    </section>}
     {notice && <div role="status" className="text-sm text-primary">{notice}</div>}
     <div className="sticky top-0 z-10 space-y-2 rounded border border-outline-variant bg-surface-container p-3 text-sm">
       <div className="flex flex-wrap items-center gap-3">
@@ -161,7 +247,7 @@ export default function MountReview() {
       {review && exclusions > 0 && <p className="text-warning">You chose Exclude for {exclusions} {exclusions === 1 ? "mount" : "mounts"}. Check that you can recover any data you need.</p>}
       {error && <div role="alert" className="text-error">{error}</div>}
     </div>
-    {!loading && !error && !visible.length && <p>{node ? "No eligible mounts match this view." : "Add a server to review its mounts."}</p>}
+    {!loading && !error && !visible.length && <p>{review ? "No current mounts change. The rule still applies to future mounts." : filter === "outside" && !search && folders.length ? "No bind paths outside the selected folders." : node ? "No eligible mounts match this view." : "Add a server to review its mounts."}</p>}
     {visible.map(({ source, total, rows }) => {
       const m = rows[0].m;
       const title = m.type === "volume" ? m.name : m.source;
@@ -185,12 +271,12 @@ export default function MountReview() {
             <div className={m.result === "failed" ? "text-error" : m.result === "included" ? "text-primary" : ""}>{results[m.result]}</div>
             {c.last > 0 && new Date(c.last * 1000).toLocaleString()}
           </div>
-          <div>{edits[key] && <div className="mb-1 text-xs text-primary">From {original(m)}</div>}
-            {review ? <strong>{labels[edits[key]]}</strong> : c.locked ? <span>Managed by label · {labels[m.choice]}</span> :
+          <div>{(edits[key] || review) && <div className="mb-1 text-xs text-on-surface-variant">From {inherits(c, m, saved) ? "Include by folder" : original(m)}</div>}
+            {review ? <strong>{inherits(c, m, folders, edits[key]) ? "Include by folder" : c.locked ? "Managed by label" : edits[key] ? labels[edits[key]] : original(m)}</strong> : c.locked ? <span>Managed by label · {labels[m.choice]}</span> :
               <Select aria-label={`${c.name} ${m.destination}`} value={edits[key] ?? (m.remembered ? "original" : m.choice)}
                 onChange={e => change([{ c, m, key }], e.target.value)}>
-                {m.remembered && <option value="original">{original(m)}</option>}
-                <option value="auto">Automatic</option><option value="include">Include</option><option value="exclude">Exclude</option>
+                {m.remembered && <option value="original">{inside(m, folders) ? "Include by folder" : original(m)}</option>}
+                <option value="auto">{inside(m, folders) ? (m.remembered ? "Reset to folder default" : "Include by folder") : "Automatic"}</option><option value="include">Include</option><option value="exclude">Exclude</option>
               </Select>}
           </div>
         </div>)}

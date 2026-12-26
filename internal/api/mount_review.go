@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
+	"sort"
 
 	"dockback/internal/backup"
 	"dockback/internal/dockercli"
@@ -81,13 +83,34 @@ func (c *reviewContainer) annotate(b *store.Backup) {
 	}
 }
 
+type folderEdit struct {
+	Paths    []string `json:"paths"`
+	Revision string   `json:"revision"`
+}
+
+type mountSnapshot struct {
+	Containers  []reviewContainer `json:"containers"`
+	Folders     []string          `json:"folders"`
+	Suggestions []string          `json:"suggestions"`
+	Revision    string            `json:"revision"`
+}
+
+// Include every eligible container in the revision. A rule may affect rows
+// outside the current UI filter, or even an entirely new container.
+func snapshotRevision(node, raw string, revisions []string) string {
+	sort.Strings(revisions)
+	b, _ := json.Marshal([]any{node, raw, revisions})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
 func (s *Server) handleMountReview(w http.ResponseWriter, r *http.Request) {
 	node := r.PathValue("id")
 	var body struct {
 		Changes []reviewChange `json:"changes"`
+		Folders *folderEdit    `json:"folders"`
 	}
-	if r.Method == http.MethodPut && (readJSON(r, &body) != nil || len(body.Changes) == 0) {
-		errJSON(w, 400, "Choose at least one mount")
+	if r.Method == http.MethodPut && (readJSON(r, &body) != nil || len(body.Changes) == 0 && body.Folders == nil) {
+		errJSON(w, 400, "Choose at least one mount or folder")
 		return
 	}
 	cli, err := s.reg.Get(node)
@@ -100,10 +123,10 @@ func (s *Server) handleMountReview(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 502, err.Error())
 		return
 	}
-	s.applyMountReview(w, r, node, containers, body.Changes)
+	s.applyMountReview(w, r, node, containers, body.Changes, body.Folders)
 }
 
-func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node string, containers []*dockercli.Container, changes []reviewChange) {
+func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node string, containers []*dockercli.Container, changes []reviewChange, folders *folderEdit) {
 	pending := map[string]reviewChange{}
 	for _, edit := range changes {
 		if _, ok := pending[edit.ID]; ok || edit.ID == "" || len(edit.Choices) == 0 {
@@ -113,7 +136,20 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 		pending[edit.ID] = edit
 	}
 	const conflict = "Mounts or choices changed. Reload and review before saving."
-	expected, values := map[string]string{}, map[string]string{}
+	folderKey := backup.MountFoldersKey(node)
+	folderRaw, err := s.store.GetSetting(folderKey, "")
+	if err != nil {
+		errJSON(w, 500, "Could not read folder rules")
+		return
+	}
+	current, err := backup.ParseMountFolders(folderRaw)
+	if err != nil {
+		errJSON(w, 500, "Unreadable folder rules")
+		return
+	}
+	var revisions []string
+	suggestions := map[string]bool{}
+	expected, values := map[string]string{folderKey: folderRaw}, map[string]string{}
 	result := []reviewContainer{}
 	count := 0
 	for _, c := range containers {
@@ -121,7 +157,7 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 			continue
 		}
 		edit, editing := pending[c.ID]
-		if r.Method == http.MethodPut && !editing {
+		if r.Method == http.MethodPut && !editing && folders == nil {
 			continue
 		}
 		key := backup.MountSelectionKey(node, c.Name)
@@ -134,6 +170,22 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 		if err != nil {
 			errJSON(w, 500, "Unreadable mount settings for "+c.Name)
 			return
+		}
+		if len(entry.Mounts) > 0 {
+			revisions = append(revisions, entry.Revision)
+			if folders != nil {
+				expected[key] = raw
+			}
+			for _, row := range entry.Mounts {
+				if row.Type != "bind" || entry.Locked || !path.IsAbs(row.Source) || path.Clean(row.Source) != row.Source {
+					continue
+				}
+				for parent := path.Dir(row.Source); parent != "/"; parent = path.Dir(parent) {
+					if backup.ValidMountFolder(parent) {
+						suggestions[parent] = true
+					}
+				}
+			}
 		}
 		if editing {
 			if entry.Locked {
@@ -152,7 +204,7 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 			expected[key], values[key] = raw, next
 			delete(pending, c.ID)
 			count += len(edit.Choices)
-		} else if len(entry.Mounts) > 0 {
+		} else if r.Method == http.MethodGet && len(entry.Mounts) > 0 {
 			b, err := s.store.LastMountBackup(node, c.Name)
 			if err != nil {
 				errJSON(w, 500, "Could not read backup history")
@@ -164,13 +216,54 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 			result = append(result, entry)
 		}
 	}
+	revision := snapshotRevision(node, folderRaw, revisions)
 	if r.Method == http.MethodGet {
+		if r.URL.Query().Get("folders") == "1" {
+			paths := make([]string, 0, len(suggestions))
+			for dir := range suggestions {
+				paths = append(paths, dir)
+			}
+			sort.Strings(paths)
+			writeJSON(w, 200, mountSnapshot{Containers: result, Folders: current, Suggestions: paths, Revision: revision})
+			return
+		}
 		writeJSON(w, 200, result)
 		return
 	}
 	if len(pending) > 0 {
 		errJSON(w, 409, conflict)
 		return
+	}
+	if folders != nil {
+		if folders.Revision != revision {
+			errJSON(w, 409, conflict)
+			return
+		}
+		raw, _ := json.Marshal(folders.Paths)
+		paths, err := backup.ParseMountFolders(string(raw))
+		if err != nil {
+			errJSON(w, 400, err.Error())
+			return
+		}
+		// A new rule must be a real parent seen in the preview. Keep valid
+		// existing rules even if their last container has been removed.
+		before := map[string]bool{}
+		for _, dir := range current {
+			before[dir] = true
+		}
+		for _, dir := range paths {
+			if !before[dir] && !suggestions[dir] {
+				errJSON(w, 400, "Choose a parent of an eligible bind mount")
+				return
+			}
+			if !before[dir] {
+				count++
+			}
+			delete(before, dir)
+		}
+		count += len(before)
+		encoded, _ := json.Marshal(paths)
+		values[folderKey] = string(encoded)
 	}
 	if err := s.store.SetSettingsIf(expected, values); err != nil {
 		if errors.Is(err, store.ErrSettingsChanged) {
@@ -180,6 +273,6 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 		}
 		return
 	}
-	_ = s.store.Audit(userFrom(r), "mounts.review", node, fmt.Sprintf("%d choices across %d containers", count, len(values)))
+	_ = s.store.Audit(userFrom(r), "mounts.review", node, fmt.Sprintf("%d changes, %d containers edited, folder rules updated=%t", count, len(changes), folders != nil))
 	writeJSON(w, 200, map[string]int{"saved": count})
 }

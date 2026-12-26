@@ -788,7 +788,7 @@ func (s *Server) stackRecordedBase(nodeID, project string) string {
 // sharedBindDedup plans one-capture-per-shared-bind for a stack run (F83).
 // For every host bind Source mounted by two or more members, a deterministic
 // owner is chosen (backup.SharedBindOwner precedence); every OTHER member with
-// a STORED mount selection gets a one-run selection with that bind removed.
+// a saved selection or a matching folder rule gets a one-run selection with that bind removed.
 // Returns (name -> one-run IncludeMounts, owner-name set, log lines).
 //
 // Members without a stored selection are left on the size-based default: the
@@ -799,7 +799,7 @@ func (s *Server) sharedBindDedup(nodeID string, members []*dockercli.Container) 
 	selList := map[string][]string{}
 	selSet := map[string]map[string]bool{}
 	for _, c := range members {
-		if sel, ok := s.engine.MountSelection(nodeID, c.Name); ok {
+		if sel, ok := s.engine.InventorySelection(nodeID, c); ok {
 			selList[c.Name] = sel
 			m := make(map[string]bool, len(sel))
 			for _, d := range sel {
@@ -1247,7 +1247,7 @@ func (s *Server) stackServiceOptionsFor(nodeID string, c *dockercli.Container, s
 	if row.BackupOptions.Compression == "" {
 		row.BackupOptions.Compression = "balanced"
 	}
-	if sel, ok := s.engine.MountSelection(nodeID, c.Name); ok {
+	if sel, ok := s.engine.InventorySelection(nodeID, c); ok {
 		row.MountsSelected = len(sel)
 	}
 	// F83: shared binds another container's recent backups already capture.

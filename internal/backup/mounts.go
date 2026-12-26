@@ -273,7 +273,7 @@ func decodeSelection(v string) (sel []string, offered, reviewed map[string]bool,
 // saveMountSelection records the choice together with what was on offer when it
 // was made. offered may be nil only where the caller genuinely cannot know it.
 func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) {
-	b, _ := json.Marshal(storedMountSelection{Selected: sel, Offered: offered})
+	b, _ := json.Marshal(storedMountSelection{Selected: sel, Offered: offered, Reviewed: offered})
 	_ = e.Store.SetSetting(mountSelKey(nodeID, name), string(b))
 }
 
@@ -395,7 +395,7 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 	unreadableSet := setOf(unreadable)
 
 	raw, _ := e.Store.GetSetting(mountSelKey(nodeID, name), "")
-	sel, offered, reviewed, hasSel := decodeSelection(raw)
+	sel, offered, reviewed, hasSel, folders := effectiveMountSelection(raw, cands, e.mountFolders(nodeID), insp.Config.Labels)
 	selSet := setOf(sel)
 	thr := e.bindSkipThreshold(nodeID, name)
 	for i := range cands {
@@ -425,7 +425,9 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 				cands[i].Reason = "excluded by the saved selection; this application needs the data for full recovery"
 			}
 		}
-		if d := cands[i].Destination; reviewed[d] && !selSet[d] {
+		if d := cands[i].Destination; folders[d] != "" {
+			cands[i].Reason = "included by folder rule " + folders[d]
+		} else if reviewed[d] && !selSet[d] {
 			if offered[d] && !requiredRecoveryMount(insp.Config.Image, d) {
 				cands[i].Reason = "excluded by mount review"
 			} else if cands[i].Reason == newlyOfferedReason {
@@ -454,7 +456,7 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 		}
 		dumpedMounts := setOf(mountsHolding(dir, destinations))
 		for i := range cands {
-			if dumpedMounts[cands[i].Destination] && !selSet[cands[i].Destination] {
+			if dumpedMounts[cands[i].Destination] && (!selSet[cands[i].Destination] || folders[cands[i].Destination] != "") {
 				cands[i].Selected = false
 				cands[i].Reason = "captured via consistent " + eng + " dump — raw copy skipped"
 			}
@@ -914,7 +916,11 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 
 	key := mountSelKey(opts.NodeID, name)
 	raw, _ := e.Store.GetSetting(key, "")
-	sel, offered, reviewed, hasSelection := decodeSelection(raw)
+	var labels map[string]string
+	if insp.Config != nil {
+		labels = insp.Config.Labels
+	}
+	sel, offered, reviewed, hasSelection, folders := effectiveMountSelection(raw, cands, e.mountFolders(opts.NodeID), labels)
 	saved := setOf(sel)
 	var chosen map[string]bool
 	switch {
@@ -955,7 +961,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	// engine's raw data directory (a live-file copy is frequently corrupt). Honor
 	// an explicit opt-in if the user really wants the raw files too.
 	for _, m := range cands {
-		explicit := opts.IncludeMounts != nil && setOf(opts.IncludeMounts)[m.Destination]
+		explicit := opts.IncludeMounts != nil && !opts.SelectionEphemeral && setOf(opts.IncludeMounts)[m.Destination]
 		if !dumpedMounts[m.Destination] || !chosen[m.Destination] || explicit {
 			continue
 		}
@@ -994,6 +1000,8 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			}
 			reason := "excluded from the mount selection"
 			switch {
+			case opts.SelectionEphemeral && folders[m.Destination] != "":
+				reason = "shared bind assigned to another stack member"
 			case reviewed[m.Destination] && offered[m.Destination] && !saved[m.Destination]:
 				reason = "excluded by mount review"
 			case m.Type == "bind" && m.SizeKnown && m.SizeBytes > thr:

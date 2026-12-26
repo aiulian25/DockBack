@@ -18,7 +18,7 @@ beforeEach(async () => {
   holder = document.createElement("div");
   root = createRoot(holder);
   vi.spyOn(api, "nodes").mockResolvedValue([{ id: "one", name: "One" }, { id: "two", name: "Two" }] as Node[]);
-  vi.spyOn(api, "mountReview").mockResolvedValue(fixtures);
+  vi.spyOn(api, "mountReview").mockResolvedValue({ containers: fixtures, folders: [], suggestions: ["/srv"], revision: "snapshot" });
   vi.spyOn(api, "saveMountReview").mockResolvedValue({ saved: 1 });
   await act(async () => { root.render(<RouterProvider router={createMemoryRouter([{ path: "/", element: <MountReview /> }])} />); });
 });
@@ -70,4 +70,48 @@ it("leaves label-managed siblings alone and keeps pending changes on conflict", 
   await click("Discard");
   expect(select("worker /config").value).toBe("auto");
   expect(select("Server").disabled).toBe(false);
+});
+
+it("filters to outside binds and reviews a folder with a per-container exception", async () => {
+  const other = ["/srv", "/srv-old/config", "/offsite/photos"].map((source, i) => ({
+    ...fixtures[1].mounts[0], source, destination: "/path" + i,
+  }));
+  const containers = [...fixtures, {
+    ...fixtures[1], id: "more", name: "more",
+    mounts: [...other, { ...other[0], destination: "/vol", type: "volume" as const, name: "store" }],
+  }];
+  vi.mocked(api.mountReview).mockResolvedValue({ containers, folders: [], suggestions: ["/srv"], revision: "v2" });
+  await choose("Server", "two");
+  await choose("Add folder rule", "/srv");
+  expect(select("Filter mounts").value).toBe("outside");
+  expect(select("app /config")).toBeNull();
+  expect(select("more /vol")).toBeNull();
+  for (const m of other) expect(select("more " + m.destination)).toBeTruthy();
+  expect(holder.textContent).toContain("previously remembered");
+  await click("Preview matches");
+  expect(select("worker /config").selectedOptions[0].textContent).toBe("Include by folder");
+  await choose("worker /config", "exclude");
+  await click("Outside folders (3)");
+  await click("Review 2 changes");
+  expect(holder.textContent).toContain("Include by folder");
+  expect(holder.textContent).toContain("Managed by label");
+  expect(api.saveMountReview).not.toHaveBeenCalled();
+  await click("Save 2 changes");
+  expect(api.saveMountReview).toHaveBeenCalledWith("two", [
+    { id: "worker", revision: "rev-worker", choices: { "/config": "exclude" } },
+  ], { paths: ["/srv"], revision: "v2" });
+});
+
+it("loads saved rules, supports removal and keeps rules scoped to a server", async () => {
+  vi.mocked(api.mountReview).mockResolvedValueOnce({
+    containers: fixtures, folders: ["/srv"], suggestions: ["/srv"], revision: "r",
+  });
+  await choose("Server", "two");
+  expect(select("Filter mounts").value).toBe("outside");
+  await click("Remove");
+  await click("Review 1 change");
+  expect(holder.textContent).toContain("From Include by folder");
+  await click("Save 1 change");
+  expect(api.saveMountReview).toHaveBeenCalledWith("two", [], { paths: [], revision: "r" });
+  expect(select("Filter mounts").value).toBe("all");
 });

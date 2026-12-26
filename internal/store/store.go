@@ -1401,6 +1401,9 @@ func (s *Store) PurgeNodeData(nodeID string) error {
 		NodeScope(nodeID), "container:"+nodeID+"/%"); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM settings WHERE key=?", "mount-folders:"+nodeID); err != nil {
+		return err
+	}
 	// Per-node / per-container settings across every subsystem that keys by node
 	// (pause mode, remembered backup options, hooks, export profiles, mount
 	// selections, and missing-target bookkeeping).
