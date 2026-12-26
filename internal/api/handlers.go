@@ -242,6 +242,25 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	n, err := s.registerNode(req, cluster, secret, userFrom(r))
+	if err != nil {
+		nodeSaveError(w, err)
+		return
+	}
+	go s.refreshNode(n.ID)
+	go s.manageWatchers()
+	writeJSON(w, http.StatusOK, n)
+}
+
+func nodeSaveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errDuplicateEnvironment) || errors.Is(err, errDuplicateNodeName) {
+		errJSON(w, http.StatusConflict, err.Error())
+		return
+	}
+	errJSON(w, http.StatusInternalServerError, err.Error())
+}
+
+func (s *Server) registerNode(req addNodeReq, cluster string, secret []byte, user string) (*store.Node, error) {
 	n := &store.Node{
 		ID:        randToken()[:12],
 		Name:      req.Name,
@@ -254,18 +273,14 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		SecretEnc: SealNodeSecret(secret, s.cfg.EncryptionKey),
 	}
 	if !agentSealed(req.Transport, secret, n.SecretEnc) {
-		errJSON(w, http.StatusInternalServerError, "Could not encrypt Portainer credentials.")
-		return
+		return nil, errors.New("could not encrypt Portainer credentials")
 	}
-	if err := s.store.UpsertNode(n); err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error())
-		return
+	if err := s.saveNode(n, secret); err != nil {
+		return nil, err
 	}
 	s.reg.Set(dockercli.NodeConn{ID: n.ID, Transport: n.Transport, Address: n.Address, Secret: OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey)})
-	go s.refreshNode(n.ID) // populate the cache immediately
-	go s.manageWatchers()  // start its event-stream watcher (PLAN §4.13)
-	_ = s.store.Audit(userFrom(r), "node.add", n.Name, n.Transport+" "+n.Address)
-	writeJSON(w, http.StatusOK, n)
+	_ = s.store.Audit(user, "node.add", n.Name, n.Transport+" "+n.Address)
+	return n, nil
 }
 
 // A saved credential goes only to the address it was saved for.
@@ -354,8 +369,8 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	existing.Transport = req.Transport
 	existing.Address = req.Address
-	if err := s.store.UpsertNode(existing); err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error())
+	if err := s.saveNode(existing, updatedSecret); err != nil {
+		nodeSaveError(w, err)
 		return
 	}
 	s.reg.Set(dockercli.NodeConn{ID: existing.ID, Transport: existing.Transport, Address: existing.Address, Secret: OpenNodeSecret(existing.SecretEnc, s.cfg.EncryptionKey)})

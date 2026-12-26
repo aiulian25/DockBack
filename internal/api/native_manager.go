@@ -51,7 +51,21 @@ func (s *Server) handleManagerDiscovery(w http.ResponseWriter, r *http.Request) 
 		errJSON(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"environments": envs})
+	// A manager running on the DockBack host often lists the same engine
+	// as the built-in proxy. Keep it out of Select all, even if it was renamed.
+	var localIDs []int
+	if local := s.localProxyEngine(ctx); local != "" {
+		probes, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		for _, env := range envs {
+			if env.Type == 1 && env.Status != 2 {
+				if id, err := m.VerifyEnvironment(probes, env.ID); err == nil && id == local {
+					localIDs = append(localIDs, env.ID)
+				}
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"environments": envs, "local_endpoints": localIDs})
 }
 
 func (s *Server) nativeCredentials(req addNodeReq, old *store.Node) (dockercli.PortainerCredentials, error) {

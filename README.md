@@ -684,7 +684,7 @@ Use this option to manage a Docker Standalone server or standard agent through
 its Portainer HTTPS connection. No SSH session, exposed Docker port, separate
 helper installation or Compose override is required.
 
-1. In **Servers → Connect New Node**, enter a name and select **Portainer API
+1. In **Servers → Connect New Node**, select **Portainer API
    (HTTPS)**. Use the manager origin, such as `https://manager.example.org:9443`.
    Allow this address in any configured outbound policy.
 2. Choose **Check certificate**. Compare the SHA-256 fingerprint with the
@@ -694,10 +694,18 @@ helper installation or Compose override is required.
    record and can sign in again for unattended jobs. Use a dedicated account.
    The account needs access to the environment, stack files, Docker exec,
    temporary helpers, volumes and any requested deployment operations.
-4. Choose **Discover environments**, select a Docker environment, then **Test
-   Connection** and **Add Node**. Repeat for each host, using its own manager.
-   Avoid adding an engine twice. Discovery lists accessible direct Docker
-   environments and standard agents. Enrollment rejects active Swarm nodes.
+4. Choose **Discover environments**. Check the Docker Standalone hosts and
+   standard agents you want or use **Select all available**. Review the node
+   names and cluster, then choose **Test selected** and **Add N nodes**
+   (**Add Node** for one). Each gets its own credentials, schedules and history.
+   Repeat once per manager. Editing an existing node keeps its original environment.
+
+   Offline and already enrolled environments are disabled. When the local
+   proxy is reachable, DockBack also checks for a matching direct engine.
+   Check for duplicates manually if the proxy is offline or a host already
+   uses SSH. Active Swarm engines cannot be enrolled. If only some nodes
+   succeed, review each error and retry the selections that remain checked.
+   After a lost response, check **Servers** and run discovery again.
 5. If a certificate changes, edit the node, check the replacement fingerprint
    and re-enter credentials. Add a new node for a different Docker engine.
 

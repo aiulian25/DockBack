@@ -1140,7 +1140,9 @@ export const api = {
 
   nodes: () => req<Node[]>("GET", "/api/nodes"),
   discoverPortainer: (n: Partial<Node> & NodeCreds) =>
-    req<{ fingerprint?: string; environments?: PortainerEnvironment[] }>("POST", "/api/nodes/portainer", n),
+    req<{ fingerprint?: string; environments?: PortainerEnvironment[]; local_endpoints?: number[] | null }>("POST", "/api/nodes/portainer", n),
+  portainerBatch: (n: Partial<Node> & NodeCreds & { action: "test" | "add"; items: { endpoint: number; name: string }[] }) =>
+    req<{ endpoint: number; error?: string; node_id?: string }[]>("POST", "/api/nodes/portainer/batch", n),
   addNode: (n: Partial<Node> & NodeCreds) => req<Node>("POST", "/api/nodes", n),
   updateNode: (id: string, n: Partial<Node> & NodeCreds) => req<Node>("PUT", `/api/nodes/${id}`, n),
   testNode: (n: Partial<Node> & NodeCreds) =>

@@ -235,14 +235,20 @@ func (m *Manager) Environments(ctx context.Context) ([]Environment, error) {
 }
 
 func (m *Manager) Verify(ctx context.Context) (string, error) {
-	if m.creds.Endpoint <= 0 {
+	return m.VerifyEnvironment(ctx, m.creds.Endpoint)
+}
+
+// VerifyEnvironment lets discovery check multiple environments with one
+// authenticated session. An enrolled manager remains bound to its own endpoint.
+func (m *Manager) VerifyEnvironment(ctx context.Context, id int) (string, error) {
+	if id <= 0 || (m.creds.Endpoint != 0 && id != m.creds.Endpoint) {
 		return "", errors.New("select a Docker environment")
 	}
 	var info struct {
 		ID    string
 		Swarm struct{ LocalNodeState string }
 	}
-	if err := m.Call(ctx, fmt.Sprintf("endpoints/%d/docker/info", m.creds.Endpoint), nil, &info); err != nil {
+	if err := m.Call(ctx, fmt.Sprintf("endpoints/%d/docker/info", id), nil, &info); err != nil {
 		return "", err
 	}
 	if info.ID == "" || m.creds.Engine != "" && m.creds.Engine != info.ID {

@@ -6,7 +6,7 @@ import { api } from "../api";
 import AddNodeModal from "./AddNodeModal";
 
 vi.mock("./ClusterSelect", () => ({ default: () => null }));
-vi.mock("../api", () => ({ api: { discoverPortainer: vi.fn(), testNode: vi.fn(async () => ({ ok: true })) } }));
+vi.mock("../api", () => ({ api: { discoverPortainer: vi.fn(), portainerBatch: vi.fn(), testNode: vi.fn(async () => ({ ok: true })) } }));
 
 it("offers direct managers only and clears the token when the server changes", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -47,7 +47,7 @@ it("offers direct managers only and clears the token when the server changes", a
   }
 });
 
-it.each(["login", "token"])("enrolls a pinned Portainer environment with %s", async (mode) => {
+it.each(["login", "token"])("tests, adds and retries selected Portainer environments with %s", async (mode) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
   const div = document.createElement("div");
@@ -56,7 +56,22 @@ it.each(["login", "token"])("enrolls a pinned Portainer environment with %s", as
   const address = "https://manager.test:9443";
   const pin = "b".repeat(64);
   vi.mocked(api.discoverPortainer).mockResolvedValueOnce({ fingerprint: pin })
-    .mockResolvedValueOnce({ environments: [{ id: 3, type: 2, name: "Agent", status: 1 }] });
+    .mockResolvedValueOnce({ local_endpoints: [8], environments: [
+      { id: 3, type: 2, name: "Agent", status: 1 },
+      { id: 4, type: 1, name: "Direct", status: 1 },
+      { id: 5, type: 2, name: "Offline", status: 2 },
+      { id: 6, type: 2, name: "Saved", status: 1 },
+      { id: 8, type: 1, name: "Proxy", status: 1 },
+    ] });
+  const onClose = vi.fn(), onAdded = vi.fn();
+  const nodes = [
+    { address: address + "/", transport: "portainer", name: "Saved", portainer_endpoint: 6 },
+    { address: "https://other.test", transport: "portainer", name: "Agent", portainer_endpoint: 3 },
+  ] as Node[];
+  vi.mocked(api.portainerBatch)
+    .mockResolvedValueOnce([{ endpoint: 4, error: "HTTP 502" }, { endpoint: 3 }])
+    .mockResolvedValueOnce([{ endpoint: 3, node_id: "ok" }, { endpoint: 4, error: "Still offline" }])
+    .mockResolvedValueOnce([{ endpoint: 4, node_id: "recovered" }]);
   const click = async (label: string) => {
     const b = [...document.querySelectorAll("button")].find(b => b.textContent === label)!;
     await act(async () => b.click());
@@ -73,7 +88,7 @@ it.each(["login", "token"])("enrolls a pinned Portainer environment with %s", as
     await act(async () => { s.value = value; s.dispatchEvent(new Event("change", { bubbles: true })); });
   };
   try {
-    await act(async () => root.render(<AddNodeModal open onClose={vi.fn()} onAdded={vi.fn()} nodes={[]} />));
+    await act(async () => root.render(<AddNodeModal open onClose={onClose} onAdded={onAdded} nodes={nodes} />));
     await select("portainer");
     await fill('input[placeholder^="https"]', address);
     await click("Check certificate");
@@ -84,12 +99,39 @@ it.each(["login", "token"])("enrolls a pinned Portainer environment with %s", as
     else await select("token");
     await fill('input[type="password"]', "example");
     await click("Discover environments");
-    await select("3");
-    await click("Test Connection");
-    expect(api.testNode).toHaveBeenCalledWith(expect.objectContaining({
-      address, transport: "portainer", portainer_pin: pin, portainer_endpoint: 3,
+    const boxes = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    const [, all, agent, direct, offline, saved, proxy] = boxes;
+    expect([offline.disabled, saved.disabled, proxy.disabled]).toEqual([true, true, true]);
+    await act(async () => agent.click());
+    expect(all.indeterminate).toBe(true);
+    await act(async () => all.click());
+    expect(boxes.map(b => b.checked)).toEqual([true, true, true, true, false, false, false]);
+    const input = 'input[aria-label="Node name for Direct #4"]';
+    await fill(input, "agent (2)");
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    await fill(input, "My server");
+    await click("Test selected");
+    expect(api.portainerBatch).toHaveBeenCalledWith(expect.objectContaining({
+      address, transport: "portainer", portainer_pin: pin, action: "test",
+      items: [{ endpoint: 3, name: "Agent (2)" }, { endpoint: 4, name: "My server" }],
       secret: "example", auth_method: mode, portainer_username: mode === "login" ? "tester" : "",
     }));
+    expect(document.body.textContent).toContain("HTTP 502");
+    expect(document.body.textContent).toContain("Reachable");
+    expect(onAdded).not.toHaveBeenCalled();
+    await click("Add 2 nodes");
+    expect(onAdded).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(agent.disabled && !agent.checked && direct.checked).toBe(true);
+    expect(document.body.textContent).toContain("Still offline");
+    await click("Add Node");
+    expect(api.portainerBatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "add", items: [{ endpoint: 4, name: "My server" }],
+    }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onAdded).toHaveBeenCalledTimes(2);
+    await fill('input[type="password"]', "replacement");
+    expect(document.body.textContent).not.toContain("Select all available");
     await fill('input[placeholder^="https"]', address + "0");
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(document.body.textContent).not.toContain(pin);
