@@ -989,7 +989,9 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   ];
   // F83: a skip covered by another container's backups (shared bind captured
   // once by its owner) is intentional — shown separately, never as Partial.
-  const uncoveredSkips = skipped.filter((sk: any) => !sk.covered_by);
+  const intentional = (sk: any) => ["excluded by mount review", "excluded by dockback.mounts.exclude"].includes(sk.reason);
+  const excludedSkips = skipped.filter((sk: any) => !sk.covered_by && intentional(sk));
+  const uncoveredSkips = skipped.filter((sk: any) => !sk.covered_by && !intentional(sk));
   const coveredSkips = skipped.filter((sk: any) => sk.covered_by);
   // Things found in the SOURCE while backing it up. Distinct from the skips
   // above, which describe this archive: these describe the deployment it came
@@ -1567,7 +1569,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
           <button onClick={onClose} className="text-on-surface-variant hover:text-on-surface"><X size={20} /></button>
         </div>
 
-        <div className="mb-4 flex flex-wrap gap-2">{statusChip(b.status)}{verifyChip(b.verified, rowSummary(b).write_only)}<Chip kind="muted">{fmtBytes(b.size_bytes)}</Chip>{uncoveredSkips.length > 0 && <Chip kind="warn">Partial · {uncoveredSkips.length} not captured</Chip>}{coveredSkips.length > 0 && <span title="Shared folder(s) captured once via another container's backups — not data loss."><Chip kind="ok">{coveredSkips.length} captured via {coveredSkips[0].covered_by}</Chip></span>}{(b.chain_dependents || 0) > 0 && <span title={`${b.chain_dependents} newer incremental backup(s) build on this one — deleting it offers a whole-chain delete instead of orphaning them.`}><Chip kind="muted"><Layers size={12} /> baseline of {b.chain_dependents} delta{b.chain_dependents === 1 ? "" : "s"}</Chip></span>}{pinned && <Chip kind="ok"><Pin size={12} /> Pinned</Chip>}{man?.has_original_compose && <span title="The genuine host compose file(s) were captured from the source host, with the stack's .env — a restore that rebuilds the stack folder writes them back as the files Compose runs. Browse them under config/original-compose/."><Chip kind="ok"><FileText size={12} /> original compose included</Chip></span>}</div>
+        <div className="mb-4 flex flex-wrap gap-2">{statusChip(b.status)}{verifyChip(b.verified, rowSummary(b).write_only)}<Chip kind="muted">{fmtBytes(b.size_bytes)}</Chip>{excludedSkips.length > 0 && <Chip kind="muted">{excludedSkips.length} excluded by settings</Chip>}{uncoveredSkips.length > 0 && <Chip kind="warn">Partial · {uncoveredSkips.length} not captured</Chip>}{coveredSkips.length > 0 && <span title="Shared folder(s) captured once via another container's backups — not data loss."><Chip kind="ok">{coveredSkips.length} captured via {coveredSkips[0].covered_by}</Chip></span>}{(b.chain_dependents || 0) > 0 && <span title={`${b.chain_dependents} newer incremental backup(s) build on this one — deleting it offers a whole-chain delete instead of orphaning them.`}><Chip kind="muted"><Layers size={12} /> baseline of {b.chain_dependents} delta{b.chain_dependents === 1 ? "" : "s"}</Chip></span>}{pinned && <Chip kind="ok"><Pin size={12} /> Pinned</Chip>}{man?.has_original_compose && <span title="The genuine host compose file(s) were captured from the source host, with the stack's .env — a restore that rebuilds the stack folder writes them back as the files Compose runs. Browse them under config/original-compose/."><Chip kind="ok"><FileText size={12} /> original compose included</Chip></span>}</div>
         {b.error && <div className="mb-4 rounded bg-error/10 px-3 py-2 text-sm text-error">{b.error}</div>}
 
         {/* F50: restore-confidence grade + what would raise it. */}
@@ -2240,6 +2242,12 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                 <li key={i} className="break-words"><span className="font-mono">{issue.path}</span> — {issue.reason}</li>
               ))}
             </ul>
+          </Section>
+        )}
+        {excludedSkips.length > 0 && (
+          <Section title="Excluded by settings">
+            <div className="text-xs text-on-surface-variant">These paths are outside this backup and will not be restored.</div>
+            {excludedSkips.map((m: any, i: number) => <div className="break-all text-xs" key={i}><code>{m.destination}</code> {m.source && <span>({m.source})</span>} · {m.reason}</div>)}
           </Section>
         )}
         {uncoveredSkips.length > 0 && (

@@ -33,3 +33,12 @@ func TestPartialWarningCountsOnlyUncoveredMounts(t *testing.T) {
 		t.Fatalf("only the mount no backup captures makes it partial: %v", warnings)
 	}
 }
+
+func TestPartialSkipsSeparateOperatorDecisions(t *testing.T) {
+	var lines []string
+	e := &Engine{Log: func(_, level, msg string) { lines = append(lines, level+" "+msg) }}
+	e.logPartialSkips("id", []SkippedMount{{Reason: "excluded by mount review"}, {Reason: "excluded by dockback.mounts.exclude"}, {Reason: "bind of unknown size excluded by default"}, {CoveredBy: "owner"}})
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "INFO 2 ") || !strings.HasPrefix(lines[1], "WARN 1 ") {
+		t.Fatal(lines)
+	}
+}

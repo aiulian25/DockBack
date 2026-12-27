@@ -892,11 +892,18 @@ func (e *Engine) recordMountedVolumes(ctx context.Context, cli *client.Client, i
 // backups capture was logged as covered by selectMounts and is not counted,
 // the way the grade, the runbook and the digest count it.
 func (e *Engine) logPartialSkips(id string, skipped []SkippedMount) {
-	uncovered := 0
+	uncovered, excluded := 0, 0
 	for _, sk := range skipped {
 		if sk.CoveredBy == "" {
+			if sk.Intentional() {
+				excluded++
+				continue
+			}
 			uncovered++
 		}
+	}
+	if excluded > 0 {
+		e.logf(id, "INFO", "%d mount(s) excluded by your settings. These paths will not be restored.", excluded)
 	}
 	if uncovered == 0 {
 		return
@@ -1546,4 +1553,10 @@ func (e *Engine) reportDuplicateMountTargets(man *Manifest, logID string) {
 				"Configuration directories especially may scan data files as configuration. Mount it once, or split the configuration into its own directory.",
 			len(dests), strings.Join(dests, ", "), len(dests)))
 	}
+}
+
+// Intentional classifies explicit decisions for display only. Restore
+// preflight must still treat such data as absent.
+func (s SkippedMount) Intentional() bool {
+	return s.Reason == "excluded by mount review" || s.Reason == "excluded by dockback.mounts.exclude"
 }
