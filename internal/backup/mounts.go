@@ -154,6 +154,7 @@ func (e *Engine) bindSkipThreshold(nodeID, name string) int64 {
 // MountInfo describes one backup-candidate mount and the default/remembered
 // decision about whether to include it.
 type MountInfo struct {
+	LabelManaged bool   `json:"label_managed,omitempty"`
 	Destination  string `json:"destination"`
 	Source       string `json:"source"`
 	Type         string `json:"type"` // "volume" | "bind"
@@ -272,9 +273,9 @@ func decodeSelection(v string) (sel []string, offered, reviewed map[string]bool,
 
 // saveMountSelection records the choice together with what was on offer when it
 // was made. offered may be nil only where the caller genuinely cannot know it.
-func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) {
+func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) error {
 	b, _ := json.Marshal(storedMountSelection{Selected: sel, Offered: offered, Reviewed: offered})
-	_ = e.Store.SetSetting(mountSelKey(nodeID, name), string(b))
+	return e.Store.SetSetting(mountSelKey(nodeID, name), string(b))
 }
 
 // candidateMountDests returns the backup-eligible destinations from a container's
@@ -313,15 +314,19 @@ func CandidateMountDests(mounts []dockercli.Mount) []string { return candidateMo
 // mounts. A selection of exactly the candidates that aren't excluded is stored, so
 // the excluded ones are omitted regardless of the size-based default.
 func (e *Engine) SetLabelMountExclusion(nodeID, name string, mounts []dockercli.Mount, exclude []string) {
-	ex := setOf(exclude)
 	offered := candidateMountDests(mounts)
+	e.saveMountSelection(nodeID, name, selectionByLabel(offered, exclude), offered)
+}
+
+func selectionByLabel(offered, exclude []string) []string {
+	ex := setOf(exclude)
 	sel := []string{}
 	for _, d := range offered {
 		if !ex[d] {
 			sel = append(sel, d)
 		}
 	}
-	e.saveMountSelection(nodeID, name, sel, offered)
+	return sel
 }
 
 // ClearMountSelection removes a container's remembered mount selection, reverting to
@@ -344,11 +349,9 @@ func (e *Engine) ClearMountSelection(nodeID, name string) {
 // instead, reverting to the size-based default.
 func (e *Engine) SetMountSelection(nodeID, name string, sel, offered []string) error {
 	if sel == nil {
-		e.ClearMountSelection(nodeID, name)
-		return nil
+		return e.Store.DeleteSetting(mountSelKey(nodeID, name))
 	}
-	e.saveMountSelection(nodeID, name, sel, offered)
-	return nil
+	return e.saveMountSelection(nodeID, name, sel, offered)
 }
 
 // CandidateMountDestsOf inspects a container and returns the destinations that
@@ -396,6 +399,7 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 
 	raw, _ := e.Store.GetSetting(mountSelKey(nodeID, name), "")
 	sel, offered, reviewed, hasSel, folders := effectiveMountSelection(raw, cands, e.mountFolders(nodeID), insp.Config.Labels)
+	labelManaged := len(labelExclusions(insp.Config.Labels)) > 0
 	selSet := setOf(sel)
 	thr := e.bindSkipThreshold(nodeID, name)
 	for i := range cands {
@@ -425,7 +429,10 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 				cands[i].Reason = "excluded by the saved selection; this application needs the data for full recovery"
 			}
 		}
-		if d := cands[i].Destination; folders[d] != "" {
+		cands[i].LabelManaged = labelManaged
+		if d := cands[i].Destination; labelManaged {
+			cands[i].Reason = "managed by dockback.mounts.exclude"
+		} else if folders[d] != "" {
 			cands[i].Reason = "included by folder rule " + folders[d]
 		} else if reviewed[d] && !selSet[d] {
 			if offered[d] && !requiredRecoveryMount(insp.Config.Image, d) {
@@ -924,6 +931,18 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	saved := setOf(sel)
 	var chosen map[string]bool
 	switch {
+	case opts.IncludeMounts != nil && len(labelExclusions(labels)) > 0:
+		// A stack can still deduplicate shared binds. A stale picker cannot
+		// turn an excluded mount back on or replace the reconciled selection.
+		chosen = setOf(sel)
+		if opts.SelectionEphemeral {
+			requested := setOf(opts.IncludeMounts)
+			for d := range chosen {
+				if !requested[d] {
+					delete(chosen, d)
+				}
+			}
+		}
 	case opts.IncludeMounts != nil:
 		chosen = setOf(opts.IncludeMounts)
 		// A stack run's shared-bind dedup (F83) computes a one-run selection —
@@ -1000,6 +1019,8 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			}
 			reason := "excluded from the mount selection"
 			switch {
+			case len(labelExclusions(labels)) > 0 && !saved[m.Destination]:
+				reason = "excluded by dockback.mounts.exclude"
 			case opts.SelectionEphemeral && folders[m.Destination] != "":
 				reason = "shared bind assigned to another stack member"
 			case reviewed[m.Destination] && offered[m.Destination] && !saved[m.Destination]:

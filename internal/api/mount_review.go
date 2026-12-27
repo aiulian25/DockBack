@@ -34,16 +34,26 @@ type reviewChange struct {
 	Choices  map[string]string `json:"choices"`
 }
 
-func reviewInventory(node string, c *dockercli.Container, raw string) (reviewContainer, error) {
+func reviewInventory(node string, c *dockercli.Container, raw, folderRaw string) (reviewContainer, error) {
 	p, managed := parseDockbackLabels(c.Labels)
 	entry := reviewContainer{ID: c.ID, Name: c.Name, State: c.State, Stack: c.Stack, Locked: managed && len(p.ExcludeMounts) > 0}
 	rows, err := backup.ReviewMounts(raw, c.Mounts)
 	if err != nil {
 		return entry, err
 	}
+	if entry.Locked {
+		excluded := setOfStrings(p.ExcludeMounts)
+		for i := range rows {
+			rows[i].Remembered = false
+			rows[i].Choice = "include"
+			if excluded[rows[i].Destination] {
+				rows[i].Choice = "exclude"
+			}
+		}
+	}
 	// Container replacement, a different source at the same destination and
 	// concurrent edits all invalidate the review. Docker may reorder mounts.
-	facts, _ := json.Marshal([]any{node, c.ID, c.Name, entry.Locked, raw, rows})
+	facts, _ := json.Marshal([]any{node, c.ID, c.Name, entry.Locked, raw, folderRaw, rows})
 	entry.Revision = fmt.Sprintf("%x", sha256.Sum256(facts))
 	for _, row := range rows {
 		entry.Mounts = append(entry.Mounts, reviewRow{row, "unknown"})
@@ -166,7 +176,7 @@ func (s *Server) applyMountReview(w http.ResponseWriter, r *http.Request, node s
 			errJSON(w, 500, "Could not read mount settings")
 			return
 		}
-		entry, err := reviewInventory(node, c, raw)
+		entry, err := reviewInventory(node, c, raw, folderRaw)
 		if err != nil {
 			errJSON(w, 500, "Unreadable mount settings for "+c.Name)
 			return

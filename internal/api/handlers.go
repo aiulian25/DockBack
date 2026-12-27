@@ -1188,8 +1188,17 @@ func (s *Server) handleSetMountSelection(w http.ResponseWriter, r *http.Request)
 	}
 	name := strings.TrimPrefix(insp.Name, "/")
 
+	if insp.Config != nil {
+		if p, _ := parseDockbackLabels(insp.Config.Labels); len(p.ExcludeMounts) > 0 {
+			errJSON(w, http.StatusForbidden, "Mount selection is managed by dockback.mounts.exclude")
+			return
+		}
+	}
 	if req.Mounts == nil {
-		_ = s.engine.SetMountSelection(id, name, nil, nil)
+		if err := s.engine.SetMountSelection(id, name, nil, nil); err != nil {
+			errJSON(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"mounts": []string{}, "total": len(backup.CandidateMountDestsOf(insp))})
 		return
 	}

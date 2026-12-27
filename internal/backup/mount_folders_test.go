@@ -7,6 +7,7 @@ import (
 
 	"dockback/internal/dockercli"
 	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 )
 
 func TestMountFolderBoundaries(t *testing.T) {
@@ -45,7 +46,7 @@ func TestMountFolderOverridesOnlyDefaultsAndIsReversible(t *testing.T) {
 	}{
 		{[]string{"/srv/data"}, nil, []string{"/old", "/new"}},
 		{nil, nil, nil},
-		{[]string{"/srv/data"}, map[string]string{"dockback.mounts.exclude": "/old"}, nil},
+		{[]string{"/srv/data"}, map[string]string{"dockback.mounts.exclude": " /old, /private "}, []string{"/new", "/volume", "/whole"}},
 	} {
 		sel, _, _, _, _ := effectiveMountSelection(raw, ms, tc.folders, tc.labels)
 		if !slices.Equal(sel, tc.want) {
@@ -94,6 +95,46 @@ func TestMountFolderRunPreservesDatabaseAndSharedCopyRules(t *testing.T) {
 		}
 		if v, _ := st.GetSetting(MountSelectionKey("node", "web"), ""); v != "" {
 			t.Fatal("rule became a permanent override", v)
+		}
+	}
+}
+
+func TestMountLabelOverridesFolderAndStaleSelection(t *testing.T) {
+	e := &Engine{Store: testStoreT(t), Log: func(string, string, string) {}}
+	labels := map[string]string{"dockback.mounts.exclude": " /private, /other "}
+	c := &dockercli.Container{Name: "web", Labels: labels, Mounts: []dockercli.Mount{
+		{Type: "bind", Source: "/srv/apps/private", Destination: "/private", RW: true},
+		{Type: "bind", Source: "/srv/apps/public", Destination: "/public", RW: true},
+	}}
+	if err := e.SetMountSelection("node", "web", []string{"/private"}, []string{"/private", "/public"}); err != nil {
+		t.Fatal(err)
+	}
+	insp := types.ContainerJSON{ContainerJSONBase: &types.ContainerJSONBase{Name: "/web"}, Config: &container.Config{Labels: labels}, Mounts: []types.MountPoint{
+		{Type: "bind", Source: "/srv/apps/private", Destination: "/private", RW: true},
+		{Type: "bind", Source: "/srv/apps/public", Destination: "/public", RW: true},
+	}}
+	for _, rule := range []string{"", `["/srv/apps"]`} {
+		if err := e.Store.SetSetting(MountFoldersKey("node"), rule); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := e.InventorySelection("node", c); !ok || !slices.Equal(got, []string{"/public"}) {
+			t.Fatal(got, ok)
+		}
+		for _, opts := range []Options{{NodeID: "node"}, {NodeID: "node", IncludeMounts: []string{"/public", "/private"}}, {NodeID: "node", IncludeMounts: []string{"/public", "/private"}, SelectionEphemeral: true}} {
+			got, _, skipped := e.selectMounts(context.Background(), nil, insp, opts, "test", "")
+			if !slices.Equal(got, []string{"/public"}) || len(skipped) != 1 || skipped[0].Destination != "/private" {
+				t.Fatal(got, skipped)
+			}
+		}
+	}
+}
+
+func TestMountSelectionReportsWriteFailures(t *testing.T) {
+	e := &Engine{Store: testStoreT(t)}
+	e.Store.Close()
+	for _, sel := range [][]string{nil, {}, {"/data"}} {
+		if err := e.SetMountSelection("node", "web", sel, []string{"/data"}); err == nil {
+			t.Fatal("reported success after database closed")
 		}
 	}
 }

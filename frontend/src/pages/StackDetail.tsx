@@ -58,6 +58,7 @@ function runButtonLabel(state: { starting: boolean; backupInProgress: boolean; r
 }
 
 interface MountState {
+  saving?: boolean;
   mounts: MountInfo[] | null;
   selected: Set<string>;
   error?: string;
@@ -148,11 +149,14 @@ export default function StackDetail() {
   // F115: measure every service's mounts once the row list arrives — in the
   // background, a few at a time. Nothing here blocks the page or the backup
   // button; each row shows "measuring…" until its own scan returns.
+  // Re-scan on membership changes only. Editing an option must not
+  // re-measure every bind or overwrite another service's pending save.
+  const scanIDs = rows?.map((r) => r.container_id).join(",") ?? "";
   useEffect(() => {
-    if (!rows || rows.length === 0) return;
+    if (!scanIDs) return;
     let live = true;
-    const queue = rows.map((r) => r.container_id);
-    if (rows.length <= AUTO_EXPAND_MAX_SERVICES) setExpanded(new Set(queue));
+    const queue = scanIDs.split(",");
+    if (queue.length <= AUTO_EXPAND_MAX_SERVICES) setExpanded(new Set(queue));
 
     const worker = async () => {
       for (;;) {
@@ -170,7 +174,7 @@ export default function StackDetail() {
     };
     for (let i = 0; i < Math.min(MOUNT_SCAN_CONCURRENCY, queue.length); i++) void worker();
     return () => { live = false; };
-  }, [rows, nodeID]);
+  }, [scanIDs, nodeID, project]);
 
   // Follow a run logged under stack:<project>. Used for a backup started here,
   // and for a restore started on the restore page (?follow=restore), which lands
@@ -219,25 +223,28 @@ export default function StackDetail() {
   const toggleDest = (id: string, on: boolean) =>
     setSel((prev) => { const n = new Set(prev); on ? n.add(id) : n.delete(id); return n; });
 
-  // Optimistic mount toggle, persisted through the SAME setting the container
-  // page writes. On failure the row is re-read from the server rather than left
-  // showing a tick that was never stored — a mount the user believes is included
-  // but isn't is the one outcome worth being noisy about.
-  const toggleMount = useCallback((cid: string, dest: string, on: boolean) => {
-    setMstate((prev) => {
-      const cur = prev[cid];
-      if (!cur) return prev;
-      const next = new Set(cur.selected);
-      on ? next.add(dest) : next.delete(dest);
-      void api.setMountSelection(nodeID, cid, Array.from(next)).catch(() => {
-        api.containerMounts(nodeID, cid)
-          .then((ms) => setMstate((p) => ({ ...p, [cid]: { mounts: ms, selected: new Set(ms.filter((m) => m.selected).map((m) => m.destination)), error: "Couldn't save that change — showing what's actually stored." } })))
-          .catch(() => {});
-      });
-      setRows((rs) => (rs || []).map((r) => r.container_id === cid ? { ...r, mounts_selected: next.size } : r));
-      return { ...prev, [cid]: { ...cur, selected: next, error: undefined } };
-    });
-  }, [nodeID]);
+  // Serialize each service's full-selection writes. State updaters must
+  // stay pure because React can replay them.
+  const savingMounts = useRef(new Set<string>());
+  const toggleMount = async (cid: string, dest: string, on: boolean) => {
+    const cur = mstate[cid];
+    if (!cur?.mounts || cur.mounts.some((m) => m.label_managed) || savingMounts.current.has(cid)) return;
+    savingMounts.current.add(cid);
+    const next = new Set(cur.selected);
+    on ? next.add(dest) : next.delete(dest);
+    setMstate((p) => ({ ...p, [cid]: { ...cur, saving: true, error: undefined } }));
+    try {
+      await api.setMountSelection(nodeID, cid, Array.from(next));
+      setMstate((p) => ({ ...p, [cid]: { ...cur, selected: next, error: undefined } }));
+    } catch {
+      const mounts = await api.containerMounts(nodeID, cid).catch(() => null);
+      const selected = mounts ? new Set(mounts.filter((m) => m.selected).map((m) => m.destination)) : cur.selected;
+      setMstate((p) => ({ ...p, [cid]: { mounts: mounts ?? cur.mounts, selected,
+        error: mounts ? "Couldn’t save the change. Showing the saved selection." : "Couldn’t confirm the selection. Reload before backing up." } }));
+    } finally {
+      savingMounts.current.delete(cid);
+    }
+  };
 
   // Optimistic per-service edit: flip the row locally, persist via the SAME
   // endpoint the container page uses, re-read on failure.
@@ -322,7 +329,7 @@ export default function StackDetail() {
               className="inline-flex items-center gap-1.5 rounded border border-outline-variant bg-surface-high/40 px-3 py-1.5 text-sm font-medium text-on-surface hover:bg-surface-high">
               <RotateCcw size={15} /> Restore stack…
             </Link>
-            <Button variant="primary" onClick={startBackup} disabled={starting || runState === "running" || runningElsewhere}>
+            <Button variant="primary" onClick={startBackup} disabled={Object.values(mstate).some((m) => m.saving) || starting || runState === "running" || runningElsewhere}>
               <BackupCloudIcon size={15} active={starting || backupInProgress} /> {runButtonLabel({ starting, backupInProgress, restoreRunning }, "Back up stack")}
             </Button>
           </div>
@@ -460,6 +467,8 @@ export default function StackDetail() {
                                     return (
                                       <label key={m.destination} className={`flex cursor-pointer items-start gap-2.5 rounded border border-outline-variant bg-surface-lowest px-2.5 py-1.5 ${on ? "" : "opacity-75"}`}>
                                         <input type="checkbox" className="mt-0.5 shrink-0" checked={on}
+                                          disabled={m.label_managed || mstate[r.container_id].saving}
+                                          title={m.label_managed ? "Managed by dockback.mounts.exclude" : undefined}
                                           onChange={(e) => toggleMount(r.container_id, m.destination, e.target.checked)} />
                                         <span className="min-w-0 flex-1">
                                           <span className="flex flex-wrap items-center gap-1.5">
@@ -684,7 +693,7 @@ export default function StackDetail() {
               </div>
             )}
 
-            <Button variant="primary" className="w-full justify-center" onClick={startBackup} disabled={starting || runState === "running" || runningElsewhere}>
+            <Button variant="primary" className="w-full justify-center" onClick={startBackup} disabled={Object.values(mstate).some((m) => m.saving) || starting || runState === "running" || runningElsewhere}>
               <BackupCloudIcon size={15} active={starting || backupInProgress} /> {runButtonLabel({ starting, backupInProgress, restoreRunning }, "Start backup")}
             </Button>
             <p className="mt-2 break-words text-[11px] text-on-surface-variant">

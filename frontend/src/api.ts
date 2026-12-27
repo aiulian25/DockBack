@@ -335,6 +335,7 @@ export interface MountSnapshot {
 export interface MountChange { id: string; revision: string; choices: Record<string, MountChoice> }
 
 export interface MountInfo {
+  label_managed?: boolean;
   destination: string; source: string; type: string; name?: string; driver?: string;
   rw: boolean; size_bytes: number; size_known: boolean; selected: boolean; reason?: string;
   unreadable?: boolean; // bind reader hit permission denied (UID/GID mismatch)

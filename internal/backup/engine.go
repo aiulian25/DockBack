@@ -333,6 +333,9 @@ type Options struct {
 	// (F138). Always applied; no operator choice, because there isn't one to
 	// make. Unexported: derived from the app's profile, never supplied.
 	neverBackup []string
+	// Explicitly withheld child mounts must also be skipped while walking
+	// a selected parent. These exclusions are mandatory for every capture mode.
+	nestedExcludes []string
 
 	// BackupID, if set, is used as the backup id (so the caller can register a
 	// cancel handle before Run starts). Empty means generate one.
@@ -908,6 +911,11 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 		var fileSkips []SkippedMount
 		volDests, refs, fileSkips = e.captureBindRoots(ctx, cli, insp, opts.ContainerID, work, id, man, volDests, refs)
 		skipped = append(skipped, fileSkips...)
+		nested, nestedErr := nestedMountExclusions(volDests, refs, skipped)
+		if nestedErr != nil {
+			return id, e.fail(b, nestedErr)
+		}
+		opts.nestedExcludes = nested
 		// F226: and the identity of EVERY named volume it mounts, captured or not,
 		// so the restore creates each one itself instead of letting Docker
 		// auto-create an unlabelled replacement.
@@ -988,7 +996,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 	// timed out after 120 seconds… all API access to the source is effectively
 	// lost for the duration". A metadata read moved below the copy would not be
 	// slow, it would fail. Pinned by TestIntrospectionPrecedesBulkTransfer.
-	sqliteDBs := e.detectSQLite(ctx, cli, opts.ContainerID, volDests, id)
+	sqliteDBs := e.detectSQLite(ctx, cli, opts.ContainerID, volDests, id, opts.nestedExcludes...)
 	// A short freeze: the bulk is copied while the container runs, so the hold
 	// below lasts only as long as the changes take to copy again.
 	var live *liveCopy
@@ -1185,6 +1193,14 @@ func (e *Engine) runVolumeOnly(ctx context.Context, nodeName string, opts Option
 // "volume:<vol>"); stack scopes the storage-key folder ("" for a volume).
 func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name string, b *store.Backup, manp **Manifest, opts Options, work string, algo string, zlevel zstd.EncoderLevel, zwindow int, uncompressedSel int64, start time.Time) (string, error) {
 	man := *manp
+	if len(opts.nestedExcludes) > 0 {
+		// Inspect the completed spool before storing it. A custom tar may
+		// silently ignore --exclude or fall back to capturing everything.
+		if err := verifyNestedExclusions(ctx, filepath.Join(work, volPayloadMember(man)), opts.nestedExcludes); err != nil {
+			return id, e.fail(b, err)
+		}
+		man.ArchiveExcluded = opts.excludeSubPaths()
+	}
 	// #37: carry the measured selection into the manifest, so a restore can size
 	// its payload from what was actually there instead of guessing backwards
 	// from the compressed archive.
@@ -2174,6 +2190,7 @@ func (o Options) excludeSubPaths() []string {
 		}
 	}
 	out = append(out, o.neverBackup...)
+	out = append(out, o.nestedExcludes...)
 	return out
 }
 
@@ -2456,6 +2473,9 @@ func (e *Engine) captureVolumes(ctx context.Context, cli *client.Client, opts Op
 	}
 
 	parent, atCap := e.incrementalParent(opts.NodeID, name, volDests, fullEvery, id)
+	if parent != nil && !parentHonorsExclusions(parent.ManifestJSON, opts.nestedExcludes) {
+		parent = nil
+	}
 	if parent == nil {
 		e.logf(id, "INFO", "Incremental: no reusable parent — capturing a full baseline (chain reset)")
 		return e.captureFullBaseline(ctx, cli, opts, man, work, volDests, id, curIdx, driftBefore)
@@ -2915,7 +2935,7 @@ func hashTarMembers(r io.Reader, into map[string]string) {
 		if _, err := io.Copy(sum, tr); err != nil {
 			return
 		}
-		into[strings.TrimPrefix(hdr.Name, "/")] = hex.EncodeToString(sum.Sum(nil))
+		into[strings.TrimPrefix(strings.TrimPrefix(hdr.Name, "./"), "/")] = hex.EncodeToString(sum.Sum(nil))
 	}
 }
 
@@ -2941,12 +2961,13 @@ type sqliteCapture struct {
 // consistency depends on it, so it runs before the container is held; only
 // the copies captureSQLite takes have to come from inside the hold. A scan
 // that fails means none are snapshotted: their raw files still travel.
-func (e *Engine) detectSQLite(ctx context.Context, cli *client.Client, containerID string, volDests []string, id string) []string {
+func (e *Engine) detectSQLite(ctx context.Context, cli *client.Client, containerID string, volDests []string, id string, excluded ...string) []string {
 	dbs, err := dockercli.DetectSQLiteFiles(ctx, cli, containerID, volDests)
 	if err != nil {
 		e.logf(id, "INFO", "SQLite scan skipped (%v) — volumes captured as-is", err)
 		return nil
 	}
+	dbs = withoutNestedDBs(dbs, excluded)
 	if len(dbs) > 0 {
 		e.logf(id, "INFO", "Found %d SQLite database(s) under the captured volumes — snapshotting consistently", len(dbs))
 	}

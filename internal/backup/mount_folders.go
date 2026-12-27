@@ -60,11 +60,30 @@ func inheritedFolder(source string, folders []string) string {
 	return ""
 }
 
+// Use the live Docker label even before the label reconciliation job runs.
+func labelExclusions(labels map[string]string) []string {
+	var out []string
+	for _, d := range strings.Split(labels["dockback.mounts.exclude"], ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // Overlay the policy in memory. Never persist a folder match as a manual
 // selection. Removing a rule restores each mount's previous behavior.
 func effectiveMountSelection(raw string, candidates []MountInfo, folders []string, labels map[string]string) ([]string, map[string]bool, map[string]bool, bool, map[string]string) {
 	sel, offered, reviewed, saved := decodeSelection(raw)
-	if len(folders) == 0 || strings.Trim(labels["dockback.mounts.exclude"], " ,\t\r\n") != "" {
+	if exclude := labelExclusions(labels); len(exclude) > 0 {
+		var dests []string
+		for _, m := range candidates {
+			dests = append(dests, m.Destination)
+		}
+		fixed := setOf(dests)
+		return selectionByLabel(dests, exclude), fixed, fixed, true, nil
+	}
+	if len(folders) == 0 {
 		return sel, offered, reviewed, saved, nil
 	}
 	included := setOf(sel)
@@ -109,7 +128,7 @@ func (e *Engine) InventorySelection(node string, c *dockercli.Container) ([]stri
 	raw, _ := e.Store.GetSetting(mountSelKey(node, c.Name), "")
 	folders := e.mountFolders(node)
 	var candidates []MountInfo
-	if len(folders) > 0 {
+	if len(folders) > 0 || len(labelExclusions(c.Labels)) > 0 {
 		eligible := setOf(candidateMountDests(c.Mounts))
 		for _, m := range c.Mounts {
 			if eligible[m.Destination] {

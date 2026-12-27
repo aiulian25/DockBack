@@ -166,14 +166,14 @@ func TestTarWithExcludes(t *testing.T) {
 	if !contains(s, "does not support --exclude") {
 		t.Error("degrading to a full capture must say so — a silent difference in what was captured is the worst outcome")
 	}
-	if !contains(s, "--exclude='config/postgres'") || !contains(s, "--exclude='config/postgres/*'") {
+	if !contains(s, "--exclude='./config/postgres'") || !contains(s, "--exclude='./config/postgres/*'") {
 		t.Errorf("both the directory and its contents must be excluded: %q", s)
 	}
 	// Leading slashes stripped so the patterns match the relative members.
 	if contains(s, "--exclude='/config") {
 		t.Errorf("exclude patterns must be relative, got %q", s)
 	}
-	if !contains(s, "'config'") {
+	if !contains(s, "'./config'") {
 		t.Errorf("the member list must still be present: %q", s)
 	}
 

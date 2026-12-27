@@ -353,6 +353,12 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	var fileSkips []SkippedMount
 	volDests, refs, fileSkips = e.captureBindRoots(ctx, cli, insp, containerID, work, id, man, volDests, refs)
 	skipped = append(skipped, fileSkips...)
+	nested, nestedErr := nestedMountExclusions(volDests, refs, skipped)
+	if nestedErr != nil {
+		os.RemoveAll(work)
+		return nil, e.fail(b, nestedErr)
+	}
+	sopts.nestedExcludes = nested
 	// F226: and the identity of EVERY named volume it mounts, captured or not,
 	// so the restore creates each one itself instead of letting Docker
 	// auto-create an unlabelled replacement.
@@ -545,7 +551,7 @@ func (e *Engine) BackupStackConsistent(ctx context.Context, nodeID, project stri
 	// volumes live, so the window below holds each one only for what changes
 	// meanwhile — a hook's own writes included.
 	for _, sc := range caps {
-		sc.sqliteDBs = e.detectSQLite(ctx, cli, sc.containerID, sc.volDests, sc.id)
+		sc.sqliteDBs = e.detectSQLite(ctx, cli, sc.containerID, sc.volDests, sc.id, sc.opts.nestedExcludes...)
 		if sc.heldInWindow() {
 			sc.live = e.copyLive(ctx, cli, sc.containerID, sc.volDests, sc.opts.excludeSubPaths(), sc.work, sc.id)
 		}

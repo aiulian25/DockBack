@@ -1272,12 +1272,19 @@ func tarWithExcludes(paths, excludes []string) []string {
 		if x = strings.TrimPrefix(strings.TrimSpace(x), "/"); x == "" {
 			continue
 		}
-		// Both forms: the directory entry itself and everything beneath it.
+		// A bare tar exclusion can also match a suffix. Prefix patterns
+		// and members with ./ so /config/private does not also drop
+		// /config/archive/config/private, on BusyBox as well as GNU tar.
+		x = "./" + x
 		ex.WriteString(" --exclude='" + shellEscape(x) + "'")
 		ex.WriteString(" --exclude='" + shellEscape(x) + "/*'")
 	}
 	for _, p := range paths {
-		members.WriteString(" '" + shellEscape(strings.TrimPrefix(p, "/")) + "'")
+		member := strings.TrimPrefix(p, "/")
+		if ex.Len() > 0 {
+			member = "./" + member
+		}
+		members.WriteString(" '" + shellEscape(member) + "'")
 	}
 	if ex.Len() == 0 {
 		return []string{"/bin/sh", "-c", "exec tar -cf - -C /" + members.String()}

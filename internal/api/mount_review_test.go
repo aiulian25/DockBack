@@ -126,6 +126,12 @@ func TestMountFolderReviewAtomicAndServerScoped(t *testing.T) {
 	if w := call("PUT", edit); w.Code != 409 {
 		t.Fatal("stale folder write", w.Code)
 	}
+	// A change to folders also invalidates individual choices made against
+	// the old preview, even when this container itself has not changed.
+	stale := reviewChange{"a", before.Containers[0].Revision, map[string]string{"/dir": "auto"}}
+	if w := call("PUT", nil, stale); w.Code != 409 {
+		t.Fatal("stale individual choice was accepted", w.Code)
+	}
 	after := read()
 	if strings.Join(after.Folders, ",") != "/srv/apps" {
 		t.Fatal(after.Folders)
@@ -158,5 +164,16 @@ func TestMountFolderSharedBindDedup(t *testing.T) {
 	selections, owners, _ := s.sharedBindDedup("server", cs)
 	if !owners["web"] || selections["worker"] == nil || len(selections["worker"]) != 0 {
 		t.Fatal(owners, selections)
+	}
+}
+
+func TestMountReviewReflectsLiveLabelBeforeReconciliation(t *testing.T) {
+	c := &dockercli.Container{ID: "c", Name: "web", Labels: map[string]string{"dockback.mounts.exclude": "/private"}, Mounts: []dockercli.Mount{
+		{Type: "bind", Source: "/srv/private", Destination: "/private", RW: true},
+		{Type: "bind", Source: "/srv/public", Destination: "/public", RW: true},
+	}}
+	row, err := reviewInventory("node", c, `["/private"]`, `["/srv"]`)
+	if err != nil || !row.Locked || len(row.Mounts) != 2 || row.Mounts[0].Choice != "exclude" || row.Mounts[1].Choice != "include" || row.Mounts[0].Remembered {
+		t.Fatal(row, err)
 	}
 }
