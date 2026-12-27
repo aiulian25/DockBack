@@ -33,7 +33,7 @@ func TestPortainerRestoreRequiresOptInAndFreshAuth(t *testing.T) {
 
 func TestPortainerExportTicketScope(t *testing.T) {
 	seen := map[string]bool{}
-	for _, q := range []string{"", "?portainer=1", "?portainer=1&group=a", "?portainer=1&group=b"} {
+	for _, q := range []string{"", "?portainer=1", "?portainer=1&group=a", "?portainer=1&group=b", "?portainer=1&group=a&rebuild=1"} {
 		r := httptest.NewRequest("GET", "/download"+q, nil)
 		purpose, group := stackDownloadScope(r)
 		if seen[purpose] || group != r.URL.Query().Get("group") {

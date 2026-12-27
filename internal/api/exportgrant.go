@@ -163,6 +163,9 @@ func stackDownloadScope(r *http.Request) (purpose, group string) {
 		return exportPurposeStack, ""
 	}
 	group = r.URL.Query().Get("group")
+	if r.URL.Query().Get("rebuild") == "1" {
+		return "rebuild-" + sha256Hex(group), group
+	}
 	return "portainer-" + sha256Hex(group), group
 }
 
@@ -226,15 +229,26 @@ func (s *Server) handleStackDownload(w http.ResponseWriter, r *http.Request) {
 			errJSON(w, http.StatusConflict, "Choose a complete recovery point.")
 			return
 		}
-		files, err := s.engine.PortainerFiles(r.Context(), plan)
+		var files map[string][]byte
+		prefix, description := "portainer-", "decrypted Portainer stack files"
+		if r.URL.Query().Get("rebuild") == "1" {
+			prefix, description = "reconstructed-", "reconstructed Compose files"
+			files, err = s.engine.ReconstructedFiles(r.Context(), plan)
+			if err != nil {
+				errJSON(w, http.StatusConflict, "Cannot reconstruct every selected service. Download the individual archives for inspection.")
+				return
+			}
+		} else {
+			files, err = s.engine.PortainerFiles(r.Context(), plan)
+		}
 		if err != nil {
 			errJSON(w, http.StatusConflict, "Could not read matching original Portainer files. Select a complete backup taken with Portainer capture enabled.")
 			return
 		}
-		_ = s.store.Audit(userFrom(r), "export.download", target, "decrypted Portainer stack files")
+		_ = s.store.Audit(userFrom(r), "export.download", target, description)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "portainer-"+safeLogName(project)+".zip"))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", prefix+safeLogName(project)+".zip"))
 		zw := zip.NewWriter(w)
 		for name, data := range files {
 			h := &zip.FileHeader{Name: name, Method: zip.Deflate}

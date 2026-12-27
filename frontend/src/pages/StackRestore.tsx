@@ -437,6 +437,12 @@ export default function StackRestore() {
           <span className="ml-auto text-sm text-on-surface-variant">
             source catalog: <b className="text-on-surface">{nodes.find((n) => n.id === sourceNodeID)?.name || sourceNodeID}</b>
           </span>
+          {plan?.portainer_enabled && <ExportDownloadButton icon={<Download size={15} />} label="Reconstructed Compose"
+            request={async (password, code) => {
+              const { ticket } = await api.stackExportGrant(sourceNodeID, project, password, code, group, true);
+              return api.stackDownloadURL(sourceNodeID, project, ticket) + "&portainer=1&rebuild=1&group=" + encodeURIComponent(group);
+            }}
+            title="Generate a review copy from archived service metadata when the original is missing. May contain plaintext secrets. Check it before use." />}
           {plan?.portainer_enabled && <ExportDownloadButton icon={<Download size={15} />} label="Portainer files"
             request={async (password, code) => {
               const { ticket } = await api.stackExportGrant(sourceNodeID, project, password, code, group);

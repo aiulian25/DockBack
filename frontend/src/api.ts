@@ -1487,8 +1487,8 @@ export const api = {
   exportGrant: (id: string, purpose: "download" | "extract", password?: string, code?: string) =>
     req<{ ticket: string; expires_in: number }>("POST", `/api/backups/${id}/export-grant`, { purpose, password, code }),
   // Step 25: one download for a whole stack — every service's newest backup, decrypted, in one zip.
-  stackExportGrant: (node: string, project: string, password?: string, code?: string, portainerGroup?: string) =>
-    req<{ ticket: string; expires_in: number }>("POST", `/api/nodes/${encodeURIComponent(node)}/stacks/${encodeURIComponent(project)}/export-grant${portainerGroup === undefined ? "" : `?portainer=1&group=${encodeURIComponent(portainerGroup)}`}`, { password, code }),
+  stackExportGrant: (node: string, project: string, password?: string, code?: string, portainerGroup?: string, rebuild = false) =>
+    req<{ ticket: string; expires_in: number }>("POST", `/api/nodes/${encodeURIComponent(node)}/stacks/${encodeURIComponent(project)}/export-grant${portainerGroup === undefined ? "" : `?portainer=1&group=${encodeURIComponent(portainerGroup)}${rebuild ? "&rebuild=1" : ""}`}`, { password, code }),
   stackDownloadURL: (node: string, project: string, ticket: string) =>
     `/api/nodes/${encodeURIComponent(node)}/stacks/${encodeURIComponent(project)}/download?ticket=${encodeURIComponent(ticket)}`,
   // Step 28: a node's frozen evidence — every container's inspect (environment names only), networks, volumes.
