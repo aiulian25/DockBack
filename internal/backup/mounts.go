@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -409,12 +410,20 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 			cands[i].Unreadable = true
 		}
 		cands[i].Selected, cands[i].Reason = defaultSelected(cands[i], hasSel, selSet, offered, thr)
+		if requiredRecoveryMount(insp.Config.Image, cands[i].Destination) && !cands[i].Selected {
+			if !hasSel || newlyOffered(cands[i], offered) {
+				cands[i].Selected = true
+				cands[i].Reason = "included by default because this application needs this path for recovery"
+			} else {
+				cands[i].Reason = "excluded by the saved selection; this application needs the data for full recovery"
+			}
+		}
 	}
 	// PLAN §4.1: a DB engine's data dir is captured via a consistent dump, not a
 	// raw copy — so show it unselected with that reason (unless the user has
 	// explicitly kept it in a remembered selection).
 	eng := detectDBEngine(insp.Config.Image, insp.Config.Env)
-	dir := dockercli.DatabaseDataDir(eng, insp.Config.Env)
+	dir := databaseDataDir(ctx, cli, containerID, eng, "", insp.Config.Env, insp.Mounts)
 	// F126: an all-in-one image keeps its bundled server's data wherever the APP
 	// puts it, not at the engine image's default — so the picker has to name the
 	// declared path, or the operator sees a large "postgres" folder with no
@@ -429,9 +438,9 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 		for _, candidate := range cands {
 			destinations = append(destinations, candidate.Destination)
 		}
-		dir = dataMountFor(dir, destinations)
+		dumpedMounts := setOf(mountsHolding(dir, destinations))
 		for i := range cands {
-			if cands[i].Destination == dir && !selSet[dir] {
+			if dumpedMounts[cands[i].Destination] && !selSet[cands[i].Destination] {
 				cands[i].Selected = false
 				cands[i].Reason = "captured via consistent " + eng + " dump — raw copy skipped"
 			}
@@ -494,6 +503,35 @@ func sizeDefaultSelected(m MountInfo, thr int64) (bool, string) {
 		return false, fmt.Sprintf("large bind (%s) — skipped by default; tick to include", humanBytes(m.SizeBytes))
 	}
 	return false, "size unknown — skipped by default; tick to include"
+}
+
+// requiredRecoveryMount recognizes a mounted app data/config root, its parent,
+// and split mounts within it. Deliberate saved exclusions still take precedence.
+func requiredRecoveryMount(image, destination string) bool {
+	var roots []string
+	if profile := ProfileFor(image); profile != nil {
+		switch profile.Name {
+		case "Immich":
+			if path.Base(imageRepository(image)) == "immich-server" {
+				roots = []string{"/data", "/usr/src/app/upload"}
+			}
+		case "Nextcloud":
+			roots = []string{"/var/www/html"}
+		case "Paperless-ngx":
+			roots = []string{"/usr/src/paperless/data", "/usr/src/paperless/media", "/usr/src/paperless/consume", "/usr/src/paperless/export"}
+		case "Homepage":
+			roots = []string{"/app/config"}
+		}
+	}
+	if path.Base(imageRepository(image)) == "glances" {
+		roots = []string{"/glances/conf", "/etc/glances"}
+	}
+	for _, root := range roots {
+		if destination == root || pathContains(destination, root) || pathContains(root, destination) {
+			return true
+		}
+	}
+	return false
 }
 
 func setOf(ss []string) map[string]bool {
@@ -593,6 +631,25 @@ func dataMountFor(dataDir string, destinations []string) string {
 		return dataDir
 	}
 	return holder
+}
+
+// mountsHolding is every mount a database's data directory lies in: the mount at
+// that very path or the closest one above it, and each mount further up that
+// holds that one. An image can declare a volume above the folder its data is
+// mounted at: PostgreSQL 18's /var/lib/postgresql, above a Compose file's
+// /var/lib/postgresql/data. An archive of the outer mount walks into the inner
+// one, so the dump stands for both. Pure.
+func mountsHolding(dataDir string, destinations []string) []string {
+	if dataDir == "" {
+		return nil
+	}
+	var holders []string
+	for _, destination := range destinations {
+		if destination == dataDir || strings.HasPrefix(dataDir, strings.TrimSuffix(destination, "/")+"/") {
+			holders = append(holders, destination)
+		}
+	}
+	return holders
 }
 
 // selectMounts decides which mount destinations a backup run captures and the
@@ -790,7 +847,7 @@ func (e *Engine) recordMountedVolumes(ctx context.Context, cli *client.Client, i
 		if string(m.Type) != "volume" || m.Name == "" {
 			continue
 		}
-		ref := VolumeRef{Name: m.Name, Destination: m.Destination, Driver: m.Driver, Type: "volume", Source: m.Source}
+		ref := VolumeRef{Name: m.Name, Destination: m.Destination, Driver: m.Driver, Type: "volume", Source: m.Source, ReadOnly: !m.RW}
 		// Best-effort, exactly as the captured path is: a volume that cannot be
 		// inspected still contributes its name, which is all a bare create needs.
 		if cli != nil {
@@ -837,9 +894,9 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	for _, m := range cands {
 		offeredNow = append(offeredNow, m.Destination)
 	}
-	// What is left out for the dump is the MOUNT the data lives in, which on
+	// What is left out for the dump is every MOUNT the data lives in, which on
 	// PostgreSQL 18 is a folder above the data directory, not the directory itself.
-	dumpedDataDir = dataMountFor(dumpedDataDir, offeredNow)
+	dumpedMounts := setOf(mountsHolding(dumpedDataDir, offeredNow))
 
 	var chosen map[string]bool
 	switch {
@@ -857,8 +914,10 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			// on offer when this selection was saved is not an exclusion, and the
 			// size default decides it instead.
 			e.includeNewlyOffered(ctx, cli, opts.ContainerID, cands, offered, chosen, thr, id)
+			e.includeRecoveryMounts(insp, cands, chosen, offered, true, id)
 		} else {
 			chosen = e.defaultSelection(ctx, cli, opts.ContainerID, cands, id, thr)
+			e.includeRecoveryMounts(insp, cands, chosen, nil, false, id)
 			// Remember it so we don't re-measure large binds every run.
 			var keep []string
 			for d := range chosen {
@@ -871,12 +930,13 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	// PLAN §4.1: a consistent DB dump is authoritative, so don't ALSO ship the
 	// engine's raw data directory (a live-file copy is frequently corrupt). Honor
 	// an explicit opt-in if the user really wants the raw files too.
-	if dumpedDataDir != "" && chosen[dumpedDataDir] {
-		explicit := opts.IncludeMounts != nil && setOf(opts.IncludeMounts)[dumpedDataDir]
-		if !explicit {
-			delete(chosen, dumpedDataDir)
-			e.logf(id, "INFO", "Skipping raw DB data dir %s — captured via the consistent dump, not a live-file copy", dumpedDataDir)
+	for _, m := range cands {
+		explicit := opts.IncludeMounts != nil && setOf(opts.IncludeMounts)[m.Destination]
+		if !dumpedMounts[m.Destination] || !chosen[m.Destination] || explicit {
+			continue
 		}
+		delete(chosen, m.Destination)
+		e.logf(id, "INFO", "Skipping raw DB data dir %s — captured via the consistent dump, not a live-file copy", m.Destination)
 	}
 
 	// F141: some paths are only meaningful together. Put back any member of an
@@ -905,7 +965,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			// The DB engine's data dir is captured via the consistent dump instead
 			// of a raw file copy — that's a better capture, not a gap, so it isn't
 			// recorded as a skipped/uncaptured mount.
-			if m.Destination == dumpedDataDir {
+			if dumpedMounts[m.Destination] {
 				continue
 			}
 			reason := "excluded from the mount selection"
@@ -914,6 +974,9 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 				reason = fmt.Sprintf("large bind (%s) excluded by default — select it to include", humanBytes(m.SizeBytes))
 			case m.Type == "bind" && !m.SizeKnown:
 				reason = "bind of unknown size excluded by default — select it to include"
+			}
+			if insp.Config != nil && requiredRecoveryMount(insp.Config.Image, m.Destination) {
+				reason = "excluded from the mount selection; this application needs the data for full recovery"
 			}
 			e.logf(id, "INFO", "Skipping %s %s (%s)", m.Type, m.Destination, reason)
 			sm := SkippedMount{Destination: m.Destination, Source: m.Source, Type: m.Type, Reason: reason}
@@ -925,7 +988,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 		}
 		dests = append(dests, m.Destination)
 		if m.Type == "volume" {
-			ref := VolumeRef{Name: m.Name, Destination: m.Destination, Driver: m.Driver, Type: "volume", Source: m.Source}
+			ref := VolumeRef{Name: m.Name, Destination: m.Destination, Driver: m.Driver, Type: "volume", Source: m.Source, ReadOnly: !m.RW}
 			// F90: record what makes the driver mean something. Best-effort — a
 			// volume that can't be inspected still gets its name and driver, which
 			// is what was recorded before this existed.
@@ -970,6 +1033,19 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 		}
 	}
 	return dests, refs, skipped
+}
+
+func (e *Engine) includeRecoveryMounts(insp types.ContainerJSON, candidates []MountInfo, chosen, offered map[string]bool, hasSelection bool, logID string) {
+	if insp.Config == nil {
+		return
+	}
+	for _, m := range candidates {
+		if chosen[m.Destination] || hasSelection && !newlyOffered(m, offered) || !requiredRecoveryMount(insp.Config.Image, m.Destination) {
+			continue
+		}
+		chosen[m.Destination] = true
+		e.logf(logID, "INFO", "Including %s despite the default bind limit because this application needs it for recovery", m.Destination)
+	}
 }
 
 // defaultSelection applies the size-based default: all named volumes + binds at

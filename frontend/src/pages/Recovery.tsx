@@ -4,6 +4,7 @@
 // reinstall, then app volumes), where every copy lives, and the last proven
 // restore per service. Viewable in-app and exportable to PDF (browser print) or
 // Markdown (client-side) — no external service.
+import { FolderOwnerField, useFolderOwner } from "../components/FolderOwnerField";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
@@ -141,6 +142,7 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
   const planBlocked = (plan || []).filter((e) => !!effectiveBlocked(e));
   // F212: is this a rebuild onto another machine, or a restore in place?
   const crossHost = !!planFor && !!targetNode && targetNode !== planFor.node_id;
+  const folderOwner = useFolderOwner(crossHost ? targetNode : "");
   const planWriteOnly = (plan || []).filter((e) => e.write_only);
 
   const openNodePlan = (node: RunbookNode, rebuild = false) => {
@@ -186,6 +188,7 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
       },
     });
     try {
+      if (crossHost && reconstructHost) await folderOwner.save();
       await api.restoreNodeAll(node.node_id, {
         execution_id: executionId,
         ...creds,
@@ -305,6 +308,9 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
                   <input value={hostBaseDir} onChange={(e) => { setHostBaseDir(e.target.value); try { localStorage.setItem("dockback.hostBaseDir", e.target.value); } catch { /* ignore */ } }}
                     placeholder="/opt/docker" spellCheck={false}
                     className="min-w-[160px] flex-1 rounded border border-outline-variant/60 bg-surface px-2 py-1 font-mono text-on-surface placeholder:text-on-surface-variant/50" />
+                  <div className="basis-full">
+                    <FolderOwnerField owner={folderOwner} machine={nodes.find((n) => n.id === targetNode)?.name || targetNode} />
+                  </div>
                 </div>
               )}
               <label className="flex cursor-pointer items-start gap-2 rounded border border-outline-variant/50 bg-surface-lowest px-3 py-2 text-xs text-on-surface-variant">

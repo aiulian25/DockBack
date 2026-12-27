@@ -2,9 +2,11 @@ package backup
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/client"
 
 	"dockback/internal/dockercli"
@@ -23,10 +25,8 @@ import (
 // catch". Root succeeding proves nothing at all, so root is not tested: that is
 // the finding, not a shortcut.
 //
-// Reported, never fatal. The data is intact and the fix is one chown, which is
-// the same philosophy F117's ownership alignment already states — a restore that
-// refused over a permission bit would be withholding recovered data over
-// something the operator can correct in a second.
+// A confirmed failure is returned for the caller to report as incomplete after
+// starting recovered services. An unavailable check remains explicitly unproven.
 
 // Write-test verdict tags. Only ever a destination follows.
 const (
@@ -36,19 +36,17 @@ const (
 )
 
 // writabilityMarker is the file the test creates and removes. The PID suffix
-// keeps two runs from colliding, and every exit path clears it.
+// and a random suffix keep two runs from colliding, and every exit path clears
+// only the marker this invocation created.
 const writabilityMarker = ".dockback-w"
 
 // writabilityScript touches and removes a marker in each destination.
 //
 // Cleanup happens twice on purpose: inline after each attempt, and again from a
-// trap that fires on EXIT, INT and TERM. A verification that leaves litter in
-// somebody's data directory is a verification that has damaged what it came to
-// check. The trap reads "$@" at trap time, where it is still the script's own
-// argument list, so a path containing spaces survives.
+// trap that fires on EXIT, INT and TERM. The trap names only this run's current
+// marker, never a wildcard that could remove another run's file.
 //
-// umask 077 so a marker is never briefly world-readable, and `: >` rather than
-// touch so an existing file is never given a new mtime.
+// umask 077 and mktemp keep a marker private and never truncate an existing file.
 func writabilityScript(dests []string) string {
 	if len(dests) == 0 {
 		return ""
@@ -58,12 +56,11 @@ func writabilityScript(dests []string) string {
 	for _, dest := range dests {
 		script.WriteString(" '" + shellEscape(dest) + "'")
 	}
-	script.WriteString(`; trap 'for p in "$@"; do rm -f "$p"/` + writabilityMarker + `.* 2>/dev/null; done' EXIT INT TERM; `)
+	script.WriteString(`; f=""; trap '[ -z "$f" ] || rm -f "$f" 2>/dev/null' EXIT INT TERM; `)
 	script.WriteString(`for d in "$@"; do `)
 	script.WriteString(`[ -d "$d" ] || { printf '` + writeSkip + `|%s\n' "$d"; continue; }; `)
-	script.WriteString(`f="$d/` + writabilityMarker + `.$$"; `)
-	script.WriteString(`if ( umask 077; : > "$f" ) 2>/dev/null; then printf '` + writeOK + `|%s\n' "$d"; else printf '` + writeFail + `|%s\n' "$d"; fi; `)
-	script.WriteString(`rm -f "$f" 2>/dev/null; done`)
+	script.WriteString(`if f=$(umask 077; mktemp "$d/` + writabilityMarker + `.$$.XXXXXX") 2>/dev/null && rm -f "$f" 2>/dev/null; then printf '` + writeOK + `|%s\n' "$d"; else printf '` + writeFail + `|%s\n' "$d"; fi; `)
+	script.WriteString(`[ -z "$f" ] || rm -f "$f" 2>/dev/null; f=""; done`)
 	return script.String()
 }
 
@@ -128,44 +125,70 @@ func hostSourceFor(man *Manifest, dest string) string {
 		}
 	}
 	for _, v := range man.Volumes {
-		if normalizeMountDest(v.Destination) == want {
+		if v.Type == "bind" && normalizeMountDest(v.Destination) == want {
 			return v.Source
 		}
 	}
 	return ""
 }
 
+func writableOnDestination(man *Manifest, target types.ContainerJSON) []string {
+	if man == nil {
+		return nil
+	}
+	copy := *man
+	copy.Volumes = append([]VolumeRef(nil), man.Volumes...)
+	for i, v := range copy.Volumes {
+		for _, m := range target.Mounts {
+			if normalizeMountDest(m.Destination) == normalizeMountDest(v.Destination) {
+				copy.Volumes[i].ReadOnly = !m.RW
+				break
+			}
+		}
+	}
+	return writableDestinations(&copy)
+}
+
 // verifyWritable tests that the application's own uid can write where it must.
 //
-// Never fails a restore. The data is back; what is wrong is a permission, and a
-// restore that withheld recovered data over one would be trading a real recovery
-// for a tidy report.
-func (e *Engine) verifyWritable(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions) {
+// It returns confirmed access failures without rolling back recovered data.
+func (e *Engine) verifyWritable(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions) error {
 	if man == nil || !opts.Volumes || opts.AsName != "" {
-		return
+		return nil
 	}
-	dests := writableDestinations(man)
-	if len(dests) == 0 {
-		return
-	}
-	uid, source, known := e.secretReaderUID(ctx, cli, b, man, opts)
-	if !known {
+	identity, target, source, err := e.destinationIdentity(ctx, cli, b, opts)
+	if err != nil {
 		// Never a guess. Testing as root would pass whatever the ownership is,
 		// which is the failure this exists to catch rather than a fallback.
-		e.logf(b.ID, "INFO", "Writability not tested — this image declares no runtime uid, and testing as root would pass even if the ownership were wrong")
-		return
+		e.logf(b.ID, "INFO", "Writability not tested — the destination runtime uid and groups could not be established (%v)", err)
+		return nil
 	}
-	if uid == "0" {
+	if identity.UID == "0" {
 		e.logf(b.ID, "INFO", "Writability not tested — %s root, and root can write anywhere, so the test would pass whatever the ownership is", source)
-		return
+		return nil
 	}
 
-	out, err := dockercli.CaptureSidecarAs(ctx, cli, opts.TargetID, uid, []string{"/bin/sh", "-c", writabilityScript(dests)})
+	dests := writableOnDestination(man, target)
+	if len(dests) == 0 {
+		return nil
+	}
+	out, err := dockercli.CaptureSidecarAsIdentity(ctx, cli, opts.TargetID, identity, []string{"/bin/sh", "-c", writabilityScript(dests)})
 	if err != nil {
 		e.logf(b.ID, "INFO", "Could not test whether %s can write to its restored data (%v) — the data is restored, but it was not confirmed writable", b.TargetName, err)
-		return
+		return nil
 	}
 	writable, refused, absent := parseWritability(string(out))
+	verdicts := map[string]bool{}
+	for _, set := range [][]string{writable, refused, absent} {
+		for _, dest := range set {
+			verdicts[dest] = true
+		}
+	}
+	for _, dest := range dests {
+		if !verdicts[dest] {
+			absent = append(absent, dest)
+		}
+	}
 
 	if len(absent) > 0 {
 		e.logf(b.ID, "INFO", "%d recorded %s not present on the target to test: %s",
@@ -173,19 +196,24 @@ func (e *Engine) verifyWritable(ctx context.Context, cli *client.Client, b *stor
 	}
 	if len(refused) == 0 {
 		if len(writable) > 0 {
-			e.logf(b.ID, "INFO", "Writable as uid %s (%s that): all %d restored %s can be written by the application itself, not merely by root",
-				uid, source, len(writable), plural(len(writable), "mount", "mounts"))
+			e.logf(b.ID, "INFO", "Write check passed as %s, supplementary groups %v (%s): created and removed a file in %d restored mount root(s); nested-file access was not tested",
+				identity.User(), identity.Groups, source, len(writable))
 		}
-		return
+		return nil
 	}
 
-	e.logf(b.ID, "WARN", "%s cannot write to %d of its restored %s as uid %s (%s that). The data is intact — this is ownership, and the application will fail on its first write until it is fixed:",
-		b.TargetName, len(refused), plural(len(refused), "mount", "mounts"), uid, source)
+	e.logf(b.ID, "WARN", "%s could not create a file in %d restored mount root(s) as %s, supplementary groups %v (%s). Review destination ownership, modes, ACLs and mount settings:",
+		b.TargetName, len(refused), identity.User(), identity.Groups, source)
 	for _, dest := range refused {
-		if host := hostSourceFor(man, dest); host != "" {
-			e.logf(b.ID, "WARN", "  %s — on the host: chown -R %s %s", dest, uid, host)
+		if host := liveHostPath(target, dest); host != "" {
+			e.logf(b.ID, "WARN", "  %s — destination host path: %s", dest, host)
 			continue
 		}
-		e.logf(b.ID, "WARN", "  %s — it is a named volume; fix it from inside: docker run --rm -v <volume>:/d alpine chown -R %s /d", dest, uid)
+		e.logf(b.ID, "WARN", "  %s — inspect this mount inside the destination container", dest)
 	}
+	if source == pinnedUserSource {
+		e.logf(b.ID, "INFO", "This check used the pinned data owner; the destination's application user is undeclared, so its runtime access remains unconfirmed")
+		return nil
+	}
+	return fmt.Errorf("%s could not create and remove a file in its restored mount roots as %s: %s", b.TargetName, identity.User(), strings.Join(refused, ", "))
 }

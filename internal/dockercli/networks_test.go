@@ -1,10 +1,16 @@
 package dockercli
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
 )
 
 // A DR restore used to recreate every missing network as a bare bridge, dropping
@@ -109,6 +115,128 @@ func TestEnsureNetworkSpecSkipsBuiltIns(t *testing.T) {
 	for _, name := range []string{"bridge", "host", "none", "default", ""} {
 		if w := ensureNetworkSpec(nil, nil, NetworkSpec{Name: name}); w != nil {
 			t.Fatalf("%q is a built-in and must be skipped without touching Docker, got %v", name, w)
+		}
+	}
+}
+
+// Exercise the Docker client's real request encoding and error handling,
+// without a socket or a running daemon.
+type networkRequests struct {
+	inspectStatus int
+	refusals      []string
+	creates       []network.CreateRequest
+}
+
+func (r *networkRequests) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/networks/"):
+		w.WriteHeader(r.inspectStatus)
+		_, _ = w.WriteString(`{"message":"inspect failed","Name":"homepage_default","Driver":"bridge"}`)
+	case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/networks/create"):
+		var create network.CreateRequest
+		if err := json.NewDecoder(req.Body).Decode(&create); err != nil {
+			return nil, err
+		}
+		r.creates = append(r.creates, create)
+		if len(r.creates) <= len(r.refusals) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": r.refusals[len(r.creates)-1]})
+		} else {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.WriteString(`{"Id":"created-network"}`)
+		}
+	default:
+		panic("unexpected Docker request " + req.Method + " " + req.URL.Path)
+	}
+	return w.Result(), nil
+}
+
+func (r *networkRequests) restore(t *testing.T, spec NetworkSpec) string {
+	t.Helper()
+	c, err := client.NewClientWithOpts(client.WithVersion("1.44"), client.WithHTTPClient(&http.Client{Transport: r}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	return strings.Join(ensureNetworkSpec(context.Background(), c, spec), "\n")
+}
+
+const poolOverlap = "invalid pool request: Pool overlaps with other one on this address space"
+
+func TestEnsureNetworkSpecOverlapPreservesComposeAndIsolation(t *testing.T) {
+	spec := NetworkSpec{
+		Name: "homepage_default", Driver: "bridge", Scope: "local",
+		Internal: true, Attachable: true, EnableIPv6: true,
+		Subnet: "172.20.0.0/16", Gateway: "172.20.0.1",
+		Labels: map[string]string{
+			"com.docker.compose.project":     "homepage",
+			"com.docker.compose.network":     "default",
+			"com.docker.compose.config-hash": "original",
+		},
+		Options: map[string]string{"com.docker.network.driver.mtu": "1400"},
+	}
+	r := &networkRequests{inspectStatus: http.StatusNotFound, refusals: []string{poolOverlap}}
+	warning := r.restore(t, spec)
+	if !strings.Contains(warning, spec.Name) || !strings.Contains(warning, spec.Subnet) || !strings.Contains(warning, "automatic") {
+		t.Fatalf("missing changed subnet warning: %q", warning)
+	}
+	if len(r.creates) != 2 {
+		t.Fatalf("wanted one retry after the overlap, got %+v", r.creates)
+	}
+	want := network.CreateRequest{Name: spec.Name, CreateOptions: network.CreateOptions{
+		Driver: spec.Driver, Scope: spec.Scope, Internal: true, Attachable: true, EnableIPv6: &spec.EnableIPv6,
+		Labels: spec.Labels, Options: spec.Options,
+		IPAM: &network.IPAM{Config: []network.IPAMConfig{{Subnet: spec.Subnet, Gateway: spec.Gateway}}},
+	}}
+	for i, got := range r.creates {
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("create %d: got %+v, want %+v", i, got, want)
+		}
+		want.IPAM = nil
+	}
+}
+
+func TestEnsureNetworkSpecAvoidsUnsafeFallbacks(t *testing.T) {
+	spec := NetworkSpec{Name: "homepage_default", Driver: "bridge", Internal: true, Subnet: "172.20.0.0/16"}
+	for _, tc := range []struct {
+		name string
+		edit func(*NetworkSpec)
+	}{
+		{"static v4", func(s *NetworkSpec) { s.IPv4 = "172.20.0.11" }},
+		{"static v6", func(s *NetworkSpec) { s.IPv6 = "fd00::11" }},
+		{"explicit range", func(s *NetworkSpec) { s.IPRange = "172.20.0.0/24" }},
+		{"multiple pools", func(s *NetworkSpec) { s.Pools = []NetworkPool{{Subnet: s.Subnet}, {Subnet: "fd00::/64"}} }},
+		{"no subnet", func(s *NetworkSpec) { s.Subnet = "" }},
+		{"other driver", func(s *NetworkSpec) { s.Driver = "macvlan" }},
+		{"nonlocal", func(s *NetworkSpec) { s.Scope = "swarm" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec
+			tc.edit(&s)
+			r := &networkRequests{inspectStatus: http.StatusNotFound, refusals: []string{poolOverlap}}
+			if msg := r.restore(t, s); len(r.creates) != 1 || !strings.Contains(msg, poolOverlap) {
+				t.Fatalf("unexpected fallback or missing failure: %+v, %q", r.creates, msg)
+			}
+		})
+	}
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		r := &networkRequests{inspectStatus: status}
+		if msg := r.restore(t, spec); len(r.creates) != 0 || msg == "" {
+			t.Fatalf("inspect status %d: expected warning without creation, got %+v, %q", status, r.creates, msg)
+		}
+	}
+	for _, refusals := range [][]string{{"driver refused"}, {poolOverlap, "automatic allocation failed"}} {
+		r := &networkRequests{inspectStatus: http.StatusNotFound, refusals: refusals}
+		msg := r.restore(t, spec)
+		if len(r.creates) != len(refusals) {
+			t.Fatalf("unexpected retries after %v: %+v", refusals, r.creates)
+		}
+		for _, err := range refusals {
+			if !strings.Contains(msg, err) {
+				t.Errorf("warning %q lost the cause %q", msg, err)
+			}
 		}
 	}
 }

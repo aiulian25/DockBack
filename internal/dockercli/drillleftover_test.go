@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/client"
 )
@@ -35,6 +36,7 @@ const (
 type heldContainer struct {
 	id, name, state string
 	labels          map[string]string
+	created         int64
 }
 
 // removal is one container the stand-in daemon was asked to remove.
@@ -61,7 +63,7 @@ type nodeDaemon struct {
 }
 
 func aHelper(name, state string) heldContainer {
-	return heldContainer{id: idOfTheListedContainer, name: name, state: state, labels: sidecarLabels()}
+	return heldContainer{id: idOfTheListedContainer, name: name, state: state, labels: sidecarLabels(), created: time.Now().Add(-2 * time.Hour).Unix()}
 }
 
 func aNodeThatHolds(t *testing.T, containers ...heldContainer) *nodeDaemon {
@@ -122,7 +124,7 @@ func (node *nodeDaemon) list(w http.ResponseWriter, r *http.Request) {
 	listed := []map[string]any{}
 	for _, held := range node.containers {
 		if carriesEvery(held.labels, asked["label"]) && isInOneOf(held.state, asked["status"]) {
-			listed = append(listed, map[string]any{"Id": held.id, "Names": []string{"/" + held.name}, "State": held.state, "Labels": held.labels})
+			listed = append(listed, map[string]any{"Id": held.id, "Names": []string{"/" + held.name}, "State": held.state, "Labels": held.labels, "Created": held.created})
 		}
 	}
 	_ = json.NewEncoder(w).Encode(listed)
@@ -247,6 +249,19 @@ func TestAHelperThatIsNoDrillsIsRemovedOnlyOnceItHasStopped(t *testing.T) {
 			want := []removal{{id: idOfTheListedContainer, withVolumes: false}}
 			if got := node.removed(); !slices.Equal(got, want) || removed != 1 {
 				t.Errorf("removed %+v (the sweep says %d), want the helper and no volumes: %+v", got, removed, want)
+			}
+		})
+	}
+}
+
+func TestOrphanSweepLeavesAFreshHelperBelongingToAConcurrentOperation(t *testing.T) {
+	for _, state := range []string{stateCreated, stateExited} {
+		t.Run(state, func(t *testing.T) {
+			helper := aHelper(nameOfAnOrdinaryHelper, state)
+			helper.created = time.Now().Unix()
+			node := aNodeThatHolds(t, helper)
+			if removed := node.sweepLeftovers(); removed != 0 || len(node.removed()) != 0 {
+				t.Fatal("the sweep removed a helper from a concurrent operation")
 			}
 		})
 	}

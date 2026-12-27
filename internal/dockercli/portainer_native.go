@@ -1,6 +1,7 @@
 package dockercli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -285,6 +286,15 @@ func (d managerDocker) RoundTrip(r *http.Request) (*http.Response, error) {
 	req.URL = u
 	req.Host = u.Host
 	res, err := m.send(req)
+	if err == nil && retryAgentStart(req, res) {
+		res.Body.Close()
+		retry := req.Clone(req.Context())
+		retry.Body = io.NopCloser(strings.NewReader("{}"))
+		retry.ContentLength = 2
+		retry.TransferEncoding = nil
+		retry.Header.Set("Content-Type", "application/json")
+		res, err = m.send(retry)
+	}
 	if err == nil && res.StatusCode >= 300 && res.StatusCode < 400 && res.StatusCode != 304 {
 		res.Body.Close()
 		return nil, errors.New("refusing a Portainer redirect")
@@ -309,4 +319,29 @@ func (r *Registry) Manager(id string) (*Manager, bool) {
 	defer r.mu.Unlock()
 	m, ok := r.managers[id]
 	return m, ok
+}
+
+// Some Portainer agents forward an empty POST as chunked. Docker treats
+// unknown length as a nonempty start request and rejects it before starting
+// the container. Retry only this specific pre-start rejection with a fixed
+// two-byte JSON object. Never replay an ambiguous failure or an exec.
+func retryAgentStart(req *http.Request, res *http.Response) bool {
+	if req.Method != http.MethodPost || res.StatusCode != http.StatusBadRequest || req.ContentLength != 0 || (req.Body != nil && req.Body != http.NoBody) {
+		return false
+	}
+	parts := strings.Split(req.URL.Path, "/")
+	n := len(parts)
+	if n < 4 || parts[n-3] != "containers" || parts[n-2] == "" || parts[n-1] != "start" {
+		return false
+	}
+	const msg = "starting container with non-empty request body was deprecated since API v1.22 and removed in v1.24"
+	// Leave even an unrelated or truncated 400 readable by the Docker SDK.
+	br := bufio.NewReader(res.Body)
+	res.Body = struct {
+		io.Reader
+		io.Closer
+	}{br, res.Body}
+	prefix, _ := br.Peek(4096)
+	var data struct{ Message string }
+	return json.Unmarshal(prefix, &data) == nil && data.Message == msg
 }

@@ -50,6 +50,7 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 	// once by its owner) is intentional, not data loss — only UNCOVERED skips
 	// make a backup PARTIAL.
 	partial := man.HasUncoveredSkip()
+	configurationIncomplete := man.HasIncompleteConfiguration()
 	// F103: this container was detected as a database engine but its dump tools
 	// were missing, so its data was copied as raw FILES from a running database —
 	// the torn-copy case the dump feature exists to prevent. Such a backup used to
@@ -132,6 +133,9 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 		// fine. The size and the path are what make that legible.
 		reasons = append(reasons, partialReason(man))
 	}
+	for _, issue := range man.ConfigurationIssues() {
+		reasons = append(reasons, "configuration incomplete — "+issue.Path+": "+issue.Reason)
+	}
 	if dbFallback {
 		reasons = append(reasons, "this database was captured as raw files (its dump tools were missing) — the copy may be torn")
 	}
@@ -187,7 +191,7 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 		return "D", reasons
 	// PARTIAL, a raw-file DB capture, local-only, or a fleet-credential archive
 	// this server can open (F122) — all cap at C.
-	case partial || dbFallback || sqliteFallback || credStore != "" || !hasHealthyOffsite:
+	case partial || configurationIncomplete || dbFallback || sqliteFallback || credStore != "" || !hasHealthyOffsite:
 		return "C", reasons
 	case neverDrilled:
 		return "B", reasons
@@ -301,6 +305,7 @@ func (s *Server) annotateConfidence(b *store.Backup, drills map[string]*store.Dr
 func summarizeListRow(b *store.Backup, man *backup.Manifest, locs []backup.Location) {
 	sum := &store.BackupSummary{}
 	if man != nil {
+		sum.Partial = man.HasIncompleteConfiguration()
 		for _, sk := range man.SkippedMounts {
 			if sk.CoveredBy == "" {
 				sum.Partial = true // F83: only UNCOVERED skips are partial

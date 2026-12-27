@@ -2,8 +2,35 @@ package dockercli
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
+
+func TestComposeCheckInputs(t *testing.T) {
+	base := []string{"-p", "photos", "--project-directory", "/srv/photos", "-f", "/srv/photos/compose.yml"}
+	for _, tc := range []struct {
+		inputs composeCheckInputs
+		extra  []string
+	}{
+		{composeCheckInputs{}, nil},
+		{composeCheckInputs{override: "compose.override.yaml"}, []string{"-f", "/srv/photos/compose.override.yaml"}},
+		{composeCheckInputs{envFile: "docker-compose.dockback.env"}, []string{"--env-file", "/srv/photos/docker-compose.dockback.env"}},
+	} {
+		got, err := tc.inputs.args("/srv/photos", "compose.yml", "photos")
+		if err != nil || !slices.Equal(got, slices.Concat(base, tc.extra)) {
+			t.Errorf("inputs %+v gave arguments %v, error %v", tc.inputs, got, err)
+		}
+	}
+}
+
+func TestComposeCheckerRejectsInvalidOverrideBeforeStartingHelper(t *testing.T) {
+	checker := &ComposeChecker{}
+	for _, name := range []string{".", "..", "/other.yaml", "../other.yml", "a/b.yaml", "-f", "a\nb"} {
+		if _, err := checker.CheckFolderWithOverride(t.Context(), "/srv/photos", "compose.yml", "photos", name); err == nil {
+			t.Errorf("accepted override filename %q", name)
+		}
+	}
+}
 
 func TestParseConfigHashes(t *testing.T) {
 	got := parseConfigHashes("app 21af4c74\ndb 4235f730\n\n")

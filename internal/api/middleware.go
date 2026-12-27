@@ -184,7 +184,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy",
 			"default-src 'self'; img-src 'self' data:; "+
 				"style-src 'self'; style-src-attr 'unsafe-inline'; "+
-				"font-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+				"font-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		// HSTS only over real TLS (built-in HTTPS, or behind a trusted https
 		// proxy) — never pin a plain-HTTP host.
 		if r.TLS != nil || (s.trustForwarded(r) && r.Header.Get("X-Forwarded-Proto") == "https") {

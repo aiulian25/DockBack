@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/client"
 
 	"dockback/internal/dockercli"
@@ -180,10 +181,11 @@ func (e *Engine) reportRestoredSecretModes(ctx context.Context, cli *client.Clie
 // change an operator's security posture unasked. Tightening and re-owning are
 // both changes. What it owes them is the sentence and the exact command.
 func (e *Engine) reportUnreadableSecrets(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions, want map[string]SecretFile, modes []dockercli.FileMode) int {
-	readerUID, readerSource, known := e.secretReaderUID(ctx, cli, b, man, opts)
-	if !known {
+	identity, target, readerSource, err := e.destinationIdentity(ctx, cli, b, opts)
+	if err != nil || identity.UID == "0" {
 		return 0 // nothing to compare against; a guess here would be a wrong chown
 	}
+	readerUID := identity.UID
 	reported := 0
 	for _, m := range modes {
 		sf, isSecret := want[m.Path]
@@ -204,8 +206,12 @@ func (e *Engine) reportUnreadableSecrets(ctx context.Context, cli *client.Client
 			what = "a sensitive file"
 		}
 		reported++
-		e.logf(b.ID, "WARN", "After the restore: %s (%s) is owned by %s with mode %s, but %s %s — that user cannot read it, so the feature it belongs to will not work. Fix it on the host with: chown %s %s",
-			m.Path, what, m.Owner, m.Mode, readerSource, readerUID, readerUID, e.hostPathFor(man, m.Path, opts))
+		location := m.Path + " inside the destination container"
+		if host := liveHostPath(target, m.Path); host != "" {
+			location = host + " on the destination host"
+		}
+		e.logf(b.ID, "WARN", "After the restore: %s (%s) is owned by %s with mode %s, but %s %s — its owner-only mode does not allow that user to read it. Review ownership and read access at %s",
+			m.Path, what, m.Owner, m.Mode, readerSource, readerUID, location)
 	}
 	return reported
 }
@@ -235,38 +241,89 @@ func ownerOnlyReadable(mode string) bool {
 	return bits&groupAndOtherRead == 0
 }
 
-// secretReaderUID names the uid the application will read its files as, and how
-// that was established, in decreasing order of how directly it is known.
-//
-// The first three are statements: the image says so, the backup recorded it, or
-// the operator pinned it. The fourth is evidence — the ids owning the data this
-// application must be able to WRITE. Read-only mounts are excluded from that
-// deliberately: a reference set is often owned by whoever placed it on the host
-// rather than by the application, and including it makes the answer ambiguous
-// exactly where it matters. Service accounts the image ships are excluded for
-// the reason Step 5 gives.
-//
-// Returns known=false rather than a best guess. A wrong uid here becomes a chown
-// an operator pastes into a root shell.
+// secretReaderUID uses the same destination identity as the write check. Source
+// ownership and archived environment IDs cannot establish who runs on this host.
 func (e *Engine) secretReaderUID(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions) (uid, source string, known bool) {
+	identity, _, source, err := e.destinationIdentity(ctx, cli, b, opts)
+	return identity.UID, source, err == nil
+}
+
+func (e *Engine) destinationIdentity(ctx context.Context, cli *client.Client, b *store.Backup, opts RestoreOptions) (dockercli.RuntimeIdentity, types.ContainerJSON, string, error) {
 	ictx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	insp, err := cli.ContainerInspect(ictx, opts.TargetID)
-	cancel()
-	if err == nil && insp.Config != nil {
-		if u, ok := ownerUID(strings.TrimSpace(insp.Config.User) + ":"); ok {
-			return u, "the image is configured to run as", true
+	if err != nil {
+		return dockercli.RuntimeIdentity{}, insp, "", err
+	}
+	pin := ""
+	if e.Store != nil {
+		if u, g, set := e.RestoreOwnership(opts.NodeID, b.TargetName); set {
+			pin = fmt.Sprintf("%d:%d", u, g)
 		}
 	}
-	if man != nil && man.RunAsIDs != nil {
-		return strconv.Itoa(man.RunAsIDs.UID), "this application runs as", true
+	user, source := destinationUser(insp, pin)
+	if user == "" {
+		return dockercli.RuntimeIdentity{}, insp, "", fmt.Errorf("destination declares no runtime identity")
 	}
-	if u, _, set := e.RestoreOwnership(opts.NodeID, b.TargetName); set {
-		return strconv.Itoa(u), "you pinned this container's data to", true
+	var groups []string
+	if insp.ContainerJSONBase != nil && insp.HostConfig != nil {
+		groups = insp.HostConfig.GroupAdd
 	}
-	if u, ok := writableDataOwnerUID(man); ok {
-		return u, "the rest of this application's writable data is owned by", true
+	identity, err := dockercli.ResolveRuntimeIdentity(ictx, cli, opts.TargetID, user, groups)
+	return identity, insp, source, err
+}
+
+const pinnedUserSource = "the restore is pinned to (runtime user undeclared)"
+
+func destinationUser(insp types.ContainerJSON, pin string) (user, source string) {
+	if insp.Config == nil {
+		if pin != "" {
+			return pin, pinnedUserSource
+		}
+		return "", ""
 	}
-	return "", "", false
+	user = strings.TrimSpace(insp.Config.User)
+	// A non-root Docker user is explicit. Root entrypoints commonly drop to
+	// the application IDs declared in PUID/PGID and similar conventions.
+	userPart, _, _ := strings.Cut(user, ":")
+	u, _, numeric := dockercli.NumericUser(userPart)
+	if user != "" && userPart != "root" && !(numeric && u == 0) {
+		return user, "the destination container runs as"
+	}
+	if uid, gid, key, ok := dockercli.RunAsIDs(insp.Config.Env); ok {
+		return fmt.Sprintf("%d:%d", uid, gid), "the destination declares " + key + " as"
+	}
+	// A pin controls data ownership. It is only runtime evidence when the
+	// destination declares no application user: in-place restores and named
+	// Docker users need not change their process identity when ownership changes.
+	if pin != "" {
+		return pin, pinnedUserSource
+	}
+	if user != "" {
+		return user, "the destination container runs as"
+	}
+	return "", ""
+}
+
+// liveHostPath deliberately ignores archived source paths: the destination may
+// have remapped a bind, replaced it with a named volume, or removed it entirely.
+func liveHostPath(insp types.ContainerJSON, containerPath string) string {
+	best := types.MountPoint{}
+	for _, m := range insp.Mounts {
+		if m.Destination == "" {
+			continue
+		}
+		if containerPath != m.Destination && !strings.HasPrefix(containerPath, strings.TrimSuffix(m.Destination, "/")+"/") {
+			continue
+		}
+		if len(m.Destination) > len(best.Destination) {
+			best = m
+		}
+	}
+	if string(best.Type) != "bind" || best.Source == "" {
+		return ""
+	}
+	return strings.TrimSuffix(best.Source, "/") + strings.TrimPrefix(containerPath, strings.TrimSuffix(best.Destination, "/"))
 }
 
 // writableDataOwnerUID returns the uid that owns every one of this container's

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/client"
 
 	"dockback/internal/dockercli"
@@ -224,18 +225,23 @@ func (e *Engine) verifyRestoredOwnership(ctx context.Context, cli *client.Client
 	}
 	drifted := ownershipSweepVerdict(man, found, intent)
 	if len(drifted) == 0 {
-		if len(found) > 0 {
-			e.logf(b.ID, "INFO", "Ownership verified by stat on %d restored %s — read from the filesystem, not from the archive's headers", len(found), plural(len(found), "mount", "mounts"))
+		compared := ownershipComparedCount(man, found, intent)
+		if compared > 0 {
+			e.logf(b.ID, "INFO", "Ownership matched the expected owner on %d restored mount root(s); nested ownership was not checked", compared)
+		}
+		if len(found) > compared {
+			e.logf(b.ID, "INFO", "Read ownership from %d other mount root(s), but the backup and restore record no expected owner to compare", len(found)-compared)
 		}
 		e.reportForeignConsistentOwnership(b, found, opts)
 		return
 	}
 
-	e.logf(b.ID, "WARN", "%d restored %s owned by somebody else than the backup recorded. The data is intact — this is ownership, and the application will fail on its first write until it is fixed:",
+	e.logf(b.ID, "WARN", "%d restored %s owned by somebody else than the expected owner. Review the destination permissions; differing ownership alone does not establish whether the application can write:",
 		len(drifted), plural(len(drifted), "mount is", "mounts are"))
+	target, _ := cli.ContainerInspect(ctx, opts.TargetID)
 	for _, drift := range drifted {
 		e.logf(b.ID, "WARN", "  %s — expected %s, found %s%s. %s",
-			drift.Destination, drift.Expected, drift.Found, intendedNote(drift.Intended), ownershipFixCommand(man, drift))
+			drift.Destination, drift.Expected, drift.Found, intendedNote(drift.Intended), ownershipFixCommand(target, drift))
 	}
 }
 
@@ -247,13 +253,34 @@ func intendedNote(intended bool) string {
 	return " (this restore tried to set that owner and the change did not take)"
 }
 
-// ownershipFixCommand names the exact command for this mount, host bind or named
-// volume — the F117 rule that a finding says what to do about it.
-func ownershipFixCommand(man *Manifest, drift OwnershipDrift) string {
-	if host := hostSourceFor(man, drift.Destination); host != "" {
-		return "On the host: chown -R " + drift.Expected + " " + host
+// ownershipFixCommand locates the destination mount. A root ownership mismatch
+// does not justify recursively changing all of a service's files.
+func ownershipFixCommand(target types.ContainerJSON, drift OwnershipDrift) string {
+	if host := liveHostPath(target, drift.Destination); host != "" {
+		return "Review ownership and access on the destination host at " + host
 	}
-	return "It is a named volume; fix it from inside: docker run --rm -v <volume>:/d alpine chown -R " + drift.Expected + " /d"
+	return "Review this mount inside the destination container; no live host bind path was established"
+}
+
+func ownershipComparedCount(man *Manifest, found map[string]string, intent ownershipIntent) int {
+	if man == nil {
+		return 0
+	}
+	seen := map[string]bool{}
+	for _, v := range man.Volumes {
+		dest := normalizeMountDest(v.Destination)
+		if _, ok := found[dest]; !ok {
+			continue
+		}
+		expected, intended := intent.intendedFor(dest)
+		if !intended {
+			expected = strings.TrimSpace(v.Owner)
+		}
+		if expected != "" {
+			seen[dest] = true
+		}
+	}
+	return len(seen)
 }
 
 // Everything agrees, and everything agrees on a number from somebody else's

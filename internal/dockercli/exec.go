@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
@@ -96,11 +97,20 @@ func confineLooker(hostConfig *container.HostConfig) *container.HostConfig {
 }
 
 // RemoveOrphanSidecars force-removes the leftover DockBack sidecar containers on
-// the given node (isLeftoverHelper) — defense in depth so a sidecar whose
+// the given node — defense in depth so a sidecar whose
 // explicit removal failed (network blip, app restart mid-run, proxy hiccup)
 // can't pile up (PLAN §2.12/§9.10). Returns the number removed.
 func RemoveOrphanSidecars(ctx context.Context, c *client.Client) (int, error) {
-	return removeHelpersThat(ctx, c, isLeftoverHelper)
+	return removeHelpersThat(ctx, c, func(ct types.Container) bool {
+		name := nameOfListed(ct.Names)
+		if IsDrillContainerName(name) {
+			return isDrillLeftover(name)
+		}
+		// A live operation may still be between create and start, or between
+		// the helper exiting and its caller collecting output. Give both time to
+		// finish before a concurrent job can remove their helper.
+		return ct.Created > 0 && time.Since(time.Unix(ct.Created, 0)) >= time.Hour && slices.Contains(statesOfAHelperAtRest, ct.State)
+	})
 }
 
 // RemoveDrillLeftovers removes, on the given node, only what a restore drill
@@ -109,12 +119,12 @@ func RemoveOrphanSidecars(ctx context.Context, c *client.Client) (int, error) {
 // is at rest between its create and its start, and RemoveOrphanSidecars would
 // take it. Returns the number removed.
 func RemoveDrillLeftovers(ctx context.Context, c *client.Client) (int, error) {
-	return removeHelpersThat(ctx, c, isDrillLeftover)
+	return removeHelpersThat(ctx, c, func(ct types.Container) bool {
+		return isDrillLeftover(nameOfListed(ct.Names))
+	})
 }
 
-// removeHelpersThat removes every helper on the node that isLeftover says is
-// one, going by the name and the state Docker lists it under.
-func removeHelpersThat(ctx context.Context, c *client.Client, isLeftover func(name, state string) bool) (int, error) {
+func removeHelpersThat(ctx context.Context, c *client.Client, isLeftover func(types.Container) bool) (int, error) {
 	marked := filters.NewArgs(filters.Arg("label", sidecarLabelKey+"=1"))
 	list, err := c.ContainerList(ctx, container.ListOptions{All: true, Filters: marked})
 	if err != nil {
@@ -123,7 +133,7 @@ func removeHelpersThat(ctx context.Context, c *client.Client, isLeftover func(na
 	n := 0
 	for _, ct := range list {
 		name := nameOfListed(ct.Names)
-		if !isLeftover(name, ct.State) {
+		if !isLeftover(ct) {
 			continue
 		}
 		if removeLeftoverHelper(c, ct.ID, name) == nil {
@@ -136,26 +146,9 @@ func removeHelpersThat(ctx context.Context, c *client.Client, isLeftover func(na
 // The states of a helper that is not running: never started, or stopped.
 var statesOfAHelperAtRest = []string{"created", "exited", "dead"}
 
-// isLeftoverHelper reports whether a listed helper is one that nothing is using.
-//
-// A helper is a leftover once it is at rest. One that is running is left alone,
-// so a backup under way is not disturbed.
-//
-// A drill's throwaway container is the exception both ways. It runs the
-// application or the database itself, so one that DockBack was killed before
-// removing never comes to rest: it is a leftover in any state. And it is at rest
-// for as long as its data is being extracted into it, so one that a drill of
-// this process is using is not a leftover in any state.
-func isLeftoverHelper(name, state string) bool {
-	if IsDrillContainerName(name) {
-		return isDrillLeftover(name, state)
-	}
-	return slices.Contains(statesOfAHelperAtRest, state)
-}
-
 // isDrillLeftover reports whether a listed helper is a drill's throwaway
 // container that no drill of this process is using. Its state says nothing.
-func isDrillLeftover(name, _ string) bool {
+func isDrillLeftover(name string) bool {
 	return IsDrillContainerName(name) && !drillIsUnderWay(name)
 }
 

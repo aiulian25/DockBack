@@ -2,8 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+
+	"dockback/internal/backup"
 )
 
 // The structured terminal event (#N10).
@@ -64,6 +67,15 @@ func TestRestoreOutcomePublishesRunDone(t *testing.T) {
 		}
 		if !strings.Contains(got[0].Message, "disk full") {
 			t.Errorf("message = %q, want the reason", got[0].Message)
+		}
+	})
+
+	t.Run("incomplete restore carries its reason without reporting success", func(t *testing.T) {
+		got := captured(t, func(s *Server) {
+			s.restoreOutcome("stack:fixture", fmt.Errorf("%w: project.toml was missing", backup.ErrRestoreIncomplete), "unused")
+		})
+		if len(got) != 1 || got[0].Outcome != runOutcomeIncomplete || !strings.Contains(got[0].Message, "project.toml") {
+			t.Fatalf("event = %+v", got)
 		}
 	})
 

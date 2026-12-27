@@ -17,6 +17,7 @@ export function runEndNotice(what: string, done: string, outcome: RunOutcome, me
   const why = message.trim().replace(/\.+$/, "");
   const reason = why ? `: ${why}` : "";
   if (outcome === "ok") return { kind: "success", text: `${what} ${done}.` };
+  if (outcome === "incomplete") return { kind: "info", text: `${what} is incomplete${why ? ` — ${why.replace(/^restore incomplete:\s*/i, "")}` : ""}.` };
   if (outcome === "canceled") return { kind: "info", text: `${what} was canceled.` };
   if (outcome === "interrupted") return { kind: "error", text: `${what} was interrupted because DockBack stopped${reason}.` };
   return { kind: "error", text: `${what} failed${reason}.` };

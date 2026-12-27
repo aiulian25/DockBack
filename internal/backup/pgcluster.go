@@ -242,14 +242,17 @@ var pgGUCName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_
 // One statement per call because ALTER SYSTEM refuses to run inside a
 // transaction block, so they cannot be batched into a single -c.
 //
-// The value is written as a SQL string literal with its quotes doubled, which is
-// both safe and correct for every setting: PostgreSQL accepts a quoted value for
-// numeric and enum settings too. The name is validated rather than escaped.
-func alterSystemStatement(name, value string) (string, bool) {
-	if !pgGUCName.MatchString(name) {
+// Scalar settings use one quoted SQL value. List settings pass each item
+// separately so PostgreSQL does not store the entire list as a single item.
+func alterSystemStatement(name string, values ...string) (string, bool) {
+	if !pgGUCName.MatchString(name) || len(values) == 0 {
 		return "", false
 	}
-	return "ALTER SYSTEM SET " + name + " = '" + strings.ReplaceAll(value, "'", "''") + "'", true
+	items := make([]string, len(values))
+	for i, value := range values {
+		items[i] = "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	}
+	return "ALTER SYSTEM SET " + name + " = " + strings.Join(items, ", "), true
 }
 
 // pgReplayScript wraps one statement in the same psql invocation the capture and
@@ -558,7 +561,7 @@ func (e *Engine) replayPGPreload(ctx context.Context, cli *client.Client, b *sto
 		return
 	}
 
-	statement, ok := alterSystemStatement(pgPreloadSetting, strings.Join(loadable, ", "))
+	statement, ok := alterSystemStatement(pgPreloadSetting, loadable...)
 	if !ok {
 		return
 	}

@@ -27,6 +27,9 @@ import (
 // A container is read only when no service has a pin or a recorded owner, so a
 // stack that had an answer before the declared ids counted keeps that answer.
 func (e *Engine) stackFolderOwner(ctx context.Context, cli *client.Client, targetNodeID string, order []*stackService, sopts StackRestoreOptions, logID string) string {
+	if owner := e.NodeFolderOwner(targetNodeID); owner != "" {
+		return owner
+	}
 	if owner := e.ownerAMemberKnows(targetNodeID, order); owner != "" {
 		return owner
 	}

@@ -139,3 +139,26 @@ func TestAPostgres18BackupWithOnlyTheDataMountWritesNothingAfterTheImport(t *tes
 		t.Fatalf("with %s treated as the data mount there is nothing besides it to restore, got %q", postgres18Mount, prefix)
 	}
 }
+
+// Immich's PostgreSQL container mounts its data at /var/lib/postgresql/data, and
+// the image declares a volume at /var/lib/postgresql above it. An archive of the
+// outer mount walks into the inner one, so the dump stands for both.
+func TestMountsHoldingNamesEveryMountTheDataLiesIn(t *testing.T) {
+	cases := []struct {
+		name         string
+		dataDir      string
+		destinations []string
+		want         []string
+	}{
+		{"the data's own mount and the volume declared above it", "/var/lib/postgresql/data/19", []string{"/etc/localtime", "/var/lib/postgresql", "/var/lib/postgresql/data"}, []string{"/var/lib/postgresql", "/var/lib/postgresql/data"}},
+		{"the mount the data directory is", "/var/lib/postgresql/data", []string{"/var/lib/postgresql/data", "/docker-entrypoint-initdb.d"}, []string{"/var/lib/postgresql/data"}},
+		{"a sibling whose name only starts the same is not a holder", "/var/lib/postgresql/data", []string{"/var/lib/postgresql/dat"}, nil},
+		{"no mount holds it", "/var/lib/postgresql/19/docker", []string{"/backups"}, nil},
+		{"no data directory", "", []string{"/var/lib/postgresql"}, nil},
+	}
+	for _, c := range cases {
+		if got := mountsHolding(c.dataDir, c.destinations); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

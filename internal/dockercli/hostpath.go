@@ -136,7 +136,9 @@ func RemapHostPath(p, fromBase, toBase string) string {
 //     no leading '/' — are never touched);
 //   - HostConfig.Mounts[].Source for Type=="bind" — compose long-syntax and
 //     `--mount` land here, and this is the field ContainerCreate actually reads;
-//   - Mounts[].Source for Type=="bind".
+//   - Mounts[].Source for Type=="bind";
+//   - project directory and ordered file labels, so a later backup on the
+//     destination reads its restored project files.
 //
 // All three, because a container's binds are not all in one place and missing
 // one is silent. HostConfig.Mounts was the one missed: the top-level Mounts list
@@ -159,7 +161,7 @@ func RemapContainerHostPath(inspectJSON []byte, fromBase, toBase string) ([]byte
 		return inspectJSON, 0, err
 	}
 	changes := 0
-	if insp.HostConfig != nil {
+	if insp.ContainerJSONBase != nil && insp.HostConfig != nil {
 		for i, bind := range insp.HostConfig.Binds {
 			src, rest, found := strings.Cut(bind, ":")
 			if !found || !strings.HasPrefix(src, "/") {
@@ -189,6 +191,25 @@ func RemapContainerHostPath(inspectJSON []byte, fromBase, toBase string) ([]byte
 		if ns, changed := remapPathPrefix(insp.Mounts[i].Source, from, to); changed {
 			insp.Mounts[i].Source = ns
 			changes++
+		}
+	}
+	if insp.Config != nil {
+		for _, key := range []string{labelWorkingDir, ProjectDirLabel, labelConfigFiles, labelEnvironmentFiles} {
+			value := insp.Config.Labels[key]
+			paths := []string{value}
+			if key == labelConfigFiles || key == labelEnvironmentFiles {
+				paths = strings.Split(value, ",")
+			}
+			for i, entry := range paths {
+				original := strings.TrimSpace(entry)
+				if remapped, ok := remapPathPrefix(original, from, to); ok {
+					paths[i] = strings.Replace(entry, original, remapped, 1)
+					changes++
+				}
+			}
+			if updated := strings.Join(paths, ","); updated != value {
+				insp.Config.Labels[key] = updated
+			}
 		}
 	}
 	if changes == 0 {

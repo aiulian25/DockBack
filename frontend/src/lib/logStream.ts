@@ -155,6 +155,7 @@ const ONE_CANCELED = /restore canceled|canceled while waiting/i;
 const ONE_FAILED = /restore failed|refusing restore/i;
 const CANCELED_PREFIX = /^restore canceled by the operator:\s*/i;
 const FAILED_PREFIX = /^restore failed:\s*/i;
+const INCOMPLETE_PREFIX = /^restore incomplete:\s*/i;
 
 // A whole-node rebuild reports its own completion; a stack it runs inside itself
 // must never end it, which is why the caller filters by run id first.
@@ -163,6 +164,7 @@ const NODE_FAILED = /failed:/i;
 
 /** lineVerdict is the one place a log line is turned into a verdict. */
 export function lineVerdict(mode: FollowMode, msg: string, level: string): FollowOutcome | null {
+  if (INCOMPLETE_PREFIX.test(msg)) return "incomplete";
   if (mode === "stack") {
     const v = stackVerdict(msg, level);
     if (v === "ok") return "ok";
@@ -184,6 +186,7 @@ export function lineVerdict(mode: FollowMode, msg: string, level: string): Follo
 export function verdictMessage(outcome: FollowOutcome, msg: string): string {
   if (outcome === "canceled") return msg.replace(CANCELED_PREFIX, "");
   if (outcome === "failed") return msg.replace(FAILED_PREFIX, "");
+  if (outcome === "incomplete") return msg.replace(INCOMPLETE_PREFIX, "");
   return msg;
 }
 

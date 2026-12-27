@@ -113,6 +113,41 @@ func TestRemapContainerHostPath(t *testing.T) {
 	}
 }
 
+func TestHostPathRemapMovesDeploymentLabelsForTheNextBackup(t *testing.T) {
+	labels := map[string]string{
+		labelWorkingDir:       "/srv/old/project",
+		labelConfigFiles:      "/srv/old/project/base.yml, /srv/old/project/overrides.yml",
+		labelEnvironmentFiles: "/srv/old/project/.env,/srv/other/global.env",
+		ProjectDirLabel:       "/srv/old/project",
+		"unrelated":           "/srv/old/project",
+	}
+	insp := types.ContainerJSON{Config: &container.Config{Labels: labels}}
+	raw, err := json.Marshal(insp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, n, err := RemapContainerHostPath(raw, "/srv/old", "/srv/new")
+	if err != nil || n != 5 {
+		t.Fatalf("remap count = %d, error = %v", n, err)
+	}
+	insp = types.ContainerJSON{}
+	if err := json.Unmarshal(out, &insp); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		labelWorkingDir:       "/srv/new/project",
+		labelConfigFiles:      "/srv/new/project/base.yml, /srv/new/project/overrides.yml",
+		labelEnvironmentFiles: "/srv/new/project/.env,/srv/other/global.env",
+		ProjectDirLabel:       "/srv/new/project",
+		"unrelated":           "/srv/old/project",
+	}
+	for name, expected := range want {
+		if got := insp.Config.Labels[name]; got != expected {
+			t.Errorf("%s = %q, want %q", name, got, expected)
+		}
+	}
+}
+
 // A file bind's contents are written to the host BY PATH, so the single-path
 // remap has to agree exactly with the document-wide one — otherwise the key
 // lands beside the source machine's layout while its directories land beside the

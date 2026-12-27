@@ -136,18 +136,39 @@ func (e *Engine) portainerReader(ctx context.Context, cli *client.Client, id, no
 	if err != nil {
 		return nil, "", err
 	}
+	env := insp.Config.Labels["com.docker.compose.project.environment_file"]
+	inferred := env == ""
+	if inferred {
+		env = root + "/stack.env"
+	}
+	var probe portainerEnvProbe
 	reader := func(ctx context.Context, file string, limit int64) ([]byte, error) {
 		b, err := readPortainerFile(ctx, cli, cid, root, file, limit)
 		if err == nil {
 			e.logf(id, "INFO", "Read %s from Portainer (%d bytes)", file, len(b))
 		}
+		if inferred && probe.optionalMissing(file, env, b, err) {
+			e.logf(id, "INFO", "No optional Portainer stack.env at %s", file)
+			return nil, errOptionalPortainerEnv
+		}
 		return b, err
 	}
-	env := insp.Config.Labels["com.docker.compose.project.environment_file"]
-	if env == "" {
-		env = root + "/stack.env"
-	}
 	return reader, env, nil
+}
+
+var errOptionalPortainerEnv = errors.New("optional Portainer stack.env absent")
+
+// Portainer may have no stack.env. Only treat a missing file as optional
+// after reading the compose inputs and finding no reference to it.
+type portainerEnvProbe struct{ seen, required bool }
+
+func (p *portainerEnvProbe) optionalMissing(file, env string, data []byte, err error) bool {
+	if file != env {
+		p.seen = true
+		p.required = p.required || err != nil || len(data) == 0 || bytes.Contains(data, []byte("stack.env"))
+		return false
+	}
+	return p.seen && !p.required && err != nil && strings.Contains(strings.ToLower(err.Error()), "could not find the file "+strings.ToLower(file)+" in container")
 }
 
 // PortainerFiles exports one stack definition only when all selected services

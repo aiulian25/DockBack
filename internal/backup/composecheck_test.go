@@ -17,18 +17,31 @@ func TestComposeCheckSummary(t *testing.T) {
 		level   string
 		want    string
 	}{
-		{"matches", valid, map[string]string{"app": "h1", "db": "h2"}, "INFO", "will change nothing"},
-		{"one differs", valid, map[string]string{"app": "h1", "db": "old"}, "WARN", "would recreate db."},
-		{"one missing", valid, map[string]string{"app": "h1"}, "WARN", "would create db (no container yet)"},
+		{"matches", valid, map[string]string{"app": "h1", "db": "h2"}, "INFO", "Configuration hashes match for the services checked."},
+		{"one differs", valid, map[string]string{"app": "h1", "db": "old"}, "WARN", "Configuration hashes differ for db."},
+		{"one missing", valid, map[string]string{"app": "h1"}, "WARN", "Could not compare configuration hashes for db."},
+		{"different and missing", valid, map[string]string{"app": "old"}, "WARN", "Configuration hashes differ for app. Could not compare configuration hashes for db."},
+		{"no container labels", valid, map[string]string{}, "WARN", "Could not compare configuration hashes for app, db."},
+		{"blank label", valid, map[string]string{"app": " ", "db": "h2"}, "WARN", "Could not compare configuration hashes for app."},
+		{"no compose hashes", &dockercli.ComposeCheck{Valid: true}, map[string]string{"app": "h1"}, "WARN", "Compose returned no service configuration hashes."},
+		{"empty compose hash", &dockercli.ComposeCheck{Valid: true, Hashes: map[string]string{"app": ""}}, map[string]string{"app": ""}, "WARN", "Could not compare configuration hashes for app."},
 		{"nothing to compare", valid, nil, "INFO", "docker-compose.yml is valid."},
 		{"invalid", &dockercli.ComposeCheck{Version: "5.5.1", Problem: "env file /srv/app/app.env not found"}, nil, "WARN", "is NOT valid — env file /srv/app/app.env not found"},
 		{"warned", &dockercli.ComposeCheck{Valid: true, Warnings: []string{`The "TLS_CERT" variable is not set.`}, Hashes: map[string]string{"app": "h1"}},
-			map[string]string{"app": "h1"}, "WARN", `will change nothing — every service matches its running container. Compose warned: The "TLS_CERT" variable is not set.`},
+			map[string]string{"app": "h1"}, "WARN", `Compose warned: The "TLS_CERT" variable is not set. Configuration hashes match for the services checked.`},
 	}
 	for _, c := range cases {
 		level, message := composeCheckSummary("docker-compose.yml", c.check, c.running)
 		if level != c.level || !strings.Contains(message, c.want) {
 			t.Errorf("%s: %s %q, want %s containing %q", c.name, level, message, c.level, c.want)
+		}
+		if strings.Contains(message, "Hash checks are advisory. `docker compose up -d` may create or recreate containers.") != (c.check.Valid && c.running != nil) {
+			t.Errorf("%s: expected an advisory only for hash comparisons, got %q", c.name, message)
+		}
+		for _, claim := range []string{"will change nothing", "would create", "would recreate", "no container yet"} {
+			if strings.Contains(message, claim) {
+				t.Errorf("%s: configuration hashes cannot establish %q", c.name, claim)
+			}
 		}
 	}
 }

@@ -276,6 +276,7 @@ type targetDaemon struct {
 type helperAsked struct {
 	HostConfig container.HostConfig
 	Labels     map[string]string
+	User       string
 }
 
 func aDaemonThatHolds(t *testing.T, target types.ContainerJSON) *targetDaemon {

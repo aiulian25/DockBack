@@ -20,7 +20,7 @@
  * How a run ended. Canceled is its own answer — the operator chose it. Interrupted
  * means DockBack itself stopped during the run.
  */
-export type RunOutcome = "ok" | "failed" | "canceled" | "interrupted";
+export type RunOutcome = "ok" | "failed" | "incomplete" | "canceled" | "interrupted";
 
 export type RunDone = { run_id: string; execution_id?: string; outcome: RunOutcome; message: string };
 
@@ -64,7 +64,7 @@ export function parseRunDone(data: unknown, runId: string): { outcome: RunOutcom
 
 /** Whether a value is a finished run's outcome, as opposed to "running" or junk. */
 export function isRunOutcome(value: unknown): value is RunOutcome {
-  return value === "ok" || value === "failed" || value === "canceled" || value === "interrupted";
+  return value === "ok" || value === "failed" || value === "incomplete" || value === "canceled" || value === "interrupted";
 }
 
 // What a backup's record says once the backup is over, where that is not "failed".

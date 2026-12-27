@@ -18,9 +18,8 @@ import (
 // 2026-10-04 recovery every compose file a restore wrote was run through
 // `docker compose config` by hand before anyone dared `up -d`. A restore now
 // does that itself, in a sidecar built from the Docker CLI image: whether the
-// file is valid, what Compose warns about, and, by comparing configuration
-// hashes with the running containers' labels, whether `up -d` would change
-// anything.
+// file is valid, what Compose warns about and which configuration hashes
+// differ from container labels. This is not a deployment dry run.
 
 // composeCLIRef is the Docker CLI image with Compose, pinned to its multi-arch
 // index so every node runs the same bytes. Borrowed for one restore's checks
@@ -68,21 +67,64 @@ func (k *ComposeChecker) Close() { ReleaseDrillImage(context.Background(), k.c, 
 // mounted read-only at its own path, so relative paths, env_file entries and
 // the .env resolve exactly as they will for `docker compose` there.
 func (k *ComposeChecker) CheckFolder(ctx context.Context, dir, file, project string) (*ComposeCheck, error) {
+	return k.CheckFolderWithOverride(ctx, dir, file, project, "")
+}
+
+// CheckFolderWithOverride checks both the original file and an optional
+// override. Supplying -f for the original disables Compose's automatic lookup
+// of override files, so both checks need the second -f in the same order.
+func (k *ComposeChecker) CheckFolderWithOverride(ctx context.Context, dir, file, project, override string) (*ComposeCheck, error) {
+	return k.checkFolder(ctx, dir, file, project, composeCheckInputs{override: override})
+}
+
+// CheckFolderWithEnv lets a comparison file use its own generated inputs.
+// The primary file always uses normal Compose environment discovery.
+func (k *ComposeChecker) CheckFolderWithEnv(ctx context.Context, dir, file, project, envFile string) (*ComposeCheck, error) {
+	return k.checkFolder(ctx, dir, file, project, composeCheckInputs{envFile: envFile})
+}
+
+func (k *ComposeChecker) checkFolder(ctx context.Context, dir, file, project string, inputs composeCheckInputs) (*ComposeCheck, error) {
 	if _, _, err := validateHostStackDir(dir); err != nil {
 		return nil, err
 	}
 	mounts := []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: dir, ReadOnly: true}}
-	return k.run(ctx, mounts, nil, dir, file, project)
+	return k.run(ctx, mounts, nil, dir, file, project, inputs)
 }
 
 // CheckFiles checks a compose file and its .env that are not on the host yet,
 // in a scratch folder inside the sidecar.
 func (k *ComposeChecker) CheckFiles(ctx context.Context, compose, env []byte, project string) (*ComposeCheck, error) {
 	files := map[string][]byte{composeScratchFile: compose, composeScratchEnv: env}
-	return k.run(ctx, nil, files, composeScratchDir, composeScratchFile, project)
+	return k.run(ctx, nil, files, composeScratchDir, composeScratchFile, project, composeCheckInputs{})
 }
 
-func (k *ComposeChecker) run(ctx context.Context, mounts []mount.Mount, files map[string][]byte, dir, file, project string) (*ComposeCheck, error) {
+type composeCheckInputs struct {
+	override string
+	envFile  string
+}
+
+func (in composeCheckInputs) args(dir, file, project string) ([]string, error) {
+	args := []string{"-p", project, "--project-directory", dir, "-f", dir + "/" + file}
+	if in.override != "" {
+		if !safeHostComponent.MatchString(in.override) {
+			return nil, fmt.Errorf("invalid Compose override filename")
+		}
+		args = append(args, "-f", dir+"/"+in.override)
+	}
+	if in.envFile != "" {
+		if !safeHostComponent.MatchString(in.envFile) {
+			return nil, fmt.Errorf("invalid comparison environment filename")
+		}
+		args = append(args, "--env-file", dir+"/"+in.envFile)
+	}
+	return args, nil
+}
+
+func (k *ComposeChecker) run(ctx context.Context, mounts []mount.Mount, files map[string][]byte, dir, file, project string, inputs composeCheckInputs) (*ComposeCheck, error) {
+	args, err := inputs.args(dir, file, project)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, composeCheckTimeout)
 	defer cancel()
 	// Confined like every helper, so without a network: a file that includes
@@ -107,7 +149,6 @@ func (k *ComposeChecker) run(ctx context.Context, mounts []mount.Mount, files ma
 	if out, verr := ExecCapture(ctx, k.c, created.ID, []string{"docker", "compose", "version", "--short"}); verr == nil {
 		check.Version = strings.TrimSpace(string(out))
 	}
-	args := []string{"-p", project, "--project-directory", dir, "-f", dir + "/" + file}
 	// stderr folded into stdout: Compose prints its warnings there even on success.
 	var said bytes.Buffer
 	cerr := ExecStream(ctx, k.c, created.ID, append([]string{"sh", "-c", `docker compose "$@" config -q 2>&1`, "sh"}, args...), &said)

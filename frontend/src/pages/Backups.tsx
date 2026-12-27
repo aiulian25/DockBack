@@ -29,6 +29,7 @@ import RestoreTimeline from "../components/RestoreTimeline";
 import { RunLogPanel } from "../components/RunLog";
 import { writeStackRestoreSeed } from "../lib/stackRestoreSeed";
 import { usePoll } from "../hooks/usePoll";
+import { FolderOwnerField, useFolderOwner } from "../components/FolderOwnerField";
 import ExportDownloadButton from "../components/ExportDownloadButton";
 import RestoreFileButton from "../components/RestoreFileButton";
 import StepUpPrompt from "../components/StepUpPrompt";
@@ -48,7 +49,7 @@ const DELETE_NOTICE_MS = 12000;
 // A backup can outlive its server: one whose last copy could not be deleted yet.
 const REMOVED_SERVER_NAME = "a server that was removed";
 // Whose a rebuilt stack folder is. Said under both ways the dialog can know the folder.
-const REBUILT_FOLDER_OWNER_NOTE = "What is written there is owned to match the folder. A folder that is new, or root's, goes to the owner you pinned for this container, or else to the owner it had when the backup was made, or else to the ids the image declares.";
+const REBUILT_FOLDER_OWNER_NOTE = "What is written there is owned to match the folder. A folder that is new, or root's, goes to the folder owner named below for this machine, or else to the owner you pinned for this container, or else to the owner it had when the backup was made, or else to the ids the image declares.";
 
 function incompleteDeletesNotice(count: number) {
   return `${count} backup${count === 1 ? " still has" : "s still have"} a copy that could not be deleted yet. ${count === 1 ? "It stays" : "They stay"} listed as "Deletion incomplete" until DockBack can remove ${count === 1 ? "it" : "them"}.`;
@@ -919,23 +920,20 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   const [asCopy, setAsCopy] = useState(false); // "Restore as a copy": isolated clone under a new name (F10)
   const [filesOnly, setFilesOnly] = useState(false); // step 23: put back the stack's files only, change no container
   const [asName, setAsName] = useState(""); // the clone's container name
-  // "Reconstruct stack on host": on a DR recreate, rebuild the on-host stack
-  // folder + compose file so a restore onto a fresh machine reproduces the
-  // organized <base>/<stack>/ layout. null until the operator ticks or unticks
-  // it: the default is on for a stack member restored to another machine. The
-  // base dir (for non-compose containers) is remembered client-side.
+  // Restore project files by default when the backup describes a project.
+  // Remember the optional base directory across restore sessions.
   const [reconstructChoice, setReconstructHost] = useState<boolean | null>(null);
   // #8: off by default — reproducing the source is the default, and the
   // capture-time finding is what tells the operator this choice exists.
   const [promoteRestart, setPromoteRestart] = useState(false);
   const [injectHealthchecks, setInjectHealthchecks] = useState(false);
   const [hostBaseDir, setHostBaseDir] = useState(() => { try { return localStorage.getItem("dockback.hostBaseDir") || ""; } catch { return ""; } });
-  const knownWorkingDir: string = man?.stack_working_dir || "";
+  const knownWorkingDir: string = man?.stack_working_dir || (!hostBaseDir.trim() ? man?.project_folder?.dir : "") || "";
   // Was this a compose deployment? The compose project label (b.stack / manifest)
   // is the reliable signal — NOT the newer stack_working_dir field, which is absent
   // on backups made before it existed even though the restore still recovers the
-  // directory from the container's compose labels. A `docker run` container has no
-  // project, so it's the only case that needs a base directory.
+  // directory from the container's compose labels. A standalone backup can
+  // also record the project folder explicitly.
   const isComposeContainer: boolean = !!(b.stack || man?.stack || man?.service);
   // "Remap machine IP": on a cross-host restore, rewrite the source machine's IP to
   // the target machine's IP in the recreated config + compose, so a service pinned
@@ -949,7 +947,8 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   const [remapFrom, setRemapFrom] = useState("");
   const [remapTo, setRemapTo] = useState("");
   const crossHostSel = restoreNode !== b.node_id;
-  const reconstructHost = reconstructChoice ?? (crossHostSel && Boolean(b.stack));
+  const folderOwner = useFolderOwner(restoreNode);
+  const reconstructHost = reconstructChoice ?? Boolean(b.stack || man?.project_folder?.dir);
   // Prefill the IP fields from the node addresses when the user first enables remap.
   useEffect(() => {
     if (!remapIP) return;
@@ -968,7 +967,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   // To = the reconstruction base directory when one is set.
   useEffect(() => {
     if (!remapPath) return;
-    const wd: string = man?.stack_working_dir || "";
+    const wd: string = knownWorkingDir || man?.project_folder?.dir || "";
     setPathFrom((cur) => cur || (wd.includes("/") ? wd.slice(0, wd.lastIndexOf("/")) : ""));
     setPathTo((cur) => cur || hostBaseDir.trim());
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -976,6 +975,15 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   const [readiness, setReadiness] = useState<RestoreReadiness | null>(null); // F11: image-availability verdict
   const [readyBusy, setReadyBusy] = useState(false);
   const skipped: any[] = man?.skipped_mounts || [];
+  const projectFolder = man?.project_folder;
+  const configurationIssues: { path: string; reason: string }[] = [
+    ...(projectFolder?.skipped && projectFolder.skipped !== "nothing in it beyond the bind-mounted data"
+      ? [{ path: projectFolder.dir, reason: projectFolder.skipped }]
+      : []),
+    ...(projectFolder?.omitted || []),
+    ...(man?.config_inputs || []).flatMap((input: { source: string; skipped?: string }) =>
+      input.skipped ? [{ path: input.source, reason: input.skipped }] : []),
+  ];
   // F83: a skip covered by another container's backups (shared bind captured
   // once by its owner) is intentional — shown separately, never as Partial.
   const uncoveredSkips = skipped.filter((sk: any) => !sk.covered_by);
@@ -1284,6 +1292,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
       },
     });
     try {
+      if (!asCopy && reconstructHost) await folderOwner.save();
       const clone = asCopy && asName.trim() ? { as_name: asName.trim(), isolated: true } : {};
       const hostRebuild = !asCopy && reconstructHost ? { reconstruct_host: true, ...(hostBaseDir.trim() ? { host_base_dir: hostBaseDir.trim() } : {}) } : {};
       const restartPromotion = !asCopy && promoteRestart ? { promote_restart_policy: true } : {};
@@ -2221,6 +2230,15 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
           </Section>
         )}
 
+        {configurationIssues.length > 0 && (
+          <Section title="Project files that need attention">
+            <ul className="space-y-1 rounded bg-warning/10 px-3 py-2 text-xs text-warning">
+              {configurationIssues.map((issue, i) => (
+                <li key={i} className="break-words"><span className="font-mono">{issue.path}</span> — {issue.reason}</li>
+              ))}
+            </ul>
+          </Section>
+        )}
         {uncoveredSkips.length > 0 && (
           <Section title="Not captured (partial backup)">
             <div className="rounded bg-warning/10 px-3 py-2 text-xs text-warning">
@@ -2362,12 +2380,11 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                 <span className="text-on-surface-variant/80"> Only for MariaDB, PostgreSQL and Redis, only when the container defines no check of its own, and never in place of one it already has.</span>
               </span>
             </label>
-            {/* Reconstruct the on-host stack layout (folder + compose file) when the
-                container is recreated — for restoring onto a fresh machine. */}
+            {/* Put the project layout back on the selected Docker host. */}
             <label className="flex cursor-pointer items-start gap-2 rounded border border-outline-variant/50 bg-surface-lowest px-3 py-2 text-sm text-on-surface-variant">
               <input type="checkbox" className="mt-0.5" checked={reconstructHost} onChange={(e) => setReconstructHost(e.target.checked)} disabled={optsLocked} />
               <span>
-                <span className="font-medium text-on-surface">Reconstruct stack folder on host</span> — when the container is recreated, also rebuild its on-host project directory and write your own compose file and .env from the backup back into it (a reconstructed <span className="font-mono">docker-compose.yml</span> when the backup has none), so a restore onto a fresh machine reproduces your organized layout.
+                <span className="font-medium text-on-surface">Restore project files on the host</span> — recover the Compose files, environment files and other captured configuration in the project directory on the selected host.
                 <span className="text-on-surface-variant/80"> Never overwrites an existing compose file (writes a clearly-named copy alongside).</span>
               </span>
             </label>
@@ -2391,6 +2408,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                     {baseDirProblem(hostBaseDir) && <span className="break-words text-error">{baseDirProblem(hostBaseDir)}</span>}
                   </div>
                 )}
+                <FolderOwnerField owner={folderOwner} machine={nodes.find((n) => n.id === restoreNode)?.name || restoreNode} disabled={optsLocked} />
               </div>
             )}
             {/* Remap machine IP (cross-host): rewrite the source host's IP to the

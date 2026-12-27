@@ -151,3 +151,61 @@ func TestPortainerNativeInput(t *testing.T) {
 type brokenStage struct{ err error }
 
 func (s brokenStage) Read([]byte) (int, error) { return 0, s.err }
+
+func TestPortainerAgentStartLength(t *testing.T) {
+	const message = `{"message":"starting container with non-empty request body was deprecated since API v1.22 and removed in v1.24"}`
+	for _, tc := range []struct {
+		route string
+		code  int
+		msg   string
+		want  int
+	}{
+		{"containers/a/start", 400, message, 2},
+		{"containers/a/start", 500, message, 1},
+		{"containers/a/start", 400, "other", 1},
+		{"exec/a/start", 400, message, 1},
+		{"containers/a/start", 204, "", 1},
+	} {
+		var calls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/endpoints/7/docker/info" {
+				fmt.Fprint(w, `{"ID":"engine"}`)
+				return
+			}
+			if r.URL.Path != "/api/endpoints/7/docker/v1.44/"+tc.route || r.Header.Get("X-API-Key") != "example" {
+				t.Error("unexpected route or auth")
+			}
+			if calls.Add(1) == 1 {
+				w.WriteHeader(tc.code)
+				fmt.Fprint(w, tc.msg)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			if string(b) != "{}" || r.ContentLength != 2 || len(r.TransferEncoding) != 0 {
+				t.Error("agent request must have a fixed length")
+			}
+			w.WriteHeader(204)
+		}))
+		ctx := context.Background()
+		pin, err := ManagerFingerprint(ctx, server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := NewManager(server.URL, PortainerCredentials{Token: "example", Pin: pin, Endpoint: 7, Engine: "engine"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest("POST", "http://docker/v1.44/"+tc.route, nil)
+		res, err := (managerDocker{m}).RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		m.Close()
+		server.Close()
+		if int(calls.Load()) != tc.want || tc.want == 2 && res.StatusCode != 204 || tc.want == 1 && string(b) != tc.msg {
+			t.Fatalf("%v got %d calls and %s", tc, calls.Load(), b)
+		}
+	}
+}

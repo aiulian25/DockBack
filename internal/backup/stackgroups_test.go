@@ -2,10 +2,63 @@ package backup
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"dockback/internal/store"
 )
+
+// During the first snapshot, each successful publication grows the catalog
+// universe. Its current size cannot tell us how many services were expected.
+func TestFirstStackGroupWaitsForAllPlannedServices(t *testing.T) {
+	plan := []string{"database", "immich-machine-learning", "immich-server", "redis"}
+	var rows []*store.Backup
+	check := func(wantComplete bool, seen []string) {
+		t.Helper()
+		groups := stackGroupsFrom(rows, "immich", seen)
+		if len(groups) != 1 || groups[0].Complete != wantComplete || !slices.Equal(groups[0].Services, seen) {
+			t.Fatalf("want complete=%t and services %v, got %+v", wantComplete, seen, groups)
+		}
+	}
+	for i, service := range plan {
+		row := mkGroupBackup(service, "immich", service, "first", 1, int64(i+1))
+		var man Manifest
+		if err := json.Unmarshal([]byte(row.ManifestJSON), &man); err != nil {
+			t.Fatal(err)
+		}
+		man.ConsistencyServices = plan
+		row.ManifestJSON = mustJSON(man)
+		row.Verified = "unverified"
+		rows = append(rows, row)
+		check(false, plan[:i+1])
+		row.Verified = verifiedOK
+		check(i == len(plan)-1, plan[:i+1])
+	}
+	last := rows[len(rows)-1]
+	last.Verified = verifiedFailed
+	check(false, plan)
+	last.Status = "failed"
+	check(false, plan[:len(plan)-1])
+}
+
+func TestStackGroupPlansAreLocalAndPreserveLegacySelection(t *testing.T) {
+	partial := mkGroupBackup("partial", "blog", "web", "current", 2, 2)
+	partial.Verified = verifiedOK
+	partial.ManifestJSON = mustJSON(Manifest{Service: "web", ConsistencyGroup: "current", ConsistencyAt: 2,
+		ConsistencyServices: []string{"web", "missing"}})
+	legacy := mkGroupBackup("old", "blog", "web", "old", 1, 1)
+	rows := []*store.Backup{partial, legacy}
+	groups := stackGroupsFrom(rows, "blog", []string{"web"})
+	if len(groups) != 2 || groups[0].Complete || !groups[1].Complete {
+		t.Fatalf("a missing service must only affect the group that planned it: %+v", groups)
+	}
+	// A non-atomic snapshot still permits explicit selection of the known
+	// service. Readiness for a whole-stack restore is a separate question.
+	got, err := selectStackServicesFrom(rows, "blog", "current")
+	if err != nil || len(got) != 1 || got["web"] == nil {
+		t.Fatalf("partial selection changed: %v, %v", got, err)
+	}
+}
 
 // mkGroupBackup fabricates a stored stack backup row whose manifest carries the given
 // service + consistency group, for the pure group-selection tests (no store, no
@@ -51,6 +104,32 @@ func TestStackGroups(t *testing.T) {
 	}
 	if g := stackGroupsFrom(plain, "plain", []string{"web"}); len(g) != 0 {
 		t.Errorf("stack with no snapshots must yield [], got %+v", g)
+	}
+}
+
+func TestStackGroupCompletenessRequiresNoKnownVerificationFailure(t *testing.T) {
+	for _, verdict := range []string{"failed", "verified", ""} {
+		t.Run(verdict, func(t *testing.T) {
+			app := mkGroupBackup("app", "blog", "app", "snapshot", 1, 2)
+			db := mkGroupBackup("db", "blog", "db", "snapshot", 1, 1)
+			db.Verified = verdict
+			groups := stackGroupsFrom([]*store.Backup{app, db}, "blog", []string{"app", "db"})
+			if len(groups) != 1 || groups[0].Complete != (verdict != "failed") {
+				t.Fatalf("verification %q: %+v", verdict, groups)
+			}
+			if len(groups[0].Services) != 2 {
+				t.Fatal("a failed verification must remain visible in the group's member list")
+			}
+		})
+	}
+	old := mkGroupBackup("old", "blog", "db", "snapshot", 1, 1)
+	old.Verified = "verified"
+	newest := mkGroupBackup("new", "blog", "db", "snapshot", 1, 2)
+	newest.Verified = "failed"
+	for _, rows := range [][]*store.Backup{{newest, old}, {old, newest}} {
+		if groups := stackGroupsFrom(rows, "blog", []string{"db"}); groups[0].Complete {
+			t.Fatal("an older verified attempt must not hide the selected attempt's failed verification")
+		}
 	}
 }
 

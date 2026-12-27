@@ -30,8 +30,8 @@ func TestWritabilityScript(t *testing.T) {
 		if !strings.Contains(script, "trap '") || !strings.Contains(script, "EXIT INT TERM") {
 			t.Errorf("a trap must cover the interrupted cases: %s", script)
 		}
-		if !strings.Contains(script, `rm -f "$p"/`+writabilityMarker) {
-			t.Error("the trap must remove the marker")
+		if !strings.Contains(script, `trap '[ -z "$f" ] || rm -f "$f"`) || strings.Contains(script, writabilityMarker+`.*`) {
+			t.Error("the trap must remove only this invocation's marker")
 		}
 	})
 
@@ -43,6 +43,9 @@ func TestWritabilityScript(t *testing.T) {
 		// A distinct name per run, so two restores cannot collide.
 		if !strings.Contains(script, writabilityMarker+`.$$`) {
 			t.Error("the marker must be unique to this run")
+		}
+		if !strings.Contains(script, "mktemp") {
+			t.Error("a pre-existing marker must never be truncated")
 		}
 	})
 

@@ -10,6 +10,21 @@ import (
 	"dockback/internal/dockercli"
 )
 
+// Both ordinary and app-consistent captures must retain the same host and
+// runtime requirements. Restore compares these against the destination before
+// reporting permission changes. Only environment names and numeric IDs belong
+// in this metadata.
+func (man *Manifest) recordRuntimeRequirements(insp types.ContainerJSON) {
+	man.Requires = hostRequirementsOf(insp)
+	man.PublishedPorts = publishedPortsOf(insp)
+	if insp.Config != nil {
+		man.ContainerEnvKeys = dockercli.EnvKeys(insp.Config.Env)
+		if uid, gid, key, ok := dockercli.RunAsIDs(insp.Config.Env); ok {
+			man.RunAsIDs = &RunAs{UID: uid, GID: gid, Key: key}
+		}
+	}
+}
+
 // hostRequirementsOf reads what a container needs from its host (F94).
 //
 // Everything here is already replayed faithfully by the recreate path — the gap

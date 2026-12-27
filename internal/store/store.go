@@ -333,7 +333,7 @@ CREATE TABLE IF NOT EXISTS restore_executions (
   label        TEXT NOT NULL DEFAULT '',
   started_at   INTEGER NOT NULL,
   finished_at  INTEGER NOT NULL DEFAULT 0,
-  outcome      TEXT NOT NULL,   -- running|ok|failed|canceled|interrupted
+  outcome      TEXT NOT NULL,   -- running|ok|failed|incomplete|canceled|interrupted
   message      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_restore_executions_run ON restore_executions(run_id, started_at DESC);

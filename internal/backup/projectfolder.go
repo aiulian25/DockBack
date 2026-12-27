@@ -2,6 +2,7 @@ package backup
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,10 @@ const (
 	maxProjectFolderBytes = 64 << 20
 	// composeWorkingDirLabel is where Compose records the project's folder.
 	composeWorkingDirLabel = "com.docker.compose.project.working_dir"
+	// Standalone containers have no Compose label. This explicit opt-in names
+	// only their deployment directory; OpenProjectFolder applies the same scope
+	// validation as it does to Compose projects.
+	projectDirLabel = dockercli.ProjectDirLabel
 )
 
 // projectFolderDefaultIgnores are never worth carrying, at any depth: rebuilt by
@@ -47,13 +52,67 @@ type ProjectFolderRef struct {
 	// rebuilds it is given the folder alone, so it cannot ask who owns the
 	// folder above it.
 	Owner   string `json:"owner,omitempty"`
+	Mode    string `json:"mode,omitempty"`
 	Entries int    `json:"entries,omitempty"`
 	Bytes   int64  `json:"bytes,omitempty"`
 	// LeftOut are the bind-mounted paths and ignore patterns not captured.
 	LeftOut []string `json:"left_out,omitempty"`
 	// Skipped says why nothing was captured.
 	Skipped string `json:"skipped,omitempty"`
+	// Omitted names inputs that could not fit or could not be captured. Deliberate
+	// exclusions stay in LeftOut and do not imply an incomplete capture.
+	Omitted []ConfigurationOmission `json:"omitted,omitempty"`
 }
+
+// ConfigurationOmission is a missing deployment input, separate from data mounts.
+type ConfigurationOmission struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// ConfigInput records one input in the order Compose received it. Archive is its
+// full archive member name, not a destination host path.
+type ConfigInput struct {
+	Kind     string `json:"kind"`
+	Source   string `json:"source"`
+	Relative string `json:"relative_path,omitempty"`
+	Archive  string `json:"archive,omitempty"`
+	Order    int    `json:"order"`
+	Skipped  string `json:"skipped,omitempty"`
+}
+
+func (m *Manifest) ConfigurationIssues() []ConfigurationOmission {
+	if m == nil {
+		return nil
+	}
+	var issues []ConfigurationOmission
+	if f := m.ProjectFolder; f != nil {
+		// Older captures used Skipped for an empty, intentionally excluded tree.
+		if f.Skipped != "" && f.Skipped != "nothing in it beyond the bind-mounted data" {
+			issues = append(issues, ConfigurationOmission{Path: f.Dir, Reason: f.Skipped})
+		}
+		for _, omission := range f.Omitted {
+			covered := false
+			for _, input := range m.ConfigInputs {
+				if input.Source == omission.Path && input.Archive != "" && configInputIssue(m, input) == "" {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				issues = append(issues, omission)
+			}
+		}
+	}
+	for _, in := range m.ConfigInputs {
+		if issue := configInputIssue(m, in); issue != "" {
+			issues = append(issues, ConfigurationOmission{Path: in.Source, Reason: issue})
+		}
+	}
+	return issues
+}
+
+func (m *Manifest) HasIncompleteConfiguration() bool { return len(m.ConfigurationIssues()) != 0 }
 
 // parseProjectIgnore reads a .dockbackignore: one pattern per line, blank lines
 // and # comments skipped. Pure.
@@ -123,11 +182,14 @@ func stackBindSources(ctx context.Context, cli *client.Client, insp types.Contai
 			sources = append(sources, m.Source)
 		}
 	}
+	project := insp.Config.Labels[composeProjectLabel]
+	if project == "" {
+		return sources
+	}
 	containers, err := dockercli.ListContainers(ctx, cli)
 	if err != nil {
 		return sources
 	}
-	project := insp.Config.Labels[composeProjectLabel]
 	for _, c := range containers {
 		if c.Stack == project {
 			sources = append(sources, dockerBindSources(c.Mounts)...)
@@ -155,6 +217,52 @@ func selectProjectEntries(entries, ignores []string) []string {
 	return kept
 }
 
+// budgetProjectEntries reserves space for tar headers and its end records, then
+// admits smaller inputs first. One large unmounted file must not cost the small
+// configuration and scripts beside it. The streaming cap remains a final guard
+// against files growing after this measurement.
+func budgetProjectEntries(entries []string, sizes map[string]int64, limit int64) (keep, omitted []string) {
+	ordered := slices.Clone(entries)
+	cost := func(name string) int64 {
+		bytes, known := sizes[name]
+		if !known {
+			return limit + 1
+		}
+		if bytes < 0 || bytes > limit {
+			return limit + 1
+		}
+		return ((bytes+511)/512)*512 + 4096 + int64(len(name)/512)*512
+	}
+	slices.SortFunc(ordered, func(a, b string) int {
+		if cost(a) < cost(b) {
+			return -1
+		}
+		if cost(a) > cost(b) {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	remaining := limit - 10240
+	for _, name := range ordered {
+		if n := cost(name); n <= remaining {
+			keep = append(keep, name)
+			remaining -= n
+		} else {
+			omitted = append(omitted, name)
+		}
+	}
+	slices.Sort(keep)
+	slices.Sort(omitted)
+	return keep, omitted
+}
+
+func projectFolderDir(labels map[string]string) string {
+	if dir := strings.TrimSpace(labels[composeWorkingDirLabel]); dir != "" {
+		return dir
+	}
+	return strings.TrimSpace(labels[projectDirLabel])
+}
+
 // captureProjectFolder captures the compose project's folder into the work dir.
 // Best-effort: a folder that cannot be captured is recorded with the reason,
 // and the backup carries on.
@@ -162,7 +270,7 @@ func (e *Engine) captureProjectFolder(ctx context.Context, cli *client.Client, i
 	if insp.Config == nil {
 		return nil
 	}
-	dir := strings.TrimSpace(insp.Config.Labels[composeWorkingDirLabel])
+	dir := projectFolderDir(insp.Config.Labels)
 	if dir == "" {
 		return nil
 	}
@@ -178,6 +286,7 @@ func (e *Engine) captureProjectFolder(ctx context.Context, cli *client.Client, i
 	}
 	defer folder.Close()
 	ref.Owner = folder.Owner(ctx)
+	ref.Mode = folder.Mode(ctx)
 	binds := bindPathsUnder(stackBindSources(ctx, cli, insp), dir)
 	entries, err := folder.Entries(ctx, binds, projectFolderDefaultIgnores)
 	if err != nil {
@@ -185,8 +294,23 @@ func (e *Engine) captureProjectFolder(ctx context.Context, cli *client.Client, i
 	}
 	ignores := parseProjectIgnore(folder.ReadFile(ctx, dockercli.ProjectFolderIgnoreFile))
 	keep := selectProjectEntries(entries, ignores)
+	ref.LeftOut = append(append(binds, projectFolderDefaultIgnores...), ignores...)
+	for _, omitted := range folder.OmittedEntries() {
+		ref.Omitted = append(ref.Omitted, ConfigurationOmission{Path: filepath.Join(dir, omitted), Reason: "file name cannot be represented by the project archive"})
+	}
 	if len(keep) == 0 {
-		return skip("nothing in it beyond the bind-mounted data")
+		return ref
+	}
+	sizes, err := folder.EntrySizes(ctx, keep)
+	if err != nil {
+		return skip(err.Error())
+	}
+	keep, omitted := budgetProjectEntries(keep, sizes, maxProjectFolderBytes)
+	for _, name := range omitted {
+		ref.Omitted = append(ref.Omitted, ConfigurationOmission{Path: filepath.Join(dir, name), Reason: "project archive size limit; add an explicit data mount or adjust .dockbackignore"})
+	}
+	if len(keep) == 0 {
+		return ref
 	}
 	out := filepath.Join(work, projectFolderMember)
 	f, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -208,7 +332,9 @@ func (e *Engine) captureProjectFolder(ctx context.Context, cli *client.Client, i
 		return skip(terr.Error())
 	}
 	ref.Entries, ref.Bytes = len(keep), written
-	ref.LeftOut = append(append(binds, projectFolderDefaultIgnores...), ignores...)
+	if len(ref.Omitted) > 0 {
+		e.logf(id, "WARN", "Project configuration is incomplete: %d path(s) could not be captured; see the backup's configuration coverage", len(ref.Omitted))
+	}
 	e.logf(id, "INFO", "Captured the project folder %s: %d entries, %s, without its bind-mounted data", dir, len(keep), humanBytes(written))
 	return ref
 }
@@ -225,8 +351,29 @@ func recordedFolderOwner(man *Manifest) string {
 // restoreProjectFolder puts the captured project folder back into dir, filling
 // in only what is missing. Best-effort and logged: the containers and their data
 // are back either way.
-func (e *Engine) restoreProjectFolder(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, source, logID, dir, owner string) error {
-	if man == nil || man.ProjectFolder == nil || man.ProjectFolder.Entries == 0 {
+func (e *Engine) restoreProjectFolder(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, source, logID, dir, owner string, created ...bool) error {
+	if man == nil || man.ProjectFolder == nil {
+		return nil
+	}
+	mode := ""
+	if len(created) > 0 && created[0] {
+		mode = man.ProjectFolder.Mode
+	}
+	if man.ProjectFolder.Entries == 0 {
+		if mode == "" {
+			return nil
+		}
+		// An intentionally empty/ignored project still has its own directory
+		// permissions. Apply those to a newly created destination without needing
+		// an auxiliary project archive or changing an existing directory.
+		var empty bytes.Buffer
+		if err := tar.NewWriter(&empty).Close(); err != nil {
+			return err
+		}
+		_, err := dockercli.RestoreProjectFolder(ctx, cli, dir, owner, &empty, mode)
+		if err != nil {
+			return fmt.Errorf("restoring project directory metadata: %w", err)
+		}
 		return nil
 	}
 	var kept int
@@ -237,7 +384,7 @@ func (e *Engine) restoreProjectFolder(ctx context.Context, cli *client.Client, b
 		}
 		found = true
 		var rerr error
-		kept, rerr = dockercli.RestoreProjectFolder(ctx, cli, dir, owner, tr)
+		kept, rerr = dockercli.RestoreProjectFolder(ctx, cli, dir, owner, tr, mode)
 		return false, rerr
 	})
 	switch {

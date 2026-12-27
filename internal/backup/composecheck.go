@@ -13,11 +13,9 @@ import (
 	"dockback/internal/dockercli"
 )
 
-// Every compose file a restore writes is run through Docker Compose (step 15).
-// A reconstruction Compose rejects never takes the stack's compose name; a file
-// that is written is reported valid or not, with what Compose warned about and
-// whether `docker compose up -d` would change anything. In the 2026-10-04 recovery
-// that check was done by hand for every stack.
+// When available, Docker Compose validates the file and reports configuration
+// hashes (step 15). This check never deploys a project. A reconstruction
+// Compose rejects never takes the stack's compose name.
 
 // openComposeChecker borrows the Compose CLI image for one restore, or says
 // why the files go unchecked this time. Nil means unchecked.
@@ -59,13 +57,13 @@ func asideInvalidReconstruction(layout stackFolderLayout) stackFolderLayout {
 // where they now sit, once the project's other files are back so env_file
 // entries resolve. compareRunning is false for a container no Compose project
 // created: there is no configuration hash to compare against.
-func (e *Engine) reportComposeCheck(ctx context.Context, cli *client.Client, checker *dockercli.ComposeChecker, res *dockercli.HostReconstructResult, layout stackFolderLayout, project string, compareRunning bool, logID string) {
+func (e *Engine) reportComposeCheck(ctx context.Context, cli *client.Client, checker *dockercli.ComposeChecker, res *dockercli.HostReconstructResult, layout stackFolderLayout, project string, compareRunning bool, logID string) error {
 	if checker == nil || res == nil {
-		return
+		return nil
 	}
 	if res.Path != "" {
 		file := path.Base(res.Path)
-		check, err := checker.CheckFolder(ctx, res.Dir, file, project)
+		check, err := checker.CheckFolderWithOverride(ctx, res.Dir, file, project, layout.Override)
 		if err != nil {
 			e.logf(logID, "INFO", "%s was not checked with Docker Compose: %v", file, err)
 		} else {
@@ -76,22 +74,30 @@ func (e *Engine) reportComposeCheck(ctx context.Context, cli *client.Client, che
 					running = map[string]string{}
 				}
 			}
+			if layout.Override != "" {
+				file += " + " + layout.Override
+				if !check.Valid {
+					return fmt.Errorf("Docker Compose rejected %s: %s", file, check.Problem)
+				}
+			}
 			level, message := composeCheckSummary(file, check, running)
 			e.logf(logID, level, "%s", message)
 		}
 	}
 	if !layout.PrimaryOriginal || !slices.Contains(res.Beside, path.Join(res.Dir, reconstructionComposeName)) {
-		return
+		return nil
 	}
-	if check, err := checker.CheckFolder(ctx, res.Dir, reconstructionComposeName, project); err == nil && !check.Valid {
+	if check, err := checker.CheckFolderWithEnv(ctx, res.Dir, reconstructionComposeName, project, layout.ComparisonEnv); err == nil && !check.Valid {
 		e.logf(logID, "WARN", "The reconstruction beside it, %s, is not valid for Docker Compose: %s", reconstructionComposeName, check.Problem)
 	}
+	return nil
 }
 
 // composeCheckSummary is the restore log's one-line answer for a checked file.
-// running maps each service to the configuration hash its container was
-// created from; nil means there is nothing to compare, so only validity is
-// stated. Pure.
+// running holds the container labels we could read, including stopped
+// containers. A nil map skips comparison. A missing hash tells us nothing
+// about whether a container exists. Even a match cannot account for a new
+// image, a network change or additional Compose inputs.
 func composeCheckSummary(file string, check *dockercli.ComposeCheck, running map[string]string) (level, message string) {
 	by := "Docker Compose"
 	if check.Version != "" {
@@ -104,30 +110,34 @@ func composeCheckSummary(file string, check *dockercli.ComposeCheck, running map
 	if len(check.Warnings) > 0 {
 		warned, level = " Compose warned: "+strings.Join(check.Warnings, "; "), "WARN"
 	}
+	summary := fmt.Sprintf("Checked with %s: %s is valid.%s", by, file, warned)
 	if running == nil {
-		return level, fmt.Sprintf("Checked with %s: %s is valid.%s", by, file, warned)
+		return level, summary
 	}
-	var recreate, create []string
+	const advisory = " Hash checks are advisory. `docker compose up -d` may create or recreate containers."
+	if len(check.Hashes) == 0 {
+		return "WARN", summary + " Compose returned no service configuration hashes." + advisory
+	}
+	var different, missing []string
 	for _, service := range slices.Sorted(maps.Keys(check.Hashes)) {
-		current, exists := running[service]
+		current, expected := running[service], check.Hashes[service]
 		switch {
-		case !exists:
-			create = append(create, service)
-		case current != check.Hashes[service]:
-			recreate = append(recreate, service)
+		case strings.TrimSpace(current) == "" || strings.TrimSpace(expected) == "":
+			missing = append(missing, service)
+		case current != expected:
+			different = append(different, service)
 		}
 	}
-	if len(recreate) == 0 && len(create) == 0 {
-		return level, fmt.Sprintf("Checked with %s: %s is valid, and `docker compose up -d` will change nothing — every service matches its running container.%s", by, file, warned)
+	if len(different) == 0 && len(missing) == 0 {
+		return level, summary + " Configuration hashes match for the services checked." + advisory
 	}
-	var would []string
-	if len(recreate) > 0 {
-		would = append(would, "recreate "+strings.Join(recreate, ", "))
+	if len(different) > 0 {
+		summary += " Configuration hashes differ for " + strings.Join(different, ", ") + "."
 	}
-	if len(create) > 0 {
-		would = append(would, "create "+strings.Join(create, ", ")+" (no container yet)")
+	if len(missing) > 0 {
+		summary += " Could not compare configuration hashes for " + strings.Join(missing, ", ") + "."
 	}
-	return "WARN", fmt.Sprintf("Checked with %s: %s is valid, but `docker compose up -d` would %s.%s", by, file, strings.Join(would, " and "), warned)
+	return "WARN", summary + advisory
 }
 
 // composeProjectName makes a name Compose accepts as a project name: lowercase
