@@ -43,7 +43,7 @@ Both timeouts, and the minimum password length, are set under *Settings → Secu
 
 - **Session lifetime** — 1 to 720 hours (30 days).
 - **Inactivity timeout** — 1 minute to 24 hours. Shortening it applies immediately, to sessions that are already open.
-- **Minimum password length** — 12 to 128 characters. It can be **raised but never lowered**: 12 is the shortest DockBack accepts in any configuration. Raising it doesn't invalidate your current password; it applies the next time one is set.
+- **Minimum password length** — 12 to 128 characters by default. To explicitly allow 8 to 11, set `DOCKBACK_PASSWORD_FLOOR=8` and restart. Choose your minimum in Sign-in policy or use `DOCKBACK_MIN_PASSWORD_LEN=8` for the deployment default. A saved policy takes precedence. Short passwords are easier to guess. Prefer a longer password and enable two-factor authentication. Key export passphrases still require at least 12 characters. Changing the minimum leaves existing passwords unchanged.
 
 Saving this section asks you to confirm your password (and two-factor code, if enabled), the same as minting an API token — lengthening a session is a change to who can reach your backups, so it isn't something an unattended browser should be able to do.
 

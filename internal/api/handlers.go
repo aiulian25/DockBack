@@ -3870,6 +3870,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		// stored, which for a security control is the only useful number.
 		"security.session_ttl_hours":    strconv.Itoa(int(s.sessionTTL().Hours())),
 		"security.session_idle_minutes": strconv.Itoa(s.sessionIdleMinutes()),
+		"security.password_floor":       strconv.Itoa(s.passwordFloor()),
 		"security.min_password_len":     strconv.Itoa(s.minPasswordLength()),
 		"key_fingerprint":               s.engine.MasterKeyFP(),
 		"storage":                       s.engine.Storage.Name(),
@@ -3928,6 +3929,9 @@ func (s *Server) scheduleJitter() int {
 // can't pollute the settings table (SCAN_NOTES #51 / F15). Keys with dedicated
 // endpoints (policy, notifications, schedules, …) are intentionally NOT here.
 func coerceSetting(key, val string) (string, bool) {
+	return (*Server)(nil).coerceSetting(key, val)
+}
+func (s *Server) coerceSetting(key, val string) (string, bool) {
 	switch key {
 	// F207: security.egress_audit is the dry run — the allow-list is evaluated
 	// and observed but never acted on. A boolean like the rest.
@@ -3967,7 +3971,7 @@ func coerceSetting(key, val string) (string, bool) {
 	case "security.session_idle_minutes":
 		return clampIntSetting(val, 30, minSessionIdleMinutes, maxSessionIdleMinutes), true
 	case "security.min_password_len":
-		return clampIntSetting(val, minPasswordLen, minPasswordLen, maxPasswordLen), true
+		return clampIntSetting(val, minPasswordLen, s.passwordFloor(), maxPasswordLen), true
 	case "schedule.jitter_seconds":
 		return clampIntSetting(val, 30, 0, 3600), true
 	case "upload.max_mbps":
@@ -4137,7 +4141,7 @@ func (s *Server) handleSetSettings(w http.ResponseWriter, r *http.Request) {
 		if k == "key_fingerprint" || k == "storage" {
 			continue // read-only, ignore if echoed back
 		}
-		cv, ok := coerceSetting(k, v)
+		cv, ok := s.coerceSetting(k, v)
 		if !ok {
 			errJSON(w, http.StatusBadRequest, "unknown or unsettable key: "+k)
 			return

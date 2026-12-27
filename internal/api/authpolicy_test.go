@@ -332,3 +332,65 @@ func TestIdleWindowAppliesLiveAndIsBoundedAtBoot(t *testing.T) {
 		t.Errorf("a negative idle window must be ignored, got %v", store.SessionIdleTTL)
 	}
 }
+func TestExplicitShortLoginPolicy(t *testing.T) {
+	s := policyServer(t)
+	s.cfg.MinPasswordLen = 8
+	if s.minPasswordLength() != 12 {
+		t.Fatal("old minimum must not opt in")
+	}
+	s.cfg.PasswordFloor = 8
+	if s.minPasswordLength() != 8 {
+		t.Fatal("opt-in ignored")
+	}
+	if n, ok := s.coerceSetting("security.min_password_len", "7"); !ok || n != "8" {
+		t.Fatal(n)
+	}
+	if _, ok := s.coerceSetting("security.password_floor", "8"); ok {
+		t.Fatal("floor is deployment-only")
+	}
+	if err := s.store.SetSetting("security.min_password_len", "16"); err != nil {
+		t.Fatal(err)
+	}
+	if s.minPasswordLength() != 16 {
+		t.Fatal("saved policy ignored")
+	}
+	if err := s.store.SetSetting("security.min_password_len", "8"); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.PasswordFloor = 12
+	if s.minPasswordLength() != 12 {
+		t.Fatal("opt-out ignored")
+	}
+	s.cfg.PasswordFloor = 8
+	hash, err := crypto.HashPassword("fixture-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := s.store.CreateUser("admin", hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.store.CreateSessionFrom("tok", uid, time.Hour, "10.0.0.1", "Firefox"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		pw   string
+		want int
+	}{{"seven77", 400}, {"eight888", 200}} {
+		r := httptest.NewRequest("POST", "/api/account/password", strings.NewReader(`{"current":"fixture-password","new":"`+tc.pw+`"}`))
+		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: "tok"})
+		rec := httptest.NewRecorder()
+		s.handleChangePassword(rec, r)
+		if rec.Code != tc.want {
+			t.Fatalf("length %d: %d", len(tc.pw), rec.Code)
+		}
+	}
+}
+func TestShortLoginKeepsKeyfileFloor(t *testing.T) {
+	s := keyfileServer(t)
+	s.cfg.PasswordFloor = 8
+	s.cfg.MinPasswordLen = 8
+	if rec := postKeyfile(s, "eight888"); rec.Code != 400 || !strings.Contains(rec.Body.String(), "12") {
+		t.Fatalf("unexpected keyfile response %d", rec.Code)
+	}
+}

@@ -1,7 +1,7 @@
 // System Settings — Backup Policy (default destinations + retention), Scheduled
 // Backups (one global schedule + node/container target picker), Encryption, and
 // External Backup Destinations. Nothing hardcoded.
-import { useCallback, useEffect, useMemo, useRef, useState, type ElementType } from "react";
+import { useCallback, useEffect, useRef, useState, type ElementType } from "react";
 import {
   KeyRound, HardDrive, History, ShieldAlert, Plus, Trash2, Server, FolderTree,
   Cloud, Database, CalendarClock, ChevronRight, ChevronDown, CloudUpload, Laptop, Lock, Loader2, LogOut,
@@ -244,7 +244,8 @@ function SettingsInner() {
   // encryption/tuning auto-savers, since it applies live via its own control). The
   // textarea is one-per-line; the API stores/returns a comma-separated list.
   const egressBaseline = sBaseline["security.egress_allow"] ?? "";
-  const minPasswordLen = useMemo(() => minPasswordLength(sBaseline["security.min_password_len"]), [sBaseline]);
+  const passwordFloor = sBaseline["security.password_floor"] === "8" ? 8 : PASSWORD_LEN_FLOOR;
+  const minPasswordLen = minPasswordLength(sBaseline["security.min_password_len"], passwordFloor);
   const [egressText, setEgressText] = useState("");
   useEffect(() => { setEgressText(egressBaseline.split(",").filter(Boolean).join("\n")); }, [egressBaseline]);
   const egressNormalized = egressText.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean).join(",");
@@ -1826,11 +1827,11 @@ function SettingsInner() {
             <div>
               <Label>Minimum password length</Label>
               <div className="flex flex-wrap items-baseline gap-1.5">
-                <Input type="number" min={PASSWORD_LEN_FLOOR} max={PASSWORD_LEN_CEILING} className="!w-24 text-right" value={polMinPw}
+                <Input type="number" min={passwordFloor} max={PASSWORD_LEN_CEILING} className="!w-24 text-right" value={polMinPw}
                   onChange={(e) => setPolMinPw(e.target.value)} />
                 <span className="text-xs text-on-surface-variant">characters</span>
               </div>
-              <p className="mt-1 text-xs text-on-surface-variant">Enforced on every password change. Can be raised, never lowered below {PASSWORD_LEN_FLOOR}.</p>
+              <p className="mt-1 text-xs text-on-surface-variant">Enforced on every password change. Deployment minimum: {passwordFloor} characters. {passwordFloor === 8 && "Shorter passwords are easier to guess. Prefer a longer password and enable two-factor authentication."}</p>
             </div>
           </div>
           <p className="mt-3 text-xs text-on-surface-variant">

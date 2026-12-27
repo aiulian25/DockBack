@@ -87,9 +87,9 @@ services:
       DOCKBACK_PUBLIC_URL: ${DOCKBACK_PUBLIC_URL:-}
       # Sign-in policy. Boot defaults; Settings -> Security -> Sign-in policy can
       # view/edit all three live (an in-app value overrides these). Session
-      # lifetime is the absolute cap; idle is the inactivity timeout. The minimum
-      # password length has a floor of 12 — a lower value is ignored, and it is
-      # enforced on DOCKBACK_ADMIN_PASSWORD on first run too.
+      # lifetime is the absolute cap. Idle is the inactivity timeout.
+      # Set the floor to 8 only to explicitly allow shorter sign-in passwords.
+      DOCKBACK_PASSWORD_FLOOR: ${DOCKBACK_PASSWORD_FLOOR:-12}
       DOCKBACK_SESSION_TTL_HOURS: ${DOCKBACK_SESSION_TTL_HOURS:-12}
       DOCKBACK_SESSION_IDLE_MINUTES: ${DOCKBACK_SESSION_IDLE_MINUTES:-30}
       DOCKBACK_MIN_PASSWORD_LEN: ${DOCKBACK_MIN_PASSWORD_LEN:-12}

@@ -100,11 +100,11 @@ type Config struct {
 
 	// F203: authentication policy — the absolute session lifetime, the sliding
 	// idle window, and the shortest password accepted. Env sets the default; an
-	// in-app setting overrides it within clamped bounds. MinPasswordLen has a
-	// hard floor of 12: it can be raised, never lowered.
+	// in-app setting overrides it within clamped bounds. Only the deployment may lower the login floor.
 	SessionTTLHours    int
 	SessionIdleMinutes int
 	MinPasswordLen     int
+	PasswordFloor      int
 
 	// SidecarImage is the tiny helper image used for raw volume copy/measurement.
 	// This is the env DEFAULT (DOCKBACK_SIDECAR_IMAGE); an in-app setting overrides
@@ -131,7 +131,9 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	floor, minimum := passwordPolicy()
 	c := &Config{
+		PasswordFloor:     floor,
 		Host:              envOr("HOST", "127.0.0.1"),
 		DataDir:           envOr("DOCKBACK_DATA_DIR", "/app/data"),
 		BackupsDir:        envOr("DOCKBACK_BACKUPS_DIR", "/app/backups"),
@@ -156,13 +158,9 @@ func Load() (*Config, error) {
 		// VPN may want a longer session; one on a shared machine a much shorter
 		// one. Both were previously a recompile.
 		//
-		// MinPasswordLen has a FLOOR rather than a default: envIntMin already
-		// refuses anything below its minimum, so 12 is not merely the starting
-		// value but the shortest password this app will ever accept. Making the
-		// baseline weaker is not a supported configuration.
 		SessionTTLHours:    envIntMin("DOCKBACK_SESSION_TTL_HOURS", 12, 1),
 		SessionIdleMinutes: envIntMin("DOCKBACK_SESSION_IDLE_MINUTES", 30, 1),
-		MinPasswordLen:     envIntMin("DOCKBACK_MIN_PASSWORD_LEN", 12, 12),
+		MinPasswordLen:     minimum,
 		SidecarImage:       envOr("DOCKBACK_SIDECAR_IMAGE", "alpine:3.20"),
 	}
 	// F203: hand the store its session idle window. The store is a leaf package
@@ -347,4 +345,14 @@ func parseCIDRs(s string) ([]*net.IPNet, error) {
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+// Keep old deployments at 12 even if they previously supplied a lower
+// minimum. An independent operator-only opt-in enables the shorter range.
+func passwordPolicy() (int, int) {
+	floor := 12
+	if strings.TrimSpace(os.Getenv("DOCKBACK_PASSWORD_FLOOR")) == "8" {
+		floor = 8
+	}
+	return floor, envIntMin("DOCKBACK_MIN_PASSWORD_LEN", 12, floor)
 }

@@ -32,7 +32,7 @@ func (s *Server) handleKeyStatus(w http.ResponseWriter, r *http.Request) {
 		"fingerprint":     s.engine.MasterKeyFP(),
 		// The policy the keyfile passphrase is held to, so the form states the
 		// real number rather than a hard-coded one that can disagree with it.
-		"min_passphrase_len": s.minPasswordLength(),
+		"min_passphrase_len": max(minPasswordLen, s.minPasswordLength()),
 	})
 }
 
@@ -84,11 +84,8 @@ func (s *Server) handleKeyKeyfile(w http.ResponseWriter, r *http.Request) {
 	if !s.requireFreshAuth(w, r, req.stepUpBody) {
 		return
 	}
-	// The same minimum the account password is held to. This passphrase wraps the
-	// MASTER KEY, which opens every backup ever taken, and the file it protects is
-	// by design kept beside the deployment — so it is the last thing that should
-	// be allowed to be weaker than the login.
-	if minLen := s.minPasswordLength(); len(req.Passphrase) < minLen {
+	// Key files always require at least 12, even on short-login deployments.
+	if minLen := max(minPasswordLen, s.minPasswordLength()); len(req.Passphrase) < minLen {
 		errJSON(w, http.StatusBadRequest, fmt.Sprintf("passphrase must be at least %d characters", minLen))
 		return
 	}

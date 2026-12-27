@@ -28,7 +28,7 @@ const (
 	// F203: these are now the DEFAULTS, not the policy. Both remain the values a
 	// deployment that configures nothing gets, so an upgrade changes nothing.
 	defaultSessionTTL = 12 * time.Hour // absolute session lifetime (auto-logout)
-	minPasswordLen    = 12             // the FLOOR, never merely a default (PLAN §10.1 / Security.md §4)
+	minPasswordLen    = 12             // default login floor and absolute minimum for key exports
 )
 
 // Configurable authentication policy (F203).
@@ -46,14 +46,8 @@ const (
 // point: a settings row is written by whoever holds an admin session, so the
 // bounds are what stops a weakened policy from being an unbounded one.
 //
-// ON WHY minPasswordLen IS A FLOOR AND sessionTTL IS NOT
-//
-// A short password is permanently weaker — it is guessable offline against a
-// stolen hash, and nothing about the deployment changes that arithmetic. So 12
-// is the shortest this app accepts, in every configuration; the setting can only
-// raise it. A session lifetime is different: it is a window, not a strength, and
-// how long a window is acceptable really does depend on where the door is. That
-// one is bounded (1 hour to 30 days) rather than floored.
+// A web session can only select a minimum inside the range allowed by
+// the deployment. Changing the floor requires a process restart.
 
 const (
 	minSessionTTLHours    = 1
@@ -119,17 +113,20 @@ func (s *Server) sessionIdleMinutes() int {
 	return m
 }
 
-// minPasswordLength is the shortest password this deployment accepts (F203).
-// Never below minPasswordLen, whatever the config or the setting says.
+func (s *Server) passwordFloor() int {
+	if s != nil && s.cfg != nil && s.cfg.PasswordFloor == 8 {
+		return 8
+	}
+	return minPasswordLen
+}
+
 func (s *Server) minPasswordLength() int {
+	floor := s.passwordFloor()
 	def := minPasswordLen
-	if s != nil && s.cfg != nil && s.cfg.MinPasswordLen > def {
+	if s != nil && s.cfg != nil && s.cfg.MinPasswordLen >= floor {
 		def = s.cfg.MinPasswordLen
 	}
-	n := s.settingInt("security.min_password_len", def)
-	if n < minPasswordLen {
-		n = minPasswordLen
-	}
+	n := max(floor, s.settingInt("security.min_password_len", def))
 	if n > maxPasswordLen {
 		n = maxPasswordLen
 	}
@@ -1086,7 +1083,8 @@ func EnsureAdmin(st *store.Store, username, password string, minLen int) (genera
 	if n > 0 {
 		return "", false, nil
 	}
-	if minLen < minPasswordLen {
+	// The configuration loader only admits 8–11 after deployment opt-in.
+	if minLen < 8 {
 		minLen = minPasswordLen
 	}
 	if password != "" && len(password) < minLen {

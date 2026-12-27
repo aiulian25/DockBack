@@ -29,3 +29,11 @@ describe("minPasswordLength", () => {
     expect(minPasswordLength("9999")).toBe(PASSWORD_LEN_CEILING);
   });
 });
+
+it("accepts eight only with the deployment opt-in", () => {
+  expect(minPasswordLength("8")).toBe(12);
+  expect(minPasswordLength("8", 8)).toBe(8);
+  expect(minPasswordLength("7", 8)).toBe(8);
+  expect(minPasswordLength("8", 7)).toBe(12);
+  expect(minPasswordLength("16", 8)).toBe(16);
+});

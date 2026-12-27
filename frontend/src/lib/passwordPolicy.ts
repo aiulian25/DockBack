@@ -16,8 +16,9 @@ export const PASSWORD_LEN_CEILING = 128;
  * keeps the message true; clamping is what keeps it true when the setting is
  * absent, corrupt, or out of range.
  */
-export function minPasswordLength(configured: string | undefined): number {
+export function minPasswordLength(configured: string | undefined, deploymentFloor = PASSWORD_LEN_FLOOR): number {
+  const floor = deploymentFloor === 8 ? 8 : PASSWORD_LEN_FLOOR;
   const parsed = parseInt(configured ?? "", 10);
   if (!Number.isFinite(parsed)) return PASSWORD_LEN_FLOOR;
-  return Math.min(Math.max(parsed, PASSWORD_LEN_FLOOR), PASSWORD_LEN_CEILING);
+  return Math.min(Math.max(parsed, floor), PASSWORD_LEN_CEILING);
 }
