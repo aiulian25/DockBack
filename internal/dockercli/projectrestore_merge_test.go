@@ -107,6 +107,9 @@ func entryContentOf(t *testing.T, path string) string {
 
 // The audit's case: conf exists (0700) with the operator's kept.toml; the backup
 // holds conf (0755), another kept.toml, extra.toml and a new startup.sh.
+// No added entry is group- or world-writable: the tests run tar unprivileged,
+// where the umask takes those bits away (the helper runs it as root, which
+// keeps them).
 func halfRestoredProject(t *testing.T) (root, target string, archive *bytes.Buffer) {
 	t.Helper()
 	root = t.TempDir()
@@ -120,10 +123,10 @@ func halfRestoredProject(t *testing.T) (root, target string, archive *bytes.Buff
 	archive = projectArchive(t,
 		archived{name: "conf/", mode: 0o755, dir: true},
 		archived{name: "conf/kept.toml", body: "backup=true\n", mode: 0o600},
-		archived{name: "conf/extra.toml", body: "extra=true\n", mode: 0o664},
+		archived{name: "conf/extra.toml", body: "extra=true\n", mode: 0o644},
 		archived{name: "conf/deep/", mode: 0o750, dir: true},
 		archived{name: "conf/deep/inner.toml", body: "inner=true\n", mode: 0o640},
-		archived{name: "startup.sh", body: "#!/bin/sh\n", mode: 0o775},
+		archived{name: "startup.sh", body: "#!/bin/sh\n", mode: 0o755},
 	)
 	return root, target, archive
 }
@@ -147,7 +150,7 @@ func TestProjectRestoreAddsWhatANestedFolderLacksAndLeavesTheRest(t *testing.T) 
 			if got := entryModeOf(t, filepath.Join(target, "conf", "kept.toml")); got != 0o640 {
 				t.Errorf("the existing file's mode changed to %o", got)
 			}
-			for name, want := range map[string]os.FileMode{"conf/extra.toml": 0o664, "conf/deep": 0o750, "conf/deep/inner.toml": 0o640, "startup.sh": 0o775} {
+			for name, want := range map[string]os.FileMode{"conf/extra.toml": 0o644, "conf/deep": 0o750, "conf/deep/inner.toml": 0o640, "startup.sh": 0o755} {
 				if got := entryModeOf(t, filepath.Join(target, name)); got != want {
 					t.Errorf("%s was added with mode %o, want %o", name, got, want)
 				}
