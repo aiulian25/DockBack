@@ -4,13 +4,25 @@
 import { useEffect, useRef, useState } from "react";
 import { ShieldCheck, ShieldOff, Loader2, Copy, Check } from "lucide-react";
 import { api, StepUpError } from "../api";
+import { copyText } from "../clipboard";
 import { Button, Card, Input, Label } from "./ui";
 import StepUpPrompt from "./StepUpPrompt";
+import TwoFactorCodeInput from "./TwoFactorCodeInput";
+import ReadFailedNotice from "./ReadFailedNotice";
+import { useReading } from "../hooks/useReading";
 
 type Stage = "idle" | "enrolling" | "codes" | "disabling";
+type CopyOutcome = "none" | "copied" | "failed";
+
+const COPIED_NOTICE_MILLISECONDS = 1500;
+const COPY_FAILED_MESSAGE = "Couldn't copy the codes — this browser blocked the clipboard. Select the codes above and save them by hand before you finish.";
+const RECOVERY_CODE_SEPARATOR = "\n";
+const STATUS_NAME = "the two-factor status";
+
+const readStatus = () => api.twofaStatus();
 
 export default function TwoFactorCard() {
-  const [status, setStatus] = useState<{ enabled: boolean; recovery_remaining: number } | null>(null);
+  const { value: status, failed: statusFailed, load } = useReading(readStatus);
   const [stage, setStage] = useState<Stage>("idle");
   const [secret, setSecret] = useState("");
   const [qr, setQr] = useState("");
@@ -19,15 +31,14 @@ export default function TwoFactorCard() {
   const [recovery, setRecovery] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copyOutcome, setCopyOutcome] = useState<CopyOutcome>("none");
   const [stepUp, setStepUp] = useState<{ totp: boolean; err: string } | null>(null);
   const reset = useRef(() => {});
 
-  const load = () => api.twofaStatus().then(setStatus).catch(() => setStatus(null));
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [load]);
 
   reset.current = () => {
-    setStage("idle"); setSecret(""); setQr(""); setCode(""); setPassword(""); setRecovery([]); setMsg(null); setStepUp(null);
+    setStage("idle"); setSecret(""); setQr(""); setCode(""); setPassword(""); setRecovery([]); setMsg(null); setStepUp(null); setCopyOutcome("none");
   };
 
   // Starting enrolment asks for the password first; the prompt retries with it.
@@ -67,10 +78,14 @@ export default function TwoFactorCard() {
   };
 
   const finishCodes = async () => { reset.current(); await load(); };
-  const copyCodes = () => {
-    navigator.clipboard?.writeText(recovery.join("\n"));
-    setCopied(true); setTimeout(() => setCopied(false), 1500);
+  const copyCodes = async () => {
+    setCopyOutcome("none");
+    const landed = await copyText(recovery.join(RECOVERY_CODE_SEPARATOR));
+    if (!landed) { setCopyOutcome("failed"); return; }
+    setCopyOutcome("copied");
+    setTimeout(() => setCopyOutcome((current) => (current === "copied" ? "none" : current)), COPIED_NOTICE_MILLISECONDS);
   };
+  const copied = copyOutcome === "copied";
 
   return (
     <Card className="h-full p-5">
@@ -78,7 +93,8 @@ export default function TwoFactorCard() {
         <ShieldCheck size={18} className="text-primary" /> Two-Factor Authentication
       </div>
 
-      {status === null && <div className="text-sm text-on-surface-variant">Loading…</div>}
+      {statusFailed && <ReadFailedNotice what={STATUS_NAME} stale={status !== null} onRetry={load} />}
+      {status === null && !statusFailed && <div className="text-sm text-on-surface-variant">Loading…</div>}
 
       {/* Enabled, idle */}
       {status?.enabled && stage === "idle" && (
@@ -136,8 +152,9 @@ export default function TwoFactorCard() {
           <div className="grid max-w-md grid-cols-2 gap-2 rounded border border-outline-variant bg-surface-lowest p-3 font-mono text-sm">
             {recovery.map((c) => <span key={c} className="select-all">{c}</span>)}
           </div>
+          {copyOutcome === "failed" && <div role="alert" className="rounded bg-error/10 px-3 py-2 text-sm text-error">{COPY_FAILED_MESSAGE}</div>}
           <div className="flex gap-2">
-            <Button variant="secondary" onClick={copyCodes}>{copied ? <><Check size={15} className="text-success" /> Copied</> : <><Copy size={15} /> Copy codes</>}</Button>
+            <Button variant="secondary" onClick={copyCodes}><span role="status" className="inline-flex items-center gap-2">{copied ? <><Check size={15} className="text-success" /> Copied</> : <><Copy size={15} /> Copy codes</>}</span></Button>
             <Button variant="primary" onClick={finishCodes}>I've saved them — done</Button>
           </div>
         </div>
@@ -155,8 +172,7 @@ export default function TwoFactorCard() {
             <Label>Two-factor code</Label>
             {/* The `code` state is shared with enrolment — the two stages never
                 overlap, and reset() clears it between them. */}
-            <Input value={code} onChange={(e) => setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code"
-              placeholder="123456 or a recovery code" />
+            <TwoFactorCodeInput value={code} onValue={setCode} />
             <p className="mt-1 text-xs text-on-surface-variant">Lost your authenticator? Use one of your recovery codes.</p>
           </div>
           {msg && <div className={`rounded px-3 py-2 text-sm ${msg.ok ? "bg-success/10 text-success" : "bg-error/10 text-error"}`}>{msg.text}</div>}

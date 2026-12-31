@@ -18,8 +18,9 @@ import RecoveryWizard from "../components/RecoveryWizard";
 import { useToast } from "../components/Toast";
 import { useEventStream } from "../hooks/useEventStream";
 import { NodeAvatar } from "../components/NodeAvatar";
-import ClusterBar, { ALL_CLUSTERS, clusterCounts, nodeCluster } from "../components/ClusterBar";
+import ClusterBar, { ALL_CLUSTERS, clusterCounts, inSelectedCluster, nodeCluster, selectedCluster, type ClusterSelection } from "../components/ClusterBar";
 import ClusterBand, { rollupClusters } from "../components/ClusterBand";
+import { CoverageCounts, coverageCountsByNode, CoverageTile, fleetUnreadNotice, stoppedAtRiskTile, unprotectedTile } from "../lib/coverageTiles";
 import { usePoll } from "../hooks/usePoll";
 import { NODE_SUMMARY_EVENT, nodeReloadInterval, withNodeSummary, type NodeSummaryEvent } from "../lib/nodeUpdates";
 
@@ -33,7 +34,7 @@ export default function Dashboard() {
   const [editing, setEditing] = useState<Node | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [spin, setSpin] = useState(false);
-  const [cluster, setCluster] = useState(ALL_CLUSTERS); // cluster filter (PLAN §4.13)
+  const [chosenCluster, setCluster] = useState<ClusterSelection>(ALL_CLUSTERS); // cluster filter (PLAN §4.13)
   const [coverage, setCoverage] = useState<Coverage | null>(null); // "unprotected containers" (B2)
   // F223: is this instance empty, and how far has a recovery got? One small read
   // on mount — not polled, because neither answer changes without the operator
@@ -46,15 +47,26 @@ export default function Dashboard() {
   const navigate = useNavigate();
   const toast = useToast();
 
-  const loadCoverage = () => api.coverage().then(setCoverage).catch(() => {});
+  // A read that failed is said so: the last fleet and the last coverage stay on
+  // screen marked out of date, and nothing that was not read is shown as zero.
+  const [nodesUnread, setNodesUnread] = useState(false);
+  const [coverageUnread, setCoverageUnread] = useState(false);
+  const loadCoverage = () => api.coverage()
+    .then((read) => { setCoverage(read); setCoverageUnread(false); })
+    .catch(() => setCoverageUnread(true));
 
   // load(true) shows the refresh spinner (manual / initial); background reloads
   // pass false so periodic refreshes no longer flicker the spinner (A7).
   const load = async (showSpin = false) => {
     if (showSpin) setSpin(true);
-    const ns = await api.nodes().catch(() => []);
-    setNodes(ns);
-    if (showSpin) setSpin(false);
+    try {
+      setNodes(await api.nodes());
+      setNodesUnread(false);
+    } catch {
+      setNodesUnread(true);
+    } finally {
+      if (showSpin) setSpin(false);
+    }
   };
 
   // Live node deltas over SSE (A7): merge a node's summary/health in place, so the
@@ -133,11 +145,14 @@ export default function Dashboard() {
   const multiCluster = clusterList.length > 1;
   const reachable = allNodes.filter((n) => n.reachable).length;
   const allOK = allNodes.length > 0 && reachable === allNodes.length;
+  const reachableStanding = allOK ? "All systems nominal" : `${reachable}/${allNodes.length} reachable`;
+  const fleetStanding = nodes === null ? "Checking…" : reachableStanding;
 
   // Cluster filter + grouping (PLAN §4.13). When "All" is selected on a
   // multi-cluster fleet, cards are grouped under per-cluster section headers;
   // selecting a cluster shows just that group as a flat grid.
-  const filtered = cluster === ALL_CLUSTERS ? allNodes : allNodes.filter((n) => nodeCluster(n) === cluster);
+  const cluster = selectedCluster(chosenCluster, allNodes);
+  const filtered = inSelectedCluster(allNodes, cluster);
   const grouped = cluster === ALL_CLUSTERS && multiCluster;
 
   // F104 rollups: one row per cluster, folded from data already on this page —
@@ -154,24 +169,12 @@ export default function Dashboard() {
   // user just drilled into.
   const selectedRollup = cluster === ALL_CLUSTERS ? null : rollups.find((r) => r.name === cluster) || null;
 
-  // Per-node unprotected count (B2), surfaced on each card's legend instead of a
-  // fleet-wide banner so the risk is pinned to the exact node.
-  const unprotByNode = useMemo(() => {
-    const m: Record<string, number> = {};
-    coverage?.nodes.forEach((nd) => { m[nd.node_id] = nd.unprotected.length + (nd.stale?.length || 0); });
-    return m;
-  }, [coverage]);
+  // Per-node coverage counts (B2, F13), on each card instead of a fleet-wide
+  // banner so the risk is pinned to the exact node.
+  const coverageByNode = useMemo(() => coverageCountsByNode(coverage), [coverage]);
   // Every copy on this one machine: a disk failure takes the backups with it.
   // Only said once there is a backup to lose.
   const allCopiesHere = !!coverage && coverage.off_machine_destinations === 0 && coverage.nodes.some((nd) => nd.last_backup_at > 0);
-  // Per-node stopped-with-data-but-no-backup count (F13) — a quieter, separate
-  // risk kept out of the primary "unprotected running" number above.
-  const stoppedByNode = useMemo(() => {
-    const m: Record<string, number> = {};
-    coverage?.nodes.forEach((nd) => { m[nd.node_id] = nd.stopped_at_risk.length; });
-    return m;
-  }, [coverage]);
-
   useEffect(() => {
     api.recoveryState().then(setRecovery).catch(() => setRecovery(null));
   }, []);
@@ -181,12 +184,13 @@ export default function Dashboard() {
     catch (e) { toast.error(`Couldn't save that: ${(e as Error).message}`); }
   };
 
+  const unreadNotice = fleetUnreadNotice({ nodesShown: nodes !== null, nodesUnread, coverageShown: coverage !== null, coverageUnread });
+
   const gridCls = "grid items-start gap-5 [grid-template-columns:repeat(auto-fill,minmax(360px,1fr))]";
   const card = (visible: Node[]) => (n: Node, index: number) => (
     <NodeCard
       key={n.id} n={n}
-      unprotected={unprotByNode[n.id] || 0}
-      stoppedAtRisk={stoppedByNode[n.id] || 0}
+      coverage={coverageByNode.get(n.id)}
       menuOpen={menuFor === n.id}
       menuRef={menuFor === n.id ? menuRef : undefined}
       onCard={() => {
@@ -242,7 +246,7 @@ export default function Dashboard() {
               style={{ background: allOK ? "rgb(var(--c-success))" : "rgb(var(--c-warning))", boxShadow: `0 0 0 3px ${allOK ? "rgb(var(--c-success) / 0.18)" : "rgb(var(--c-warning) / 0.18)"}` }}
             />
             <span className={`text-[11px] font-bold uppercase tracking-[0.08em] ${allOK ? "text-success" : "text-warning"}`}>
-              {allOK ? "All systems nominal" : `${reachable}/${nodes?.length ?? 0} reachable`}
+              {fleetStanding}
             </span>
           </div>
           <button
@@ -254,6 +258,16 @@ export default function Dashboard() {
         </div>
       </div>
 
+
+      {unreadNotice && (
+        <div role="alert" className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm text-warning">
+          <AlertTriangle size={18} className="shrink-0" />
+          <div className="min-w-0 flex-1 break-words">{unreadNotice}</div>
+          <button onClick={() => { load(true); loadCoverage(); }} className="shrink-0 rounded border border-current/30 px-3 py-1 text-xs font-semibold hover:bg-current/10">
+            Try again
+          </button>
+        </div>
+      )}
 
       {allCopiesHere && (
         <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-warning/30 bg-warning/10 p-3 text-warning">
@@ -279,7 +293,11 @@ export default function Dashboard() {
           in the product. It is now the runbook. */}
       {recovery && <RecoveryWizard state={recovery} onStep={setRecoveryStep} />}
 
-      {nodes === null ? (
+      {nodes === null && nodesUnread ? (
+        <div role="alert" className="text-error">
+          Couldn't load the servers. Check your connection, then <button className="underline" onClick={() => load(true)}>try again</button>.
+        </div>
+      ) : nodes === null ? (
         <div className="text-on-surface-variant">Loading nodes…</div>
       ) : grouped ? (
         <div className="space-y-8">
@@ -331,13 +349,18 @@ const SEGMENTS = [
   { key: "restarting", label: "restarting", color: "var(--dash-seg-restarting)" },
 ] as const;
 
-function NodeCard({ n, unprotected, stoppedAtRisk, menuOpen, menuRef, onCard, onMachine, onMenu, onBackup, backingUp, onEdit, onDelete, drag, onGrab, dropEdge }: {
-  n: Node; unprotected: number; stoppedAtRisk: number; menuOpen: boolean; menuRef?: React.RefObject<HTMLDivElement>;
+const tileFrame = (tile: CoverageTile) => (tile.alarming ? "border-warning/40 bg-warning/[0.09]" : "border-outline-variant bg-surface-high/40");
+const tileAccent = (tile: CoverageTile) => (tile.alarming ? "text-warning" : "text-outline");
+
+function NodeCard({ n, coverage, menuOpen, menuRef, onCard, onMachine, onMenu, onBackup, backingUp, onEdit, onDelete, drag, onGrab, dropEdge }: {
+  n: Node; coverage: CoverageCounts | undefined; menuOpen: boolean; menuRef?: React.RefObject<HTMLDivElement>;
   onCard: () => void; onMachine: (e: React.MouseEvent) => void; onMenu: (e: React.MouseEvent) => void;
   onBackup: () => void; backingUp: boolean; onEdit: () => void; onDelete: () => void;
   drag: React.ComponentPropsWithoutRef<"article">; onGrab: () => void; dropEdge: string;
 }) {
   const s = n.summary;
+  const unprotectedShown = unprotectedTile(coverage, s?.total ?? 0);
+  const stoppedShown = stoppedAtRiskTile(coverage);
   const healthy = !!s && s.restarting === 0 && s.stopped === 0;
   const accentVar = healthy ? "rgb(var(--c-success))" : "rgb(var(--c-warning))";
   const counts: Record<string, number> = s
@@ -453,25 +476,25 @@ function NodeCard({ n, unprotected, stoppedAtRisk, menuOpen, menuRef, onCard, on
               ))}
               {/* Running-but-unprotected (B2) — the real backup gap; amber when any exist. */}
               <div
-                title={unprotected > 0 ? `${unprotected} of ${s.total} containers have no recent backup — never backed up, or older than their schedule allows. Open the node to protect them` : "Every container has a recent backup"}
-                className={`flex min-w-0 items-center gap-[7px] rounded-lg border px-[9px] py-[7px] ${unprotected > 0 ? "border-warning/40 bg-warning/[0.09]" : "border-outline-variant bg-surface-high/40"}`}
+                title={unprotectedShown.title}
+                className={`flex min-w-0 items-center gap-[7px] rounded-lg border px-[9px] py-[7px] ${tileFrame(unprotectedShown)}`}
               >
-                <Shield size={14} strokeWidth={1.9} className={`shrink-0 ${unprotected > 0 ? "text-warning" : "text-outline"}`} />
+                <Shield size={14} strokeWidth={1.9} className={`shrink-0 ${tileAccent(unprotectedShown)}`} />
                 <div className="min-w-0 leading-tight">
-                  <div className={`text-[13px] font-bold tnum ${unprotected > 0 ? "" : "text-on-surface-variant"}`}>{unprotected}/{s.total}</div>
-                  <div className={`truncate text-[10px] ${unprotected > 0 ? "text-warning" : "text-outline"}`}>unprotected</div>
+                  <div className={`text-[13px] font-bold tnum ${unprotectedShown.alarming ? "" : "text-on-surface-variant"}`}>{unprotectedShown.figure}</div>
+                  <div className={`truncate text-[10px] ${tileAccent(unprotectedShown)}`}>unprotected</div>
                 </div>
               </div>
               {/* Stopped-with-data-but-no-backup (F13) — same amber cue when > 0, but a
                   grey (stopped-tier) dot keeps it a notch below the running-unprotected alert. */}
               <div
-                title={stoppedAtRisk > 0 ? `${stoppedAtRisk} stopped container${stoppedAtRisk === 1 ? "" : "s"} with data and no backup — open the node to protect them` : "No stopped container is missing a backup"}
-                className={`flex min-w-0 items-center gap-[7px] rounded-lg border px-[9px] py-[7px] ${stoppedAtRisk > 0 ? "border-warning/40 bg-warning/[0.09]" : "border-outline-variant bg-surface-high/40"}`}
+                title={stoppedShown.title}
+                className={`flex min-w-0 items-center gap-[7px] rounded-lg border px-[9px] py-[7px] ${tileFrame(stoppedShown)}`}
               >
                 <span className="h-2 w-2 shrink-0 rounded-[3px]" style={{ background: "var(--dash-seg-stopped)" }} />
                 <div className="min-w-0 leading-tight">
-                  <div className={`text-[13px] font-bold tnum ${stoppedAtRisk > 0 ? "" : "text-on-surface-variant"}`}>{stoppedAtRisk}</div>
-                  <div className={`truncate text-[10px] ${stoppedAtRisk > 0 ? "text-warning" : "text-outline"}`}>no backup</div>
+                  <div className={`text-[13px] font-bold tnum ${stoppedShown.alarming ? "" : "text-on-surface-variant"}`}>{stoppedShown.figure}</div>
+                  <div className={`truncate text-[10px] ${tileAccent(stoppedShown)}`}>no backup</div>
                 </div>
               </div>
             </div>

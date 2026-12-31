@@ -75,10 +75,16 @@ func (l *Local) safePath(key string) (string, error) {
 	return p, nil
 }
 
-// Put writes the object atomically (temp file + rename).
-func (l *Local) Put(_ context.Context, key string, r io.Reader) (int64, error) {
+// Put writes the object atomically (temp file + rename). A cancelled context
+// publishes nothing: it is checked before anything is created, between the reads
+// of the copy and once more before the rename, which is the only step that makes
+// the object visible under its key.
+func (l *Local) Put(ctx context.Context, key string, r io.Reader) (int64, error) {
 	p, err := l.safePath(key)
 	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
@@ -91,7 +97,7 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader) (int64, error) {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // no-op after successful rename
 
-	n, err := io.Copy(tmp, r)
+	n, err := io.Copy(tmp, untilCancelled{ctx: ctx, source: r})
 	if err != nil {
 		tmp.Close()
 		return 0, err
@@ -103,10 +109,28 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader) (int64, error) {
 	if err := tmp.Close(); err != nil {
 		return 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if err := os.Rename(tmpName, p); err != nil {
 		return 0, err
 	}
 	return n, nil
+}
+
+// untilCancelled stops a copy at the next read once its context is cancelled. A
+// read already waiting on its source is not interrupted; the check before the
+// rename is what keeps its bytes from being published.
+type untilCancelled struct {
+	ctx    context.Context
+	source io.Reader
+}
+
+func (u untilCancelled) Read(buffer []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return u.source.Read(buffer)
 }
 
 // Get opens the object for reading.
@@ -154,6 +178,16 @@ func (l *Local) FreeBytes(_ context.Context) (uint64, error) {
 		return 0, err
 	}
 	return st.Bavail * uint64(st.Bsize), nil
+}
+
+// OnSameFilesystem reports whether path is on the filesystem this folder is on
+// (FolderBacked).
+func (l *Local) OnSameFilesystem(path string) (same, known bool) {
+	var here, there unix.Stat_t
+	if unix.Stat(l.root, &here) != nil || unix.Stat(path, &there) != nil {
+		return false, false
+	}
+	return here.Dev == there.Dev, true
 }
 
 // TotalBytes reports the total capacity of the filesystem holding root, so the

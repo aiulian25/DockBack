@@ -182,6 +182,13 @@ func RecreateContainer(ctx context.Context, c *client.Client, inspectJSON []byte
 		isolate = true
 	}
 
+	// What the host held before the image is provided: a clone may only give
+	// back an image that was not here under any name (FIX-059).
+	var heldBefore map[string]bool
+	heldKnown := false
+	if isolate {
+		heldBefore, heldKnown = imagesOnHost(ctx, c)
+	}
 	// The image first: a recreate refused for want of the recorded image must
 	// leave the existing container where it is.
 	chosen, pulled, imageWarning, err := provideRecordedImage(ctx, c, insp.Image, imageDigest, insp.Config.Image, allowDifferentImage)
@@ -194,7 +201,7 @@ func RecreateContainer(ctx context.Context, c *client.Client, inspectJSON []byte
 	insp.Config.Image = chosen
 	// #36: only a clone can give an image back — a real restore's image belongs
 	// to the container it recreates and is never anybody's to reclaim.
-	hadImageAlready := isolate && !pulled
+	fetchedForClone := isolate && pulled && heldKnown
 
 	// Set aside any existing container with this name (e.g. a corrupted or stale
 	// one from a prior deploy) so ContainerCreate doesn't fail with a name
@@ -245,8 +252,8 @@ func RecreateContainer(ctx context.Context, c *client.Client, inspectJSON []byte
 		// The label rather than a database row for the same reason the expiry is a
 		// label: the thing to clean up is on the host, and the record of what has
 		// to survive the control plane being restarted or replaced.
-		if !hadImageAlready {
-			stampClonePulledImage(ctx, c, &insp, chosen)
+		if fetchedForClone {
+			stampClonePulledImage(ctx, c, &insp, chosen, heldBefore)
 		}
 		resp, cerr := c.ContainerCreate(ctx, insp.Config, insp.HostConfig, nil, nil, name)
 		if cerr != nil {
@@ -759,10 +766,12 @@ func ClonePulledImage(labels map[string]string) string {
 //
 // By ID, because that is the only thing safe to remove later — untagging leaves
 // the layers, which is #36 itself. An image whose id cannot be read is simply
-// not recorded: without an id there is nothing to give back safely.
-func stampClonePulledImage(ctx context.Context, c *client.Client, insp *types.ContainerJSON, ref string) {
+// not recorded: without an id there is nothing to give back safely. Nor is one
+// the host already held before this recreate, under any name (heldBefore): a
+// pull that found it there fetched nothing, and the image is not the clone's.
+func stampClonePulledImage(ctx context.Context, c *client.Client, insp *types.ContainerJSON, ref string, heldBefore map[string]bool) {
 	img, _, err := c.ImageInspectWithRaw(ctx, ref)
-	if err != nil || img.ID == "" {
+	if err != nil || img.ID == "" || heldBefore[img.ID] {
 		return
 	}
 	applyCloneLabels(insp, map[string]string{ClonePulledImageLabel: img.ID})

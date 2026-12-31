@@ -138,9 +138,8 @@ func (e *Engine) verifyRestoredFiles(ctx context.Context, cli *client.Client, b 
 	verdict = e.setAsideOtherWritersChanges(ctx, cli, b, opts.TargetID, idx, verdict, writeBegan)
 	e.persistFileVerdict(b, verdict)
 
-	if verdict.Unhashed > 0 {
-		e.logf(b.ID, "INFO", "%d restored %s carried no recorded content hash and %s checked by size and modification time instead",
-			verdict.Unhashed, plural(verdict.Unhashed, "file", "files"), plural(verdict.Unhashed, "was", "were"))
+	if notice := verdict.UncheckedNotice(); notice != "" {
+		e.logf(b.ID, "WARN", "%s", notice)
 	}
 	if len(verdict.VolatileDifferent) > 0 {
 		e.logf(b.ID, "INFO", "%d restored %s differ that %s declares it rewrites itself: %s",

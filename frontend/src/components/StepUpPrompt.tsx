@@ -5,6 +5,7 @@
 import { useId, useState } from "react";
 import { Lock, Loader2, ShieldCheck } from "lucide-react";
 import { Button, Input, Label } from "./ui";
+import TwoFactorCodeInput from "./TwoFactorCodeInput";
 
 export default function StepUpPrompt({ totp, busy, error, onConfirm, confirmLabel = "Confirm" }: {
   totp: boolean; // show the two-factor code field
@@ -33,8 +34,7 @@ export default function StepUpPrompt({ totp, busy, error, onConfirm, confirmLabe
         {totp && (
           <div>
             <Label htmlFor={codeId}>Two-factor code</Label>
-            <Input id={codeId} value={code} onChange={(e) => setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" placeholder="123456 or a recovery code"
-              onKeyDown={(e) => { if (e.key === "Enter") submit(); }} />
+            <TwoFactorCodeInput id={codeId} value={code} onValue={setCode} onKeyDown={(e) => { if (e.key === "Enter") submit(); }} />
           </div>
         )}
         {error && <p role="alert" className="text-xs text-error">{error}</p>}

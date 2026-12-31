@@ -12,7 +12,7 @@ This matters when the latest backup already captured a problem (e.g. bad data, a
 
 Above the dropdown, a **recovery timeline** lays out the same recovery points left-to-right (oldest to newest) so you can *see* the container's history instead of reading a list. Each point is colored by state:
 
-- **Green** — verified by test-restore; a **ringed** green point is **drill-proven** (an actual sandbox restore passed).
+- **Green** — **integrity-verified**: the archive was read back end to end (a write-only backup is checked from its stored bytes instead, because DockBack cannot open it). That is not a test restore. A **ringed** green point is **drill-proven**: an actual sandbox restore of that backup passed. A point whose integrity check **failed** is red and says so, whatever a drill of it showed earlier; one that has not been checked yet is grey.
 - **Amber** — degraded: the backup is safe locally but an offsite copy is missing.
 - **Red** — a restore drill failed, or the backup is encrypted with a key that isn't the current one.
 - **Grey** — stored but not yet verified.
@@ -70,4 +70,4 @@ Like the portability preflight, this **informs and never blocks**, and it is sil
 2. Confirm the destructive-action prompt.
 3. Watch live progress in the drawer; you'll get a clear **complete** or **failed** result.
 
-Restore is only enabled for **verified** backups. To restore only part of a backup, see *Volumes-only or database-only*.
+Restore is offered for **verified** backups. For one that has not been checked yet, the drawer offers to verify it first; one whose check failed is not offered for restore. To restore only part of a backup, see *Volumes-only or database-only*.

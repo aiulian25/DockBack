@@ -224,7 +224,9 @@ func TestSeedClustersAdoptsExistingNames(t *testing.T) {
 	st := testStore(t)
 	addNode(t, st, "n1", "prod")
 	addNode(t, st, "n2", "lab")
-	st.seedClusters()
+	if err := st.seedClusters(); err != nil {
+		t.Fatal(err)
+	}
 
 	got := map[string]int{}
 	list, err := st.ListClusters()

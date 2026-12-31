@@ -8,6 +8,8 @@ Every Add Storage Provider form has a **Test Connection** button. It performs a 
 - the path is writable, and
 - DockBack can read its own data back.
 
+The delete is part of the test. If the destination takes the write and then refuses the delete, or says it deleted and still has the object, the test **fails** and names the object left behind (`.dockback-probe-…`) so you can remove it by hand: a destination DockBack cannot delete from cannot be pruned. On a bucket that keeps versions the test removes the exact version it wrote, so it leaves no hidden copy. A destination with server-enforced Object Lock is tested without writing anything.
+
 A green result means the destination is ready. For filesystem-style destinations (SMB), it also reports **free of total** capacity.
 
 ## Common test failures

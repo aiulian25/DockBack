@@ -83,11 +83,11 @@ func (s *Server) scrubTick() {
 	// status/locations/last-verified/created. The few selected backups are
 	// re-fetched in FULL before verification — Scrub needs the real manifest/
 	// cipher fields, never a slim row's empty ones.
-	all, err := s.store.ListBackupScrubInfo(100000)
+	batch, err := s.scrubBatch(cutoff, s.scrubPerCycle())
 	if err != nil {
 		return
 	}
-	for _, t := range selectScrubBatch(all, cutoff, s.scrubPerCycle()) {
+	for _, t := range batch {
 		full, gerr := s.store.GetBackup(t.Backup.ID)
 		if gerr != nil {
 			continue
@@ -96,6 +96,17 @@ func (s *Server) scrubTick() {
 		s.engine.Scrub(ctx, full, t.Source)
 		cancel()
 	}
+}
+
+// scrubBatch chooses this cycle's copies from the whole catalog, a page at a
+// time: the copy most overdue is as likely to be the oldest row as the newest
+// (FIX-022). Each page gives up its most overdue, and the most overdue of those
+// is the batch.
+func (s *Server) scrubBatch(cutoff int64, perCycle int) ([]scrubTarget, error) {
+	overdue, err := collectFromCatalog(s.store, store.BackupScrubInfo, "", func(page []*store.Backup) []scrubTarget {
+		return selectScrubBatch(page, cutoff, perCycle)
+	})
+	return mostOverdue(overdue, perCycle), err
 }
 
 // scrubTarget is one (backup, copy) pair the scrub should re-verify (F44). Source
@@ -151,7 +162,14 @@ func selectScrubBatch(all []*store.Backup, cutoff int64, max int) []scrubTarget 
 			}
 		}
 	}
-	sort.Slice(due, func(i, j int) bool { return due[i].verifiedAt < due[j].verifiedAt })
+	return mostOverdue(due, max)
+}
+
+// mostOverdue returns up to max of the targets, least recently verified first.
+// Targets verified at the same moment keep their order, so the choice among
+// them does not change from one cycle to the next.
+func mostOverdue(due []scrubTarget, max int) []scrubTarget {
+	sort.SliceStable(due, func(i, j int) bool { return due[i].verifiedAt < due[j].verifiedAt })
 	if len(due) > max {
 		due = due[:max]
 	}

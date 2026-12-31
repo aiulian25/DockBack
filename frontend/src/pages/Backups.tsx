@@ -30,11 +30,13 @@ import { RunLogPanel } from "../components/RunLog";
 import { writeStackRestoreSeed } from "../lib/stackRestoreSeed";
 import { usePoll } from "../hooks/usePoll";
 import { FolderOwnerField, useFolderOwner } from "../components/FolderOwnerField";
+import { DOMAIN_PAIR_INCOMPLETE, domainPairIncomplete } from "../lib/addressChanges";
 import ExportDownloadButton from "../components/ExportDownloadButton";
 import RestoreFileButton from "../components/RestoreFileButton";
 import StepUpPrompt from "../components/StepUpPrompt";
 import DeletionIncomplete from "../components/DeletionIncomplete";
 import WaitingBackupsCard from "../components/WaitingBackupsCard";
+import HeldBackupsCard from "../components/HeldBackupsCard";
 import { BACKUP_STATUS_DELETING, isDeletionIncomplete, keptCopiesNotice } from "../lib/backupDeletion";
 
 
@@ -419,6 +421,7 @@ export default function Backups() {
       ))}
 
       <WaitingBackupsCard />
+      <HeldBackupsCard />
 
       {!selected ? (
         groups.length === 0 ? (
@@ -761,7 +764,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
     return () => { gone = true; };
   }, [row.id, row.verified, row.last_verified_at, row.status, row.locations]);
   const b: Backup = full && full.id === row.id
-    ? { ...row, manifest_json: full.manifest_json, verification_json: full.verification_json, locations: full.locations, summary: undefined, chain_dependents: full.chain_dependents }
+    ? { ...row, manifest_json: full.manifest_json, verification_json: full.verification_json, locations: full.locations, summary: undefined, chain_dependents: full.chain_dependents, chain_issue: full.chain_issue }
     : row;
   const man = safe(b.manifest_json);
   const ver = safe(b.verification_json);
@@ -840,7 +843,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
     const next = !pinned;
     setPinBusy(true); setPinned(next);
     try { await api.pinBackup(b.id, next); onChanged(); }
-    catch { setPinned(!next); }
+    catch (err) { setPinned(!next); toast.error(`Couldn't ${next ? "pin" : "unpin"} backup: ${(err as Error).message}`); }
     finally { setPinBusy(false); }
   };
   const saveLabel = async () => {
@@ -1269,6 +1272,12 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
   // warning, and — only if the user accepts — retries once with the override.
   const runRestore = async (confirmIncompatible: boolean, stepUp?: { password: string; code: string }, confirmUnverified?: boolean, confirmed?: { devices?: boolean; networks?: boolean }) => {
     const targetId = man?.container_id || "";
+    // A remap that is ticked with one of its domains missing used to be left
+    // out of the request without a word, and the restore ran without it.
+    if (!asCopy && domainPairIncomplete(remapDomain, domainFrom, domainTo)) {
+      setRMode("one"); setRState("failed"); setRLines([]); setRErr(DOMAIN_PAIR_INCOMPLETE);
+      return;
+    }
     setRMode("one"); setRState("running"); setRLines([]); setRErr("");
 
     // Stream the engine's restore logs for THIS backup; show live progress and
@@ -1566,6 +1575,11 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
 
         <div className="mb-4 flex flex-wrap gap-2">{statusChip(b.status)}{verifyChip(b.verified, rowSummary(b).write_only)}<Chip kind="muted">{fmtBytes(b.size_bytes)}</Chip>{uncoveredSkips.length > 0 && <Chip kind="warn">Partial · {uncoveredSkips.length} not captured</Chip>}{coveredSkips.length > 0 && <span title="Shared folder(s) captured once via another container's backups — not data loss."><Chip kind="ok">{coveredSkips.length} captured via {coveredSkips[0].covered_by}</Chip></span>}{(b.chain_dependents || 0) > 0 && <span title={`${b.chain_dependents} newer incremental backup(s) build on this one — deleting it offers a whole-chain delete instead of orphaning them.`}><Chip kind="muted"><Layers size={12} /> baseline of {b.chain_dependents} delta{b.chain_dependents === 1 ? "" : "s"}</Chip></span>}{pinned && <Chip kind="ok"><Pin size={12} /> Pinned</Chip>}{man?.has_original_compose && <span title="The genuine host compose file(s) were captured from the source host, with the stack's .env — a restore that rebuilds the stack folder writes them back as the files Compose runs. Browse them under config/original-compose/."><Chip kind="ok"><FileText size={12} /> original compose included</Chip></span>}</div>
         {b.error && <div className="mb-4 rounded bg-error/10 px-3 py-2 text-sm text-error">{b.error}</div>}
+        {b.chain_issue && (
+          <div role="alert" className="mb-4 rounded bg-warning/10 px-3 py-2 text-sm text-on-surface">
+            The catalog's records for this container's incremental backups do not form a chain: {b.chain_issue}. Which backups depend on this one cannot be established, so it cannot be deleted, and a restore of an incremental backup in the loop will be refused.
+          </div>
+        )}
 
         {/* F50: restore-confidence grade + what would raise it. */}
         {b.confidence && (
@@ -2453,6 +2467,7 @@ function Detail({ b: row, nodeName, nodes, drills, siblings, stackServices, onPi
                     className="w-full rounded border border-outline-variant/60 bg-surface px-2 py-1 font-mono text-on-surface placeholder:text-on-surface-variant/50" />
                 </div>
                 <span className="text-on-surface-variant/80">Plain domain names only — no scheme, port or path. Subdomains are separate hosts and need their own pass. Every change is logged.</span>
+                {domainPairIncomplete(remapDomain, domainFrom, domainTo) && <span role="alert" className="text-error">{DOMAIN_PAIR_INCOMPLETE}</span>}
               </div>
             )}
             {/* Remap stack paths (F81): move bind sources + compose + stack folder

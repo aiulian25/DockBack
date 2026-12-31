@@ -41,6 +41,8 @@ const (
 	machineCacheKey = "machine.cache."
 )
 
+// machineEntry is one published reading. It is immutable: a change is a new
+// entry put in its place, never a write to this one.
 type machineEntry struct {
 	info *dockercli.MachineInfo
 	at   time.Time
@@ -97,7 +99,10 @@ func (s *Server) machineStore(nodeID string, info *dockercli.MachineInfo, err er
 	if err != nil && prev != nil && prev.info != nil {
 		// Keep the good data, record the fresh error, but do NOT advance the
 		// timestamp — the page should keep saying how old the real reading is.
-		prev.err = err
+		// As a NEW entry (FIX-069): an entry is handed to readers once the lock
+		// is released and is never written again, so a request that is reading
+		// the old one keeps a whole, unchanging view of it.
+		s.machines.entries[nodeID] = &machineEntry{info: prev.info, at: prev.at, err: err}
 		s.machines.mu.Unlock()
 		return
 	}

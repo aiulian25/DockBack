@@ -165,7 +165,7 @@ func TestABackupBeingDeletedIsLeftOutOfTheSuccessRate(t *testing.T) {
 		{Status: "success", Verified: "verified", CreatedAt: 100},
 		{Status: store.BackupStatusDeleting, Verified: "verified", CreatedAt: 100},
 	}
-	total, verified, failed := aggregateBackupCounts(rows, 1)
+	total, verified, failed := countsSince(t, rows, 1)
 	if total != 1 || verified != 1 || failed != 0 {
 		t.Fatalf("total=%d verified=%d failed=%d, want only the successful backup counted", total, verified, failed)
 	}

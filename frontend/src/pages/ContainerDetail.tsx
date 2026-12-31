@@ -13,6 +13,7 @@ import { followRun } from "../lib/logStream";
 import { newExecutionId } from "../lib/runDone";
 import { isDeletionIncomplete } from "../lib/backupDeletion";
 import { api, Backup, ContainerInfo, ContainerSizes, DrillStatus, RestoreCompatError, RestoreReadiness, StepUpError, fmtBytes, fmtAgo } from "../api";
+import { DRIFT_REQUEST_FAILED, driftDetail, type DriftBreakdown } from "../lib/configDrift";
 import { isRestoreProgressLine } from "../lib/restoreLogFilter";
 import { Button, Card, Chip, Modal } from "../components/ui";
 import BackupCloudIcon from "../components/BackupCloudIcon";
@@ -86,15 +87,15 @@ export default function ContainerDetail() {
   // F73 config drift: cheap boolean from the detail payload; the field breakdown
   // is lazy-loaded from the /drift endpoint only while the banner is showing.
   const [drift, setDrift] = useState<{ changed: boolean } | null>(null);
-  const [driftFields, setDriftFields] = useState<string[] | null>(null);
+  const [driftFields, setDriftFields] = useState<DriftBreakdown | null>(null);
 
   // F73: fetch the drift field breakdown once per shown banner.
   useEffect(() => {
     if (!drift?.changed || driftFields !== null) return;
     let cancelled = false;
     api.containerDrift(id, cid)
-      .then((r) => { if (!cancelled) setDriftFields(r.fields || []); })
-      .catch(() => { if (!cancelled) setDriftFields([]); });
+      .then((r) => { if (!cancelled) setDriftFields({ fields: r.fields, unavailable: r.unavailable }); })
+      .catch(() => { if (!cancelled) setDriftFields({ unavailable: DRIFT_REQUEST_FAILED }); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [drift?.changed, driftFields, id, cid]);
@@ -111,6 +112,12 @@ export default function ContainerDetail() {
   const [qrErr, setQrErr] = useState("");
   const [qrLines, setQrLines] = useState<{ level: string; msg: string }[]>([]);
   const [qrStepUp, setQrStepUp] = useState<{ totp: boolean; err: string } | null>(null);
+  // The backup whose compatibility warning the operator has already accepted
+  // in this open card. The server checks compatibility before it asks for the
+  // password, so a retry that forgot the first answer was asked it again, and
+  // the retry after that forgot the password: the two prompts took turns and
+  // no restore ever started.
+  const [qrCompatAcceptedFor, setQrCompatAcceptedFor] = useState("");
   const [qrCanceling, setQrCanceling] = useState(false);
   const qrEsRef = useRef<(() => void) | null>(null);
   const qrLog = useStickyScroll(qrLines.length);
@@ -234,9 +241,10 @@ export default function ContainerDetail() {
   // first. Every restore that needs a decision — another version, another host,
   // an address remap, an offline key, a copy — still opens the drawer, because
   // that is where those decisions are made. The quick path never guesses one.
-  const runQuickRestore = async (confirmIncompatible: boolean, stepUp?: { password: string; code: string }) => {
+  const runQuickRestore = async (compatJustAccepted: boolean, stepUp?: { password: string; code: string }) => {
     if (!target) return;
     const b = target;
+    const confirmIncompatible = compatJustAccepted || qrCompatAcceptedFor === b.id;
     setQrState("running"); setQrLines([]); setQrErr("");
 
     // Follow THIS backup's restore. Restore lines are keyed by the backup id, not
@@ -265,6 +273,7 @@ export default function ContainerDetail() {
         ...(stepUp ? { password: stepUp.password, code: stepUp.code } : {}),
       });
       setQrStepUp(null); // F206: satisfied — clear the prompt
+      setQrCompatAcceptedFor("");
     } catch (e) {
       qrEsRef.current?.();
       // The engine's compatibility gate (a dump taken by a newer server than the
@@ -273,8 +282,10 @@ export default function ContainerDetail() {
       if (e instanceof RestoreCompatError) {
         setQrState("idle"); setQrLines([]);
         if (confirm(`Restore compatibility warning\n\n${e.compat_warning}\n\nRestoring anyway can corrupt or fail. Continue?`)) {
-          return runQuickRestore(true);
+          setQrCompatAcceptedFor(b.id);
+          return runQuickRestore(true, stepUp);
         }
+        setQrCompatAcceptedFor("");
         return;
       }
       // F206: overwriting a PROTECTED container asks for the password again. A
@@ -324,13 +335,13 @@ export default function ContainerDetail() {
     // says closing it does not stop the restore, so reopening must find it.
     if (qrState === "running") { setQrOpen(true); return; }
     setQrTarget(latest);
-    setQrOpen(true); setQrState("idle"); setQrErr(""); setQrLines([]); setQrStepUp(null);
+    setQrOpen(true); setQrState("idle"); setQrErr(""); setQrLines([]); setQrStepUp(null); setQrCompatAcceptedFor("");
     setQrSnapshot(true); setQrReady(null); setQrReadyErr("");
     if (!quickRestoreBlock(latest)) checkQuickReadiness(latest); // a blocked backup is the drawer's job; don't spend the call
   };
 
   const closeQuickRestore = () => {
-    if (qrState !== "running") { qrEsRef.current?.(); qrEsRef.current = null; }
+    if (qrState !== "running") { qrEsRef.current?.(); qrEsRef.current = null; setQrCompatAcceptedFor(""); }
     setQrOpen(false);
   };
 
@@ -380,7 +391,7 @@ export default function ContainerDetail() {
         <div className="mb-4 rounded border border-warning/40 bg-warning/10 p-4">
           <div className="flex items-center gap-2 font-semibold text-warning">
             <AlertTriangle size={16} className="shrink-0" />
-            Configuration changed since the last backup{driftFields && driftFields.length > 0 ? `: ${driftFields.join(", ")}` : ""}
+            Configuration changed since the last backup{driftDetail(driftFields)}
           </div>
           <p className="mt-1 text-sm text-on-surface-variant">
             The running container's configuration differs from what the newest backup captured — restoring that backup would bring back the <b>older</b> configuration.

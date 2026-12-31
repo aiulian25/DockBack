@@ -193,6 +193,71 @@ func (s *Server) resolveEditSecret(transport, secret, passphrase, password, auth
 	return sshSecretBlob(key, pass, "") // key auth — password cleared
 }
 
+// NodeConnOf is the connection a stored node is reached by, with its secret
+// unsealed. The one place a node's row becomes a registry entry: at start, on
+// add, on edit and on Undo.
+func NodeConnOf(n *store.Node, encryptionKey []byte) dockercli.NodeConn {
+	return dockercli.NodeConn{ID: n.ID, Transport: n.Transport, Address: n.Address, Secret: OpenNodeSecret(n.SecretEnc, encryptionKey)}
+}
+
+// connectNode makes a stored node reachable: its connection is registered, to be
+// opened on first use.
+func (s *Server) connectNode(n *store.Node) {
+	s.reg.Set(NodeConnOf(n, s.cfg.EncryptionKey))
+}
+
+// resumeNode starts the work a newly connected node gets, off the request: its
+// inventory is read, and then its event watcher is started. One after the
+// other, not side by side: the Docker client settles which API version to speak
+// on its first request and does not guard that, so two first requests at once
+// on a fresh connection are a data race inside it (found under the race
+// detector, FIX-069; it showed on add, edit and Undo alike).
+func (s *Server) resumeNode(id string) {
+	go func() {
+		s.refreshNode(id)
+		s.manageWatchers()
+	}()
+}
+
+// recoverForgottenNode undoes a forget: the row is recovered and its connection
+// registered, under the lock the permanent removal takes its nodes under. It
+// reports false, and changes nothing, when that removal has already begun.
+func (s *Server) recoverForgottenNode(n *store.Node) bool {
+	s.nodeRemoval.Lock()
+	defer s.nodeRemoval.Unlock()
+	if s.nodesBeingRemoved[n.ID] {
+		return false
+	}
+	if err := s.store.RestoreNode(n.ID); err != nil {
+		return false
+	}
+	s.connectNode(n)
+	return true
+}
+
+// beginNodeRemoval claims a forgotten node for permanent removal. It reports
+// false when the node is no longer forgotten: an Undo arrived between the sweep
+// listing it and the removal starting, and the node is in use again.
+func (s *Server) beginNodeRemoval(id string) bool {
+	s.nodeRemoval.Lock()
+	defer s.nodeRemoval.Unlock()
+	forgotten, err := s.store.NodeForgotten(id)
+	if err != nil || !forgotten {
+		return false
+	}
+	if s.nodesBeingRemoved == nil {
+		s.nodesBeingRemoved = map[string]bool{}
+	}
+	s.nodesBeingRemoved[id] = true
+	return true
+}
+
+func (s *Server) endNodeRemoval(id string) {
+	s.nodeRemoval.Lock()
+	defer s.nodeRemoval.Unlock()
+	delete(s.nodesBeingRemoved, id)
+}
+
 // handleAddNode registers a node connection (PLAN §2.14 "Connect New Node").
 func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	var req addNodeReq
@@ -227,9 +292,8 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.reg.Set(dockercli.NodeConn{ID: n.ID, Transport: n.Transport, Address: n.Address, Secret: OpenNodeSecret(n.SecretEnc, s.cfg.EncryptionKey)})
-	go s.refreshNode(n.ID) // populate the cache immediately
-	go s.manageWatchers()  // start its event-stream watcher (PLAN §4.13)
+	s.connectNode(n)
+	s.resumeNode(n.ID) // populate the cache, then start its event-stream watcher (PLAN §4.13)
 	_ = s.store.Audit(userFrom(r), "node.add", n.Name, n.Transport+" "+n.Address)
 	writeJSON(w, http.StatusOK, n)
 }
@@ -315,10 +379,9 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.reg.Set(dockercli.NodeConn{ID: existing.ID, Transport: existing.Transport, Address: existing.Address, Secret: OpenNodeSecret(existing.SecretEnc, s.cfg.EncryptionKey)})
-	s.stopWatcher(existing.ID)    // restart the watcher against the new connection
-	go s.refreshNode(existing.ID) // re-poll with the new connection
-	go s.manageWatchers()
+	s.connectNode(existing)
+	s.stopWatcher(existing.ID) // restart the watcher against the new connection
+	s.resumeNode(existing.ID)  // re-poll with the new connection, then watch it
 	_ = s.store.Audit(userFrom(r), "node.update", existing.Name, existing.Transport+" "+existing.Address)
 	writeJSON(w, http.StatusOK, existing)
 }
@@ -440,12 +503,16 @@ func (s *Server) handleRestoreNode(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusNotFound, "node no longer exists (undo window elapsed)")
 		return
 	}
-	if err := s.store.RestoreNode(id); err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error())
+	// Forgetting a node removed its connection from the registry, and nothing
+	// but an add, an edit or a restart put one back: the row returned and every
+	// backup of the node failed with "not registered" (FIX-075). The row is
+	// recovered and the connection registered together, and not at all once the
+	// permanent removal has begun.
+	if !s.recoverForgottenNode(n) {
+		errJSON(w, http.StatusNotFound, "node is being removed permanently (undo window elapsed)")
 		return
 	}
-	go s.refreshNode(id) // reconnect + repopulate stats
-	s.manageWatchers()   // restart its event-stream watcher
+	s.resumeNode(id) // reconnect + repopulate stats, then restart its watcher
 	_ = s.store.Audit(userFrom(r), "node.restore", id, n.Name)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "restored"})
 }
@@ -1189,7 +1256,10 @@ func (s *Server) handleSetMountSelection(w http.ResponseWriter, r *http.Request)
 	name := strings.TrimPrefix(insp.Name, "/")
 
 	if req.Mounts == nil {
-		_ = s.engine.SetMountSelection(id, name, nil, nil)
+		if err := s.engine.SetMountSelection(id, name, nil, nil); err != nil {
+			errJSON(w, http.StatusInternalServerError, "the mount selection was not reset, and the one saved before still applies: "+err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"mounts": []string{}, "total": len(backup.CandidateMountDestsOf(insp))})
 		return
 	}
@@ -1216,7 +1286,7 @@ func (s *Server) handleSetMountSelection(w http.ResponseWriter, r *http.Request)
 	// The candidate set travels with the choice: a mount that becomes selectable
 	// later must read as newly offered, not as one this operator excluded.
 	if err := s.engine.SetMountSelection(id, name, clean, offered); err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error())
+		errJSON(w, http.StatusInternalServerError, "the mount selection was not saved, and the one saved before still applies: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mounts": clean, "total": len(allowed)})
@@ -1407,20 +1477,53 @@ type createBackupReq struct {
 	// is why every other targeting surface in this app — schedules, per-container
 	// options, pause modes — has always been name-keyed. Ignored when an id is
 	// supplied, so every existing caller is byte-for-byte unchanged.
-	ContainerName string    `json:"container_name"`
-	StopApp       bool      `json:"stop_app"`
-	Compression   string    `json:"compression"`
-	Destinations  *[]string `json:"destinations"` // nil = all enabled; [] = local only
-	AppExport     bool      `json:"app_export"`   // use app-native export (Paperless etc.)
-	SaveImage     bool      `json:"save_image"`   // bundle `docker save` image tarball (air-gapped, PLAN §8.4)
-	PauseMode     string    `json:"pause_mode"`   // ""|none|pause|stop quiesce during volume copy (PLAN §4.2)
-	Mounts        *[]string `json:"mounts"`       // nil = remembered/default; else explicit destinations
-	Databases     []string  `json:"databases"`    // nil/empty = whole cluster; else only these DBs (F8)
+	ContainerName string `json:"container_name"`
+	StopApp       bool   `json:"stop_app"`
+	// Compression, AppExport and SaveImage are remembered per container. A
+	// request that leaves one out (a shortcut: a favourite, the row button) uses
+	// and keeps what is remembered; an explicit value, false included, replaces
+	// it (FIX-084).
+	Compression  string    `json:"compression"`
+	Destinations *[]string `json:"destinations"` // nil = all enabled; [] = local only
+	AppExport    *bool     `json:"app_export"`   // use app-native export (Paperless etc.)
+	SaveImage    *bool     `json:"save_image"`   // bundle `docker save` image tarball (air-gapped, PLAN §8.4)
+	PauseMode    string    `json:"pause_mode"`   // ""|none|pause|stop quiesce during volume copy (PLAN §4.2)
+	Mounts       *[]string `json:"mounts"`       // nil = remembered/default; else explicit destinations
+	Databases    []string  `json:"databases"`    // nil/empty = whole cluster; else only these DBs (F8)
 	// Incremental volume capture (F61): remembered per container. IncrementalFullEvery
 	// is clamped [2,30] (0 = default 7). Incremental is a pointer so an omitted field
 	// on a partial request leaves the remembered choice untouched.
 	Incremental          *bool `json:"incremental"`
 	IncrementalFullEvery int   `json:"incremental_full_every"`
+}
+
+// backupChoices is what a manual run uses and what is remembered after it: each
+// choice the request states, and for each it leaves out, the one remembered for
+// this container. The handler used to store whatever arrived, so a shortcut,
+// which states none, replaced a chosen compression with nothing and switched
+// image bundling and app-native export off for every later run (FIX-084).
+func (s *Server) backupChoices(req createBackupReq, containerName string) backup.SavedBackupOptions {
+	remembered := backup.SavedBackupOptions{}
+	if containerName != "" {
+		if saved, _ := s.store.GetSetting(backup.BackupOptionsKey(req.NodeID, containerName), ""); saved != "" {
+			_ = json.Unmarshal([]byte(saved), &remembered)
+		}
+	}
+	choices := remembered
+	if req.Compression != "" {
+		choices.Compression = req.Compression
+	}
+	if req.AppExport != nil {
+		choices.AppExport = *req.AppExport
+	}
+	if req.SaveImage != nil {
+		choices.SaveImage = *req.SaveImage
+	}
+	if req.Incremental != nil {
+		choices.Incremental = *req.Incremental
+		choices.IncrementalFullEvery = backup.ClampFullEvery(req.IncrementalFullEvery)
+	}
+	return choices
 }
 
 // handleCreateBackup starts an async backup and returns immediately (PLAN §4.11).
@@ -1461,13 +1564,17 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		}
 		req.ContainerID = cid
 	}
+	// Best-effort: a container whose name cannot be resolved has no remembered
+	// choices to read or keep, and its backup still starts.
+	containerName, _ := s.resolveContainerName(req.NodeID, req.ContainerID)
+	choices := s.backupChoices(req, containerName)
 	opts := backup.Options{
-		NodeID: req.NodeID, ContainerID: req.ContainerID, StopApp: req.StopApp, Compression: req.Compression,
-		AppExport: req.AppExport, SaveImage: req.SaveImage, PauseMode: req.PauseMode,
+		NodeID: req.NodeID, ContainerID: req.ContainerID, StopApp: req.StopApp, Compression: choices.Compression,
+		AppExport: choices.AppExport, SaveImage: choices.SaveImage, PauseMode: req.PauseMode,
 		Databases: req.Databases, // per-database selection (F8); nil/empty = whole cluster
 		// F84: "balanced" is the manual panel's pre-seeded default, so only a
 		// non-default value marks a deliberate choice that suppresses autotune.
-		CompressionExplicit: req.Compression != "" && req.Compression != "balanced",
+		CompressionExplicit: choices.Compression != "" && choices.Compression != "balanced",
 	}
 	if req.Destinations != nil {
 		opts.Destinations = *req.Destinations
@@ -1484,25 +1591,13 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "already_" + state, "backup_id": id})
 		return
 	}
-	// Remember the chosen compression / app-native export / save-image / incremental
-	// settings so scheduled and whole-node runs reuse them (F3/F61). Keyed by
-	// container NAME, like the remembered pause mode. Persisted BEFORE the async run
-	// so this very run's incremental decision reads the just-chosen setting. Best-
-	// effort: a lookup/persist failure never affects the backup that starts next.
-	if name, nerr := s.resolveContainerName(req.NodeID, req.ContainerID); nerr == nil && name != "" {
-		sb := backup.SavedBackupOptions{Compression: req.Compression, AppExport: req.AppExport, SaveImage: req.SaveImage}
-		if req.Incremental != nil {
-			sb.Incremental = *req.Incremental
-			sb.IncrementalFullEvery = backup.ClampFullEvery(req.IncrementalFullEvery)
-		} else if cur, _ := s.store.GetSetting(backup.BackupOptionsKey(req.NodeID, name), ""); cur != "" {
-			// Field omitted: preserve the remembered incremental choice.
-			var prev backup.SavedBackupOptions
-			if json.Unmarshal([]byte(cur), &prev) == nil {
-				sb.Incremental, sb.IncrementalFullEvery = prev.Incremental, prev.IncrementalFullEvery
-			}
-		}
-		if js, jerr := json.Marshal(sb); jerr == nil {
-			_ = s.store.SetSetting(backup.BackupOptionsKey(req.NodeID, name), string(js))
+	// Remember the choices so scheduled and whole-node runs reuse them (F3/F61).
+	// Keyed by container NAME, like the remembered pause mode. Persisted BEFORE
+	// the async run so this very run's incremental decision reads the just-chosen
+	// setting. Best-effort: a persist failure never affects the backup that starts.
+	if containerName != "" {
+		if js, jerr := json.Marshal(choices); jerr == nil {
+			_ = s.store.SetSetting(backup.BackupOptionsKey(req.NodeID, containerName), string(js))
 		}
 	}
 	// Coalesce repeat clicks: if an interactive backup of this container is
@@ -1561,10 +1656,10 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 			errJSON(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		dm, sbm := s.drillMap(), s.standbyMap()
+		dm, sbm, cover := s.drillMap(), s.standbyMap(), s.engine.NewCoverReview()
 		for i := range list {
 			s.annotateKeyMismatch(list[i])
-			man, locs := s.annotateConfidence(list[i], dm, sbm)
+			man, locs := s.annotateConfidence(list[i], dm, sbm, cover)
 			if slim {
 				summarizeListRow(list[i], man, locs)
 			}
@@ -1592,10 +1687,10 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	dm, sbm := s.drillMap(), s.standbyMap()
+	dm, sbm, cover := s.drillMap(), s.standbyMap(), s.engine.NewCoverReview()
 	for i := range list {
 		s.annotateKeyMismatch(list[i])
-		man, locs := s.annotateConfidence(list[i], dm, sbm)
+		man, locs := s.annotateConfidence(list[i], dm, sbm, cover)
 		if slim {
 			summarizeListRow(list[i], man, locs)
 		}
@@ -1632,11 +1727,15 @@ func (s *Server) handleGetBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.annotateKeyMismatch(b)
-	s.annotateConfidence(b, s.drillMap(), s.standbyMap())
+	s.annotateConfidence(b, s.drillMap(), s.standbyMap(), s.engine.NewCoverReview())
 	// F63: how many live incremental backups depend on this one — the drawer
 	// shows a "baseline of N deltas" chip and delete warns before orphaning.
 	if pm, err := s.store.BackupParentMap(b.NodeID, b.TargetName); err == nil {
-		b.ChainDependents = len(backup.ChainDescendants(b.ID, pm))
+		dependents, chainErr := backup.ChainDescendants(b.ID, pm)
+		b.ChainDependents = len(dependents)
+		if chainErr != nil {
+			b.ChainIssue = chainErr.Error()
+		}
 	}
 	writeJSON(w, http.StatusOK, b)
 }
@@ -1811,6 +1910,9 @@ func (s *Server) deleteBackupByID(ctx context.Context, actor, id string) (backup
 	// be read. Cascade paths delete newest-first, so by the time each ancestor
 	// gets there its children are already gone.
 	deletion, err := s.engine.DeleteBackup(ctx, b)
+	if errors.Is(err, store.ErrNotFound) {
+		return deletion, errNotFound
+	}
 	var dependedOn *backup.DependentsError
 	if errors.As(err, &dependedOn) {
 		return deletion, &errHasDependents{ids: dependedOn.IDs}
@@ -1881,6 +1983,10 @@ func deleteRefusal(err error) (status int, ok bool) {
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound, true
 	case errors.Is(err, backup.ErrTargetHeld), errors.Is(err, backup.ErrBackupBusy), errors.Is(err, backup.ErrBackupRunning), errors.As(err, &inUse):
+		return http.StatusConflict, true
+	case errors.Is(err, backup.ErrChainLoop):
+		// The catalog's own records are at fault, not the request: nothing is
+		// deleted until which backups depend on which can be established.
 		return http.StatusConflict, true
 	}
 	return 0, false
@@ -2061,7 +2167,16 @@ func (s *Server) handleSetBackupPin(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if err := s.store.SetBackupPin(id, req.Pinned); err != nil {
+	err = s.engine.SetBackupPin(id, req.Pinned)
+	if errors.Is(err, store.ErrNotFound) {
+		errJSON(w, http.StatusNotFound, "not found")
+		return
+	}
+	if errors.Is(err, backup.ErrBackupLeaving) {
+		errJSON(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -2994,20 +3109,16 @@ func (s *Server) handleBackupExtract(w http.ResponseWriter, r *http.Request) {
 
 // backupRate computes the 30-day backup success rate for a node (nodeID="" =
 // whole fleet) from the catalog (PLAN §4.3/§4.6).
+//
+// FIX-022: counted by the database over the whole window. Counting the newest
+// 5,000 rows undercounted a busy month, and the rate was computed from the part.
 func (s *Server) backupRate(nodeID string) map[string]any {
-	// Slim projection (perf Fix 6): only CreatedAt/Status/Verified are read.
-	list, _ := s.store.ListBackupSummaries(nodeID, 5000)
 	cutoff := time.Now().AddDate(0, 0, -30).Unix()
-	var total, verified int
-	for _, b := range list {
-		if b.CreatedAt < cutoff || b.Status == "running" || b.Deleting() {
-			continue
-		}
-		total++
-		if b.Verified == "verified" {
-			verified++
-		}
+	counts, err := s.store.BackupCountsSince(nodeID, cutoff)
+	if err != nil {
+		return map[string]any{"backup_success_rate": nil, "backups_30d": nil, "backups_verified": nil, "unavailable": "the backup catalog could not be read"}
 	}
+	total, verified := counts.Total, counts.Verified
 	rate := 100.0
 	if total > 0 {
 		rate = float64(verified) / float64(total) * 100.0
@@ -3306,7 +3417,7 @@ func (s *Server) handleTestDestination(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if err := probeDestination(ctx, b); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, http.StatusOK, failedProbeResult(err))
 		return
 	}
 	resp := map[string]any{"ok": true}
@@ -3318,6 +3429,20 @@ func (s *Server) handleTestDestination(w http.ResponseWriter, r *http.Request) {
 	addObjectLockResult(ctx, resp, b)
 	addSFTPTestFingerprint(resp, b, req.Config) // F66: show what would be pinned
 	writeJSON(w, http.StatusOK, resp)
+}
+
+const probeRetainedObjectField = "retained_object"
+
+// failedProbeResult is the Test-connection answer for a destination that did not
+// pass. A test object the destination would not give up is named, so it can be
+// removed by hand.
+func failedProbeResult(err error) map[string]any {
+	result := map[string]any{"ok": false, "error": err.Error()}
+	var retained *storage.RetainedProbeError
+	if errors.As(err, &retained) {
+		result[probeRetainedObjectField] = retained.Key
+	}
+	return result
 }
 
 // probeDestination verifies a destination works before saving. For a normal
@@ -3578,7 +3703,7 @@ func (s *Server) handleTestDestinationByID(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if err := probeDestination(ctx, b); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, http.StatusOK, failedProbeResult(err))
 		return
 	}
 	// F66: a stored SFTP destination whose pin was still absent (saved while the
@@ -4144,8 +4269,13 @@ func (s *Server) handleSetSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		clean[k] = cv
 	}
-	for k, v := range clean {
-		_ = s.store.SetSetting(k, v)
+	// Saved as one unit, and before anything is applied or acknowledged
+	// (FIX-040). Each key used to be written on its own with its error dropped:
+	// a form of two values could store one, answer 200, and already have changed
+	// the running limits to values the catalog did not hold.
+	if err := s.store.SetSettings(clean); err != nil {
+		errJSON(w, http.StatusInternalServerError, "the settings were not saved, and nothing was changed: "+err.Error())
+		return
 	}
 	// Apply the live-tunable knobs immediately (F15) so a change takes effect
 	// without a restart; the others (concurrency caps) apply on next restart.
@@ -4362,7 +4492,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	drillFailing := 0
 	if drills, err := s.store.ListDrills(); err == nil {
 		var oldest int64
-		for _, d := range drills {
+		tested, _ := testedDrills(drills)
+		for _, d := range tested {
 			if oldest == 0 || d.RanAt < oldest {
 				oldest = d.RanAt
 			}

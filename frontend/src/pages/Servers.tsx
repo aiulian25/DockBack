@@ -8,7 +8,7 @@ import { Button, Card, Chip } from "../components/ui";
 import { useToast } from "../components/Toast";
 import AddNodeModal from "../components/AddNodeModal";
 import { NodeLogo } from "../components/NodeAvatar";
-import ClusterBar, { ALL_CLUSTERS, clusterCounts, nodeCluster } from "../components/ClusterBar";
+import ClusterBar, { ALL_CLUSTERS, clusterCounts, inSelectedCluster, nodeCluster, selectedCluster, type ClusterSelection } from "../components/ClusterBar";
 import { useEventStream } from "../hooks/useEventStream";
 import { usePoll } from "../hooks/usePoll";
 import { NODE_SUMMARY_EVENT, nodeReloadInterval, withNodeSummary, type NodeSummaryEvent } from "../lib/nodeUpdates";
@@ -25,7 +25,7 @@ export default function Servers() {
   const [err, setErr] = useState(false);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Node | null>(null);
-  const [cluster, setCluster] = useState(ALL_CLUSTERS); // cluster filter (PLAN §4.13)
+  const [chosenCluster, setCluster] = useState<ClusterSelection>(ALL_CLUSTERS); // cluster filter (PLAN §4.13)
   const navigate = useNavigate();
   const toast = useToast();
   // F104: cluster colours, so a cluster looks the same here as on the dashboard.
@@ -54,7 +54,8 @@ export default function Servers() {
 
   const list = (nodes ?? []).filter((n) => !pendingDel.has(n.id));
   const multiCluster = clusterCounts(list).length > 1;
-  const filtered = cluster === ALL_CLUSTERS ? list : list.filter((n) => nodeCluster(n) === cluster);
+  const cluster = selectedCluster(chosenCluster, list);
+  const filtered = inSelectedCluster(list, cluster);
   const columnCount = multiCluster ? CLUSTERED_COLUMN_COUNT : BASE_COLUMN_COUNT;
 
   const edit = (n: Node, e: React.MouseEvent) => { e.stopPropagation(); setEditing(n); setAdding(true); };

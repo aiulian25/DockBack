@@ -83,7 +83,7 @@ Restore recreates by image digest, so a tag that moved does not matter. Pinning 
 1. **Log in with the original credentials** — not a fresh setup wizard. This is the decisive one: it proves no factory reset.
 2. Proxy-host, certificate and user counts match what you had.
 3. **Open one proxied service over HTTPS** and check the certificate is the same one and still valid. That proves both volumes came back as a matched pair and nginx loaded the certificate.
-4. The rehearsal to use is **Restore as a copy** on different ports. It brings the whole thing up beside the live proxy without contending for 80, 443 or 81, so a restore that is disruptive to get wrong can be tested without any risk at all.
+4. The rehearsal to use is **Restore as a copy**. The copy comes up beside the live proxy and cannot contend for 80, 443 or 81, because a copy **publishes no ports at all** and is attached to no network: you cannot open its admin page in a browser. What it proves is checked from inside it: that the container starts and stays up, and, with `docker exec` into the copy, that the database file, the certificates and the proxy host files are where the application reads them. Whether the proxy actually routes and serves its certificates can only be seen on a real restore.
 
 ## The general rule
 

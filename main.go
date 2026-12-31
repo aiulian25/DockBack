@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -51,7 +52,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	case "-healthcheck", "--healthcheck":
 		// The Docker HEALTHCHECK entry: the distroless image has no shell or
 		// curl, so the binary probes its own liveness endpoint.
-		return healthcheck()
+		return healthcheck(stderr, livenessTimeout)
 	case "-version", "--version":
 		fmt.Fprintln(stdout, version.Version)
 		return 0
@@ -61,25 +62,52 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+const (
+	livenessPath    = "/healthz"
+	livenessTimeout = 3 * time.Second
+	loopbackHost    = "127.0.0.1"
+	exitUnhealthy   = 1
+)
+
 // healthcheck GETs the public /healthz endpoint over loopback and returns a
-// process exit code (0 = healthy). It reads only PORT — no DB or config load.
-func healthcheck() int {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "28734"
-	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
+// process exit code (0 = healthy). It reads only the listener's environment, no
+// DB or config load, and speaks whichever of HTTP and HTTPS the server serves.
+func healthcheck(stderr io.Writer, timeout time.Duration) int {
+	listener := config.ListenerFromEnv()
+	resp, err := livenessClient(listener, timeout).Get(livenessURL(listener))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "healthcheck:", err)
-		return 1
+		fmt.Fprintln(stderr, "healthcheck:", err)
+		return exitUnhealthy
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "healthcheck: status", resp.StatusCode)
-		return 1
+		fmt.Fprintln(stderr, "healthcheck: status", resp.StatusCode)
+		return exitUnhealthy
 	}
 	return 0
+}
+
+func livenessURL(listener config.Listener) string {
+	scheme := "http"
+	if listener.ServesTLS() {
+		scheme = "https"
+	}
+	return scheme + "://" + net.JoinHostPort(loopbackHost, listener.Port) + livenessPath
+}
+
+// livenessClient does not verify the certificate when the server serves HTTPS
+// itself. The probe connects to this container's own loopback, sends nothing and
+// reads one status code, which is what an orchestrator's HTTPS probe does too.
+// Verifying would fail a healthy server: the self-signed certificate exists only
+// in the server's memory, and an operator's certificate is issued for the public
+// name, not for 127.0.0.1.
+func livenessClient(listener config.Listener, timeout time.Duration) *http.Client {
+	client := &http.Client{Timeout: timeout}
+	if listener.ServesTLS() {
+		// #nosec G402 -- loopback liveness probe, see above.
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}} // nosemgrep
+	}
+	return client
 }
 
 func run() error {
@@ -210,7 +238,7 @@ func run() error {
 		// Node secrets are sealed at rest (F2); hand the registry the plaintext.
 		// A legacy (pre-F2) plaintext blob passes through unchanged and is sealed
 		// in the DB by the one-time migration in api.New.
-		reg.Set(dockercli.NodeConn{ID: n.ID, Transport: n.Transport, Address: n.Address, Secret: api.OpenNodeSecret(n.SecretEnc, cfg.EncryptionKey)})
+		reg.Set(api.NodeConnOf(n, cfg.EncryptionKey))
 	}
 	log.Printf("loaded %d node(s)", len(nodes))
 

@@ -85,6 +85,23 @@ func (e *Engine) wrapDEK(dek []byte, man *Manifest) error {
 	return nil
 }
 
+// holdRestoreKey installs an offline key for one operation and returns what
+// gives it back. The gate serializes operations that carry a key; the key is
+// stored atomically so the holder can read it back without the gate (F209).
+//
+// It is taken once per operation, by whatever starts it. A stack restore takes
+// it for the whole stack (FIX-016) and each member's restore then runs inside
+// that hold: the gate is a plain mutex, so taking it again from inside would
+// wait on itself for ever.
+func (e *Engine) holdRestoreKey(key string) (release func()) {
+	e.privGate.Lock()
+	e.restorePriv.Store(&key)
+	return func() {
+		e.restorePriv.Store(nil)
+		e.privGate.Unlock()
+	}
+}
+
 // restorePrivFor returns the private key to use for the current operation, if
 // one was supplied.
 //

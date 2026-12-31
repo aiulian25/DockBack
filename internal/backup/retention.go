@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -253,9 +254,46 @@ func HeldTargets(st *store.Store, nodeID string) []string {
 }
 
 // retentionHeld reports whether a tripwire hold is active for the target (F69).
+// A hold is recorded twice, as a setting and on the flagged backup itself, and
+// either one holds (FIX-107): a hold must not depend on both writes having
+// succeeded. A hold that cannot be read is a hold, because pruning on a guess is
+// the one thing a hold exists to stop.
 func (e *Engine) retentionHeld(nodeID, target string) bool {
-	v, _ := e.Store.GetSetting(RetentionHoldKey(nodeID, target), "")
-	return v != ""
+	reason, err := e.RetentionHoldReason(nodeID, target)
+	return err != nil || reason != ""
+}
+
+// RetentionHoldReason is why a target's retention is held, "" when it is not.
+func (e *Engine) RetentionHoldReason(nodeID, target string) (string, error) {
+	noted, err := e.Store.GetSetting(RetentionHoldKey(nodeID, target), "")
+	if err != nil {
+		return "", err
+	}
+	if noted != "" {
+		return holdReasonOf(noted), nil
+	}
+	return e.Store.TargetSuspect(nodeID, target)
+}
+
+// holdReasonOf reads the reason out of a stored hold, "<reason>|<unix>".
+func holdReasonOf(noted string) string {
+	if cut := strings.LastIndexByte(noted, holdTimeSeparator); cut >= 0 {
+		return noted[:cut]
+	}
+	return noted
+}
+
+const holdTimeSeparator = '|'
+
+// noteRetentionHold records the hold a flagged capture puts on its target. The
+// capture already carries the flag, which holds retention by itself, so a note
+// that cannot be saved is reported, not passed over in silence.
+func (e *Engine) noteRetentionHold(backupID, nodeID, target, reason string) {
+	noted := reason + string(holdTimeSeparator) + strconv.FormatInt(time.Now().Unix(), 10)
+	if err := e.Store.SetSetting(RetentionHoldKey(nodeID, target), noted); err != nil {
+		e.logf(backupID, "ERR", "The retention hold for %s could not be noted in settings (%v). Its flagged backup still holds retention until you review it and clear the hold on the container page", target, err)
+	}
+	e.logf(backupID, "WARN", "Retention for %s is ON HOLD after a possible mass-change event — review its backups, then clear the hold on the container page", target)
 }
 
 // tripwireEnabled reports whether mass-change detection is on (F69, default on).
@@ -310,9 +348,12 @@ func applyRetentionOverride(cfg RetentionConfig, ov store.PolicyOverride) Retent
 // own override (PLAN §4.13). A node whose cluster and self both lack an override
 // inherits the global, exactly as before clusters existed.
 func EffectiveRetention(st *store.Store, nodeID string) (RetentionConfig, bool) {
-	cfg := RetentionFromSettings(st.GetSetting)
 	ap, _ := st.GetSetting("retention.autoprune", "false")
-	autoprune := ap == "true"
+	return nodeRetentionOver(st, RetentionFromSettings(st.GetSetting), ap == "true", nodeID)
+}
+
+// nodeRetentionOver applies a node's cluster and own overrides to a global policy.
+func nodeRetentionOver(st *store.Store, cfg RetentionConfig, autoprune bool, nodeID string) (RetentionConfig, bool) {
 	if scope := st.NodeClusterScope(nodeID); scope != "" {
 		if ov, ok := st.GetPolicyOverride(scope); ok && ov.OverrideRetention {
 			cfg = applyRetentionOverride(cfg, ov)
@@ -333,6 +374,21 @@ func EffectiveRetention(st *store.Store, nodeID string) (RetentionConfig, bool) 
 // (PLAN §4.2 granular control).
 func EffectiveRetentionFor(st *store.Store, nodeID, target string) (RetentionConfig, bool) {
 	cfg, autoprune := EffectiveRetention(st, nodeID) // global, then cluster, then node
+	return containerRetentionOver(st, cfg, autoprune, nodeID, target)
+}
+
+// ProposedRetentionFor is EffectiveRetentionFor with global standing in for the
+// saved global policy: what a container would keep if that policy were saved,
+// under the same cluster, node and container overrides (FIX-087). It reads
+// everything and writes nothing, so a preview of a draft cannot change what the
+// next sweep prunes.
+func ProposedRetentionFor(st *store.Store, global RetentionConfig, nodeID, target string) RetentionConfig {
+	cfg, autoprune := nodeRetentionOver(st, global, false, nodeID)
+	cfg, _ = containerRetentionOver(st, cfg, autoprune, nodeID, target)
+	return cfg
+}
+
+func containerRetentionOver(st *store.Store, cfg RetentionConfig, autoprune bool, nodeID, target string) (RetentionConfig, bool) {
 	if target != "" {
 		if ov, ok := st.GetPolicyOverride(store.ContainerScope(nodeID, target)); ok && ov.OverrideRetention {
 			cfg = applyRetentionOverride(cfg, ov)
@@ -354,6 +410,8 @@ const (
 	RetainedChain        = "chain"
 	RetainedImmutable    = "immutable"
 	RetainedUnreadable   = "unreadable"
+	// RetainedPinned: pinned after the list this plan started from was read.
+	RetainedPinned = "pinned"
 )
 
 var retainedExplanation = map[string]string{
@@ -363,6 +421,7 @@ var retainedExplanation = map[string]string{
 	RetainedChain:        "a newer incremental backup depends on it",
 	RetainedImmutable:    "immutable copy still WORM-locked",
 	RetainedUnreadable:   "its catalog row could not be read",
+	RetainedPinned:       "it is pinned",
 }
 
 // RetentionPlan is what retention will do to one target. The preview shows it and
@@ -441,6 +500,8 @@ func (e *Engine) PlanRetention(nodeID, target string, list []*store.Backup, cfg 
 		switch {
 		case gerr != nil:
 			retain(cand.ID, RetainedUnreadable)
+		case full.Pinned:
+			retain(cand.ID, RetainedPinned)
 		case e.hasLiveImmutable(full):
 			retain(cand.ID, RetainedImmutable)
 		default:
@@ -541,6 +602,24 @@ func (e *Engine) PruneAll(ctx context.Context) (pruned int, freed int64) {
 	return e.pruneNewest(ctx, retentionSweepLimit)
 }
 
+// AnyRetentionRule reports whether a sweep has a rule to apply to any target it
+// would read. It asks the sweep's own question, with the sweep's own list and
+// the sweep's own per-target resolver (container, then node, then cluster, then
+// global), so "is there anything to prune by" cannot come out differently from
+// what PruneAll then does: a rule set on one container alone counts.
+func (e *Engine) AnyRetentionRule() (bool, error) {
+	all, err := e.Store.ListBackupSummaries("", retentionSweepLimit)
+	if err != nil {
+		return false, err
+	}
+	for key := range successfulByTarget(all) {
+		if cfg, _ := EffectiveRetentionFor(e.Store, key[0], key[1]); cfg.Active() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // pruneNewest is PruneAll over the newest limit backups of the catalog.
 func (e *Engine) pruneNewest(ctx context.Context, limit int) (pruned int, freed int64) {
 	// Slim projection (perf Fix 7): grouping + GFS selection read only scalars
@@ -585,7 +664,11 @@ func (e *Engine) pruneTarget(ctx context.Context, nodeID, target string, list []
 	}
 	for _, old := range plan.Prune {
 		e.logf(old.ID, "INFO", "Retention: pruning old backup of %s (GFS policy)", target)
-		deletion, derr := e.DeleteBackup(ctx, old)
+		deletion, derr := e.pruneBackup(ctx, old)
+		if errors.Is(derr, store.ErrNotFound) {
+			e.logf(old.ID, "INFO", "Retention: this backup of %s was already deleted", target)
+			continue
+		}
 		if deleteDeferred(derr) {
 			e.logf(old.ID, "INFO", "Retention: this backup of %s is not pruned yet, and is tried again on the next sweep: %v", target, derr)
 			continue

@@ -10,7 +10,8 @@ import {
   Search, Loader2, CornerDownLeft, Server, Box, HardDrive, Play,
   LayoutDashboard, CloudUpload, Terminal, ScrollText, Settings as Cog, FileText,
 } from "lucide-react";
-import { api, Container, Destination, Node } from "../api";
+import { api } from "../api";
+import { freshPaletteIndex, readPaletteIndex, unreadNotice, type PaletteIndex } from "../lib/paletteIndex";
 
 // --- fuzzy scoring (subsequence match with word-boundary / prefix bonuses) ---
 function fuzzyScore(query: string, text: string): number {
@@ -57,26 +58,8 @@ interface Cmd {
 const GROUP_ORDER: Group[] = ["Actions", "Pages", "Servers", "Containers", "Destinations"];
 const MAX_RESULTS = 60;
 
-// Raw index cache (already-authorized GET data), refreshed at most every 10s so
-// reopening the palette is instant without going stale.
-interface RawIndex { at: number; nodes: Node[]; containers: { c: Container; nodeId: string; nodeName: string }[]; destinations: Destination[] }
-let rawCache: RawIndex | null = null;
-
-async function buildRawIndex(): Promise<RawIndex> {
-  if (rawCache && Date.now() - rawCache.at < 10000) return rawCache;
-  const nodes = await api.nodes().catch(() => [] as Node[]);
-  const perNode = await Promise.all(
-    nodes.map((n) =>
-      api.containersPage(n.id, { page_size: 500 })
-        .then((p) => ({ n, cs: p.containers }))
-        .catch(() => ({ n, cs: [] as Container[] })), // a down node must not break the palette
-    ),
-  );
-  const containers = perNode.flatMap(({ n, cs }) => cs.map((c) => ({ c, nodeId: n.id, nodeName: n.name })));
-  const destinations = await api.destinations().catch(() => [] as Destination[]);
-  rawCache = { at: Date.now(), nodes, containers, destinations };
-  return rawCache;
-}
+const DESTINATIONS_TAB = "/settings?tab=destinations";
+const SERVERS_PAGE = "/servers";
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -84,7 +67,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
   const navigate = useNavigate();
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
-  const [raw, setRaw] = useState<RawIndex | null>(rawCache);
+  const [raw, setRaw] = useState<PaletteIndex | null>(freshPaletteIndex);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -96,8 +79,8 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
     setSel(0);
     inputRef.current?.focus();
     let alive = true;
-    if (!rawCache || Date.now() - rawCache.at >= 10000) setLoading(true);
-    buildRawIndex().then((r) => { if (alive) { setRaw(r); setLoading(false); } });
+    if (!freshPaletteIndex()) setLoading(true);
+    readPaletteIndex().then((r) => { if (alive) { setRaw(r); setLoading(false); } });
     return () => { alive = false; };
   }, [open]);
 
@@ -146,7 +129,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
         cmds.push({
           id: "dest:" + d.id, group: "Destinations", title: d.name,
           subtitle: `${d.type} destination`, keywords: "destination offsite storage " + d.type,
-          icon: <HardDrive size={16} />, run: () => go("/settings"),
+          icon: <HardDrive size={16} />, run: () => go(DESTINATIONS_TAB),
         });
       }
     }
@@ -176,6 +159,8 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
   }, [sel, results]);
 
   if (!open) return null;
+
+  const notice = raw ? unreadNotice(raw) : "";
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown" || (e.ctrlKey && (e.key === "j" || e.key === "n"))) {
@@ -211,6 +196,12 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
           {loading && <Loader2 size={15} className="shrink-0 animate-spin text-on-surface-variant" />}
         </div>
 
+        {notice && (
+          <div role="status" className="border-b border-outline-variant/60 bg-warning/10 px-4 py-2 text-xs text-warning">
+            {notice}{" "}
+            <button onClick={() => go(SERVERS_PAGE)} className="underline hover:text-on-surface">Open Servers</button>
+          </div>
+        )}
         <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto py-1.5">
           {results.length === 0 ? (
             <div className="px-4 py-8 text-center text-sm text-on-surface-variant">

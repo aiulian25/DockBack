@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capacityTone } from "./capacityTone";
+import { capacityBlocks, capacityTone } from "./capacityTone";
 
 const GB = 1024 ** 3;
 
@@ -22,5 +22,26 @@ describe("capacityTone", () => {
   it("treats exactly twice the margin as comfortable", () => {
     expect(capacityTone({ refuse: false, after_bytes: 20 * GB, margin_bytes: 10 * GB })).toBe("primary");
     expect(capacityTone({ refuse: false, after_bytes: 20 * GB - 1, margin_bytes: 10 * GB })).toBe("warning");
+  });
+});
+
+describe("capacityBlocks", () => {
+  it("stops the restore when the plan refuses it", () => {
+    // The audit's case: 6 GB to write, 3 GB free.
+    expect(capacityBlocks({ refuse: true })).toBe(true);
+  });
+
+  it("lets a tight fit through with its warning", () => {
+    expect(capacityBlocks({ refuse: false })).toBe(false);
+  });
+
+  it("does not block when the space could not be measured", () => {
+    expect(capacityBlocks(undefined)).toBe(false);
+    expect(capacityBlocks(null)).toBe(false);
+  });
+
+  it("follows the revised plan, not the one before it", () => {
+    const plans = [{ capacity: { refuse: true } }, { capacity: { refuse: false } }, { capacity: undefined }];
+    expect(plans.map((plan) => capacityBlocks(plan.capacity))).toEqual([true, false, false]);
   });
 });

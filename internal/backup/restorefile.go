@@ -3,6 +3,7 @@ package backup
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -104,6 +105,10 @@ func (e *Engine) RestoreOneFile(ctx context.Context, b *store.Backup, source, na
 	// generation that touched it — the same newest→oldest walk ExtractOne does, so
 	// browse, download and write-back always agree on which bytes are "the file".
 	if man.Incremental && man.Parent != "" {
+		// Before anything in the target is set aside or written.
+		if held, herr := e.generationHoldsFile(ctx, b, man, source, want); herr != nil || !held {
+			return errors.Join(herr, entryNotHeld(held))
+		}
 		chain, cerr := e.resolveRestoreChain(b, man)
 		if cerr != nil {
 			return cerr

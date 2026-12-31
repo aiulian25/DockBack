@@ -193,8 +193,15 @@ type holdObservation struct {
 // so it is pure. It releases only what the row proves: an operator's stopped
 // container stays stopped.
 //
-//   - A pause leaves nothing to compare, but the row says the container was running
-//     unpaused a moment before, so a paused one is this operation's.
+//   - A pause is this operation's only in the run of the container it was made in.
+//     A pause does not survive a restart, so a container that has started again
+//     since and is paused now was paused by somebody else, for a reason of their
+//     own: it stays paused and the row has nothing left to undo. When either
+//     start time is missing the run cannot be told apart, and the pause is
+//     reported and left alone. What remains undecidable is a second pause in the
+//     same run: ours was released by other means and somebody paused it again
+//     before this row was settled. Nothing the daemon reports distinguishes the
+//     two, so that one is still released.
 //   - A stop is this operation's if the container has not run since. An acquired
 //     stop proves it by the start time alone. An intent does not prove the stop
 //     happened, so the exit must also fall where this stop would have.
@@ -207,10 +214,7 @@ func decideHoldRecovery(row store.WorkloadHold, seen holdObservation) holdAction
 		return holdClear
 	}
 	if row.Kind == holdKindPause {
-		if seen.paused {
-			return holdRelease
-		}
-		return holdClear
+		return decidePauseRecovery(row, seen)
 	}
 	if seen.running || seen.startedAt != row.PriorStartedAt {
 		return holdClear
@@ -223,6 +227,20 @@ func decideHoldRecovery(row store.WorkloadHold, seen holdObservation) holdAction
 		return holdRelease
 	}
 	return holdReport
+}
+
+// decidePauseRecovery is decideHoldRecovery for a pause.
+func decidePauseRecovery(row store.WorkloadHold, seen holdObservation) holdAction {
+	if !seen.paused {
+		return holdClear
+	}
+	if row.PriorStartedAt == "" || seen.startedAt == "" {
+		return holdReport
+	}
+	if seen.startedAt != row.PriorStartedAt {
+		return holdClear
+	}
+	return holdRelease
 }
 
 // holdSettlement is what one attempt at settling a row came to.
@@ -509,18 +527,28 @@ func (e *Engine) reconcileHold(ctx context.Context, cli *client.Client, row stor
 	case holdRelease:
 		return e.releaseOrphanedHold(ctx, cli, row)
 	case holdReport:
-		return e.stopThatCannotBeProved(row)
+		return e.holdThatCannotBeProved(row)
 	}
 	return settledHold()
 }
 
-func (e *Engine) stopThatCannotBeProved(row store.WorkloadHold) holdSettlement {
-	if !row.NeedsOperator {
-		e.logf("", "WARN", "%s is stopped and DockBack cannot prove that it did this, so it has been left stopped — start it if it should be running", row.Name)
-		e.notify(notify.KindRestoreFailed, "Container left stopped: "+row.Name,
-			fmt.Sprintf("DockBack stopped unexpectedly while about to stop %s for a backup. It is stopped now, but that may not have been DockBack, so it was left alone. Start it if it should be running.", row.Name))
+// heldAs is how a held container is described to the operator, and what they do
+// to let it go, by the kind of hold.
+func heldAs(kind string) (state, verb, undo string) {
+	if kind == holdKindPause {
+		return "paused", "pause", "Unpause"
 	}
-	return waitsForOperator("it is stopped, and DockBack cannot prove that it did this, so it was left stopped. Start it if it should be running, then dismiss this.")
+	return "stopped", "stop", "Start"
+}
+
+func (e *Engine) holdThatCannotBeProved(row store.WorkloadHold) holdSettlement {
+	state, verb, undo := heldAs(row.Kind)
+	if !row.NeedsOperator {
+		e.logf("", "WARN", "%s is %s and DockBack cannot prove that it did this, so it has been left %s — %s it if it should be running", row.Name, state, state, strings.ToLower(undo))
+		e.notify(notify.KindRestoreFailed, "Container left "+state+": "+row.Name,
+			fmt.Sprintf("DockBack stopped unexpectedly while about to %s %s for a backup. It is %s now, but that may not have been DockBack, so it was left alone. %s it if it should be running.", verb, row.Name, state, undo))
+	}
+	return waitsForOperator(fmt.Sprintf("it is %s, and DockBack cannot prove that it did this, so it was left %s. %s it if it should be running, then dismiss this.", state, state, undo))
 }
 
 func (e *Engine) releaseOrphanedHold(ctx context.Context, cli *client.Client, row store.WorkloadHold) holdSettlement {

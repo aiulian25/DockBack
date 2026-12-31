@@ -349,7 +349,7 @@ func TestABackupSaysWhatItsSelectionNamesAndItNoLongerHolds(t *testing.T) {
 	asked := Options{NodeID: nodeOfTheAgent, IncludeMounts: everyMount, SelectionEphemeral: true}
 	for name, opts := range map[string]Options{"the saved selection": saved, "a selection the backup was asked for": asked} {
 		said = nil
-		destinations, _, _ := engine.selectMounts(context.Background(), nil, agent, opts, backupOfTheAgent, "")
+		destinations, _, _ := engine.selectMounts(context.Background(), nil, agent, opts, backupOfTheAgent, dumpedData{})
 		if want := []string{whereTheAgentsDataLies, whereTheInnerOneLies}; !slices.Equal(destinations, want) {
 			t.Errorf("%s: the backup holds %v, want %v", name, destinations, want)
 		}

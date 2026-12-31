@@ -149,6 +149,10 @@ func TestPurgeNodePagesLargeCatalog(t *testing.T) {
 	// Another node's backup must be left completely untouched.
 	_ = st.CreateBackup(&store.Backup{ID: "keep", NodeID: "n2", TargetName: "app", Status: "success", CreatedAt: 1})
 
+	// The sweep removes only nodes that were forgotten.
+	if err := s.store.SoftDeleteNode("n1"); err != nil {
+		t.Fatal(err)
+	}
 	s.purgeNode("n1") // must terminate (not hang) and remove everything for n1
 
 	if left, _ := st.ListBackups("n1", 100000); len(left) != 0 {

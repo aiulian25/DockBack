@@ -88,7 +88,7 @@ DockBack takes the snapshot itself, with the SQLite engine it carries for its ow
 
 - The node's socket-proxy (or transport) must allow **`EXEC`** and **`POST`** so the dump command can run. See *Connecting Servers → A remote Linux server* and *Security & Operations → Socket-proxy permissions*.
 - The container must actually be a database (DockBack decides based on the image/env). If a database isn't detected, it's backed up as a normal app (files), which may not be consistent for that engine — open an issue/define a hook if you need dump behavior for an unusual image.
-- **Verification** spins up a short-lived throwaway copy of the engine to test-restore the dump. On slow hardware (e.g. a NAS), a fresh database can take a few minutes to become ready; DockBack waits up to **5 minutes** by default. If you see *"throwaway db not ready"* on a very slow or heavily loaded host, raise the limit under **Settings → Performance & tuning → Database ready timeout** (applies immediately, no restart) — or set the `DOCKBACK_DB_READY_TIMEOUT` (seconds) environment default.
+- **Deep verification** (off by default; *Settings → Encryption*) spins up a short-lived throwaway copy of the engine to test-restore the dump. Ordinary verification reads the archive and the dump's header back and does not import it. On slow hardware (e.g. a NAS), a fresh database can take a few minutes to become ready; DockBack waits up to **5 minutes** by default. If you see *"throwaway db not ready"* on a very slow or heavily loaded host, raise the limit under **Settings → Performance & tuning → Database ready timeout** (applies immediately, no restart) — or set the `DOCKBACK_DB_READY_TIMEOUT` (seconds) environment default.
 
 ## Critical data (low-RPO protection)
 
@@ -125,7 +125,7 @@ This matters because of a real failure. A Postgres dump that was genuinely compl
 
 The contract closes that in three places:
 
-**At capture.** A Postgres dump that starts but never reaches its completion marker is **not stored**. The backup fails immediately, while the source database is still there, with a message naming what was captured. Storing a dump that cannot restore is worse than failing loudly.
+**At capture.** A Postgres dump that starts but never reaches its completion marker is **not stored**. The backup fails immediately, while the source database is still there, with a message naming what was captured. Storing a dump that cannot restore is worse than failing loudly. A dump can hold several databases, each with its own marker, and each one has to reach it: one finished database does not vouch for the next. When you selected specific databases, the dump must also hold a finished section for every one of them, so a dump that stops cleanly between two databases is refused too.
 
 **In storage.** Routine verification re-hashes each stored dump and compares it with the checksum recorded at capture, as a `db-dump-integrity` check. Bit-rot, a truncated upload, or a tampered copy is caught by a scrub rather than at the moment you need to restore.
 

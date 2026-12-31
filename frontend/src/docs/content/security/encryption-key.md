@@ -52,7 +52,7 @@ You can rotate the master key from **Settings → Encryption → Rotate encrypti
 The flow is deliberately guarded:
 
 1. Enter the **current** key, a **new** 64-hex key (generate one in the dialog, or paste your own), and your **account password** to re-authenticate (with 2FA enabled, the dialog also asks for your **two-factor code**).
-2. Tick the confirmation that you've **saved the new key** offline.
+2. Tick the confirmation that you've **saved the new key** offline. The tick belongs to the key in the field at that moment: edit the key or generate another and the box clears, so you confirm the key that will actually be used.
 3. DockBack re-wraps and re-seals in place, then switches the running process to the new key. It reports how many backups were re-wrapped, skipped, or failed.
 4. It finishes by taking **one fresh app-backup on the new key automatically**, so the control-plane is immediately recoverable under the new key even if every earlier app-backup predates envelope encryption. The dialog shows its filename; if that step ever fails it becomes a follow-up warning, not a rotation failure.
 
@@ -65,5 +65,15 @@ Two things rotation intentionally does **not** touch:
 - **A backup wrapped by a different (third) key** — e.g. one from another deployment — is **skipped and left untouched**, not corrupted. It still needs its own key.
 - **App-backups everywhere follow the rotation**: local app-backups are re-wrapped in place, and copies on **external app-backup destinations** are downloaded, re-wrapped, and re-uploaded — so every restorable app-backup opens with the **current** key and the old key can truly be retired. App-backup **destination credentials** are re-sealed too. An app-backup that turns out to be sealed under an *unrelated* key is reported as **failed** in the summary — never silently skipped — so you know before discarding the old key.
 - The only remaining old-key case: **very old (pre-upgrade) app-backups** taken before envelope encryption existed — they were sealed whole, with no small wrapped key to re-wrap, and are reported as *skipped (pre-envelope)*. Keep the old key only if you need to restore one of those; rotation already took a **fresh app-backup on the new key** (step 4 above).
+
+### What is inside an app-backup moves too
+
+An app-backup is a copy of DockBack's catalog, and the catalog holds credentials sealed with the master key: node connections, destinations, notification settings, saved Redis passwords, your two-factor secret. Re-wrapping the app-backup only changes the key that opens the file. The credentials in the copy inside would stay on the old key, and an older app-backup would then restore as a database that opens, with destinations nobody can use.
+
+So rotation also carries those credentials onto the new key **inside each app-backup it re-wraps**, local and on external destinations. It does this on a private copy, with the same steps it uses on the live catalog, and replaces the app-backup only after the new one has been written and proven to restore. The summary reports how many were carried.
+
+- **Rotated more than once:** each rotation carries them again, so an app-backup from two rotations ago opens and works with today's key.
+- **Rotated by an earlier version of DockBack:** those app-backups had only their envelope moved. The credentials inside are still on the key from before that rotation, which a later rotation is not given, so it cannot carry them. The rotation **names each such file** in its warnings. They still restore; after a restore you would re-enter the credentials, or use the key from that time. Once the fresh app-backup this rotation makes is safely stored, the simplest thing is to delete them.
+- **The app-backup drill checks this too.** It no longer passes on a file that merely decrypts and opens: the credentials saved in it have to open with the key in use, and a drill that finds some that do not says which.
 
 A backup whose master-key fingerprint no longer matches the current key is flagged **Key mismatch** in the Backups list — set the matching key (from your offline copy) to restore it, or re-run a rotation from that key.

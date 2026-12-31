@@ -35,6 +35,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import re
@@ -528,6 +529,33 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def verified_checksum(archive_path, manifest):
+    """Return the archive's SHA-256 once it equals the one its manifest records;
+    stop with the reason when the manifest records none, the file cannot be read
+    or the two differ."""
+    name = os.path.basename(archive_path)
+    want = manifest.get("cipher_sha256", "")
+    if not want:
+        die("manifest has no cipher_sha256 to verify against: %s" % name)
+    try:
+        got = sha256_file(archive_path)
+    except OSError as err:
+        die("could not read %s to verify it: %s" % (name, err))
+    if not hmac.compare_digest(got, want):
+        die("checksum MISMATCH — %s does not match its manifest.\n"
+            "  expected %s\n  got      %s" % (name, want, got))
+    return got
+
+
+def verify_chain(chain):
+    """--verify for a chain: every generation's archive is checked against its own
+    manifest before anything is written, so a damaged link costs no output."""
+    print("Verifying %d archive checksum(s) (SHA-256 of the ciphertext)…" % len(chain))
+    for node in chain:
+        got = verified_checksum(node["dback"], node["man"])
+        print("  OK: %s  %s" % (got, os.path.basename(node["dback"])))
+
+
 def print_summary(manifest, enveloped):
     if not manifest:
         print("Manifest: (none supplied — pass --manifest for a full summary)")
@@ -635,6 +663,24 @@ def sniff_compression(path):
     return None
 
 
+ZSTANDARD_MODULE = "zstandard"
+# compression.zstd is the standard library's from Python 3.14, and pyzstd is the
+# package it came from: both open a compressed file as a stream.
+ZSTD_MODULES = (ZSTANDARD_MODULE, "compression.zstd", "pyzstd")
+COPY_CHUNK = 1 << 20
+
+
+def _zstd_copy(modname, mod, src, dst):
+    """Decompress src to dst a piece at a time, so an archive larger than this
+    machine's memory can still be recovered."""
+    if modname == ZSTANDARD_MODULE:
+        with open(src, "rb") as r, open(dst, "wb") as w:
+            mod.ZstdDecompressor().copy_stream(r, w)
+        return
+    with mod.open(src, "rb") as r, open(dst, "wb") as w:
+        shutil.copyfileobj(r, w, length=COPY_CHUNK)
+
+
 def decompress(algo, src, dst):
     """Decompress src (a compressed tar) to dst (a plain tar). Returns True on
     success; False means the caller should keep the compressed file and print the
@@ -651,16 +697,12 @@ def decompress(algo, src, dst):
             shutil.copyfileobj(r, w, length=1 << 20)
         return True
     # zstd (the default). Try a Python module, then the `zstd` CLI.
-    for modname in ("zstandard", "pyzstd"):
+    for modname in ZSTD_MODULES:
         try:
-            mod = __import__(modname)
+            mod = importlib.import_module(modname)
         except Exception:
             continue
-        with open(src, "rb") as r, open(dst, "wb") as w:
-            if modname == "zstandard":
-                mod.ZstdDecompressor().copy_stream(r, w)
-            else:
-                w.write(mod.decompress(r.read()))
+        _zstd_copy(modname, mod, src, dst)
         return True
     if shutil.which("zstd"):
         # Absolute, so a path taken from an archive's name that starts with "-"
@@ -781,6 +823,7 @@ DELTA_MEMBER = "volumes-delta.tar"
 EXTRACT_STEP = "     tar -xOf %s %s | tar --numeric-owner -xpf - -C RESTORE_DIR"
 NOTHING_TO_EXTRACT_STEP = "     # no file changed since the generation before: there is nothing to extract"
 ORDER_FILE = "APPLY_ORDER.txt"
+STAGING_MARK = ".part-"
 # A delete list holds one path after another, each ended by a NUL byte, so that
 # a name with a line break in it stays one path. DockBack's own restore hands
 # its list to xargs the same way.
@@ -931,9 +974,47 @@ def apply_chain(args, master, private_key=None):
     chain.reverse()  # oldest (full) -> newest
     if not chain or chain[0]["man"].get("incremental"):
         die("backup chain has no full baseline")
-
     out_dir = args.out or (args.infile + ".chain")
-    os.makedirs(out_dir, exist_ok=True)
+    _refuse_used_output(out_dir)
+    if args.verify:
+        verify_chain(chain)
+
+    # Everything is written to a folder of its own beside the output and moved
+    # into place in one step, so the output is either the whole chain or absent.
+    staging = "%s%s%d" % (os.path.abspath(out_dir), STAGING_MARK, os.getpid())
+    os.makedirs(os.path.dirname(staging), exist_ok=True)
+    os.mkdir(staging)
+    try:
+        _write_chain(chain, staging, master, private_key)
+        if os.path.isdir(out_dir):
+            os.rmdir(out_dir)
+        os.rename(staging, out_dir)
+    except BaseException as failure:
+        shutil.rmtree(staging, ignore_errors=True)
+        if isinstance(failure, (OSError, subprocess.CalledProcessError)):
+            die("could not write the chain: %s\n  Nothing was left in %s." % (failure, out_dir))
+        raise
+    print("\nRecovered %d generation(s) into: %s" % (len(chain), out_dir))
+    print("Follow: %s" % os.path.join(out_dir, ORDER_FILE))
+
+
+def _refuse_used_output(out_dir):
+    """Stop before anything is read or written when the output folder is in use:
+    writing into a folder that holds an earlier result could leave a mix of the
+    two if this run failed partway."""
+    if not os.path.lexists(out_dir):
+        return
+    if not os.path.isdir(out_dir):
+        die("--out for --apply-chain is a folder, and this is not one: %s" % out_dir)
+    if os.listdir(out_dir):
+        die("the output folder already holds files: %s\n"
+            "  A chain is written to a new or empty folder, so that an earlier result is\n"
+            "  never mixed with a later one. Nothing was changed. Name another folder with\n"
+            "  --out, or move this one away and run this again." % out_dir)
+
+
+def _write_chain(chain, out_dir, master, private_key):
+    """Write every generation's tar, its delete list and the order into out_dir."""
     order_lines = [
         "DockBack incremental restore — from this folder, mkdir RESTORE_DIR and run these IN THIS ORDER.",
         "Run as root, so that owners come back too.",
@@ -954,8 +1035,6 @@ def apply_chain(args, master, private_key=None):
         order_lines.append("")
     with open(os.path.join(out_dir, ORDER_FILE), "w") as of:
         of.write("\n".join(order_lines))
-    print("\nRecovered %d generation(s) into: %s" % (len(chain), out_dir))
-    print("Follow: %s" % os.path.join(out_dir, ORDER_FILE))
 
 
 def main():
@@ -976,7 +1055,8 @@ def main():
     ap.add_argument("--manifest", metavar="FILE",
                     help="the .manifest.json sidecar (auto-detected next to --in if omitted)")
     ap.add_argument("--verify", action="store_true",
-                    help="check the archive's SHA-256 against the manifest before decrypting")
+                    help="check the archive's SHA-256 against the manifest before decrypting; "
+                         "with --apply-chain, every generation of the chain before any is written")
     ap.add_argument("--apply-chain", metavar="DIR",
                     help="for an incremental backup: resolve the parent chain from the "
                          ".dback files in DIR and emit ordered tars + APPLY_ORDER.txt "
@@ -1015,6 +1095,17 @@ def main():
         die("this backup's manifest sidecar is sealed with the master key — pass "
             "--key as well as --private-key")
     manifest = load_manifest(manifest_path, key) if manifest_path else None
+    if manifest is None:
+        # Said before decrypting, because the failure that follows is an
+        # authentication error that reads as a wrong key or a damaged file.
+        print("note: no manifest was found beside this archive (%s%s or %s%s), and none "
+              "was given with --manifest.\n"
+              "  A backup made by a current DockBack keeps its own key in that manifest and "
+              "cannot be opened without it:\n"
+              "  copy the manifest from the same folder of the destination and run this again.\n"
+              "  Carrying on as for a backup from before per-backup keys existed, which needs none."
+              % (os.path.basename(args.infile), MANIFEST_SUFFIX,
+                 os.path.basename(args.infile), SEALED_MANIFEST_SUFFIX), file=sys.stderr)
     if args.manifest and not os.path.exists(args.manifest):
         die("manifest not found: %s" % args.manifest)
 
@@ -1028,15 +1119,8 @@ def main():
         if not manifest:
             die("--verify needs the manifest (pass --manifest or place the "
                 "'<archive>.manifest.json' sidecar next to the archive)")
-        want = manifest.get("cipher_sha256", "")
-        if not want:
-            die("manifest has no cipher_sha256 to verify against")
         print("Verifying archive checksum (SHA-256 of the ciphertext)…")
-        got = sha256_file(args.infile)
-        if not hmac.compare_digest(got, want):
-            die("checksum MISMATCH — the archive does not match its manifest.\n"
-                "  expected %s\n  got      %s" % (want, got))
-        print("  OK: %s" % got)
+        print("  OK: %s" % verified_checksum(args.infile, manifest))
 
     arch_key, enveloped = resolve_archive_key(key, manifest, priv)
     print_summary(manifest, enveloped)

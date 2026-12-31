@@ -119,20 +119,15 @@ func (s *Server) handleKeyRotate(w http.ResponseWriter, r *http.Request) {
 	ar := s.engine.RewrapAppBackups(ctx, s.appBackupDir(), oldKey, newKey)
 
 	// 2) Re-seal the other master-key-sealed secrets old -> new (explicit keys).
-	nodesR, nodesF := s.resealNodeSecrets(oldKey, newKey)
-	destsR, destsF := s.resealDestinations(oldKey, newKey)
-	// F72: app-backup destinations live in their own table and were previously
-	// missed — without this, pushing/restoring app backups on an external
-	// destination breaks after rotation (credentials still old-key-sealed).
-	appDestsR, appDestsF := s.resealAppDestinations(oldKey, newKey)
-	notifyErr := s.resealNotifyConfig(oldKey, newKey)
-	// F205: the per-container Redis passwords are sealed under the master key
-	// too, and a rotation that skipped them would fail SILENTLY — the password
-	// would stop opening, the dump would fall back to a raw file capture, and the
-	// only symptom would be backups quietly grading lower again. Which is exactly
-	// the loop that setting exists to close.
-	redisR, redisF := s.resealRedisAuth(oldKey, newKey)
-	totpR, totpErr := s.resealTOTP(u, oldKey, newKey)
+	live := s.resealCatalog(u, oldKey, newKey)
+	nodesR, nodesF, destsR, destsF := live.nodes, live.nodesFailed, live.dests, live.destsFailed
+	appDestsR, appDestsF, notifyErr := live.appDests, live.appDestsFailed, live.notifyErr
+	redisR, redisF, totpR, totpErr := live.redis, live.redisFailed, live.totp, live.totpErr
+
+	// 2b) FIX-019: and the same secrets inside each stored application backup
+	//     whose envelope step 1b has just moved. Without this an earlier backup
+	//     verifies and restores, and comes back with credentials on the old key.
+	settingsCarried, settingsLeft := s.carryStoredAppBackupSettings(u.ID, oldKey, newKey)
 
 	// 3) Switch the running process onto the new key so everything just re-sealed is
 	//    immediately usable (before DOCKBACK_ENCRYPTION_KEY is updated for restart).
@@ -155,7 +150,7 @@ func (s *Server) handleKeyRotate(w http.ResponseWriter, r *http.Request) {
 	// destinations too (download → re-wrap header → re-upload in place). Runs
 	// after the key switch so the just-re-sealed destination credentials open
 	// with the current key; the archives themselves use the explicit old/new keys.
-	adR, adF := s.rewrapAppDestBackups(ctx, oldKey, newKey)
+	adR, adF := s.rewrapAppDestBackups(ctx, u.ID, oldKey, newKey)
 
 	// 3b) End with one FRESH app-backup on the NEW key (F53). The switch above
 	//     already flipped s.cfg.EncryptionKey, so this snapshot is a v2 envelope
@@ -177,6 +172,9 @@ func (s *Server) handleKeyRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	if ar.Skipped > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d older app-backup(s) predate envelope encryption and stay recoverable only with the old key — keep it archived.", ar.Skipped))
+	}
+	if len(settingsLeft) > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d application backup(s) open with the new key, but the credentials saved inside them (destinations, node connections, notifications) could not be carried onto it and still need the key they were sealed with: %s. Keep the old key archived for those, or delete them once the fresh backup made by this rotation is safely stored.", len(settingsLeft), strings.Join(settingsLeft, ", ")))
 	}
 	if adF > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d remote app-backup(s) on external destinations could not be re-wrapped — push a fresh one with \"Back up to destinations now\", or keep the old key for them.", adF))
@@ -216,7 +214,7 @@ func (s *Server) handleKeyRotate(w http.ResponseWriter, r *http.Request) {
 		"status":                "rotated",
 		"new_fingerprint":       s.engine.MasterKeyFP(),
 		"backups":               map[string]int{"rewrapped": rr.Rewrapped, "skipped": rr.Skipped, "failed": rr.Failed},
-		"app_backups":           map[string]int{"rewrapped": ar.Rewrapped, "skipped": ar.Skipped, "failed": ar.Failed},
+		"app_backups":           map[string]int{"rewrapped": ar.Rewrapped, "skipped": ar.Skipped, "failed": ar.Failed, "settings_carried": settingsCarried, "settings_left": len(settingsLeft)},
 		"remote_app_backups":    map[string]int{"rewrapped": adR, "failed": adF}, // F72: archives on app-backup destinations
 		"nodes_resealed":        nodesR,
 		"destinations_resealed": destsR,

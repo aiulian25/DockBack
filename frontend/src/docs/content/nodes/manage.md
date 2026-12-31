@@ -14,6 +14,8 @@ The **Cluster** field is a picker over your existing clusters; typing a name tha
 
 Removing a node (**Forget node**) disconnects DockBack from that server and **permanently deletes all of its backups**, local and offsite, along with its stored connection credentials. It does not touch the server itself. You have about two minutes to **Undo** before the deletion runs; after that the backups cannot be recovered from DockBack. If you want to keep a node's history, leave the node in place.
 
+Once the Undo window has passed, everything DockBack kept only for that server goes with it: its settings and overrides, its place in schedules, and the standby rehearsals of its own containers. A standby on **another** server that used the removed one as its **fallback** is kept, loses its proof, and raises an alert asking you to choose another fallback server. If part of this cleanup cannot be completed, the server stays in the "forgotten" state and DockBack tries again; it is reported as purged only when all of it is done.
+
 Two things can stand in the way:
 
 - **A container on hold.** A server with a container that is on hold after a suspected mass-change event (see **Ransomware tripwire**) cannot be removed. Review the container and clear its hold first.

@@ -2,6 +2,7 @@
 // Backups (one global schedule + node/container target picker), Encryption, and
 // External Backup Destinations. Nothing hardcoded.
 import { useCallback, useEffect, useMemo, useRef, useState, type ElementType } from "react";
+import { useLocation } from "react-router-dom";
 import {
   KeyRound, HardDrive, History, ShieldAlert, Plus, Trash2, Server, FolderTree,
   Cloud, Database, CalendarClock, ChevronRight, ChevronDown, CloudUpload, Laptop, Lock, Loader2, LogOut,
@@ -13,8 +14,9 @@ import { keptRecoveryPointsNote } from "../lib/retentionReasons";
 import { adoptionNotices } from "../lib/adoptionNotice";
 import { backfillHandled, backfillNeedsSomeone, backfillOutcomes, startedBackfill } from "../lib/backfillStatus";
 import { SCHEDULES_CHANGED_NOTICE_MS, newScheduleDraftId, planScheduleSave, saveSchedules, schedulesChangedNotice } from "../lib/scheduleSave";
+import { confirmedMissing, inventoryFailed, inventoryFrom, latestOnly, missingTargets, targetIs, unconfirmedReason, unresolvedTargets, type NodeInventory } from "../lib/scheduleInventory";
 import ExportPresetsCard from "../components/ExportPresetsCard";
-import { api, AdoptSkip, BackfillStatus, Destination, Policy, Schedule, Node, Container, AppBackup, AppDest, AppBackupSchedule, MigrateLayoutStatus, NamedSchedule, RetentionPreview, ScheduleChangedError, ScheduleTarget, ApiToken, SessionDevice, StepUpError, EgressAudit, fmtBytes, fmtAgo } from "../api";
+import { api, AdoptSkip, BackfillStatus, Destination, Policy, Schedule, Node, Container, AppBackup, AppDest, AppBackupSchedule, MigrateLayoutStatus, NamedSchedule, RetentionCounts, RetentionPreview, ScheduleChangedError, ScheduleTarget, ApiToken, SessionDevice, StepUpError, EgressAudit, fmtBytes, fmtAgo } from "../api";
 import { Button, Card, Input, Label, Select, Modal } from "../components/ui";
 import { useToast } from "../components/Toast";
 import { useStepUp } from "../components/StepUpDialog";
@@ -24,15 +26,23 @@ import KeyRotateModal from "../components/KeyRotateModal";
 import AddDestinationModal from "../components/AddDestinationModal";
 import TwoFactorCard from "../components/TwoFactorCard";
 import PasskeysCard from "../components/PasskeysCard";
+import ReadFailedNotice from "../components/ReadFailedNotice";
+import { useReading } from "../hooks/useReading";
 import NotificationsCard from "../components/NotificationsCard";
 import ClustersCard from "../components/ClustersCard";
 import { SettingsSaveProvider, useRegisterSaver } from "../components/SettingsSave";
+import { draftAfterRefresh, fieldAfterRefresh } from "../lib/settingsDraft";
 import StepUpPrompt from "../components/StepUpPrompt";
 import { usePoll } from "../hooks/usePoll";
 
 // Settings options that a single global Save persists (deferred, not instant).
 const ENC_KEYS = ["manifest.encrypt", "verify.deep", "scrub.interval_days", "drill.interval_days", "drill.scope", "drill.per_cycle"];
 // Performance & tuning knobs, formerly env-only, now settable in-app (F15).
+const POLICY_TTL_KEY = "security.session_ttl_hours";
+const POLICY_IDLE_KEY = "security.session_idle_minutes";
+const POLICY_MIN_PASSWORD_KEY = "security.min_password_len";
+const DEFAULT_SESSION_TTL_HOURS = "12";
+const DEFAULT_SESSION_IDLE_MINUTES = "30";
 const TUNE_KEYS = ["db.ready_timeout_seconds", "schedule.jitter_seconds", "upload.max_mbps", "backup.bind_skip_gib", "scrub.per_cycle", "alert.dest_full_pct", "alert.forecast_days", "backup.sidecar_image", "backup.max_concurrent", "backup.max_concurrent_per_node", "restore.health_timeout_seconds", "restore.test_clone_ttl_hours", "drill.boot_wait_seconds", "critical.rpo_min_seconds", "critical.tick_seconds", "critical.fail_limit", "alert.anomaly_factor", "retention.autosnap_keep", "backup.autotune_compression", "backup.synthetic_full", "tripwire.enabled", "tripwire.min_files", "tripwire.changed_pct", "tripwire.deleted_pct", "index.always", "backup.fail_on_corrupt_db"];
 
 function destIcon(type: string) {
@@ -201,17 +211,32 @@ const SETTINGS_TABS: { id: SettingsTab; label: string; icon: ElementType }[] = [
   { id: "advanced", label: "Advanced", icon: Gauge },
   { id: "general", label: "General", icon: Palette },
 ];
+// The tab a link names with ?tab=, when it names one.
+function tabNamedBy(search: string): SettingsTab | null {
+  const named = new URLSearchParams(search).get("tab");
+  return SETTINGS_TABS.some((t) => t.id === named) ? (named as SettingsTab) : null;
+}
 // Open the tab named by ?tab=, or the Backups tab for the legacy #schedule anchor.
-function settingsInitialTab(): SettingsTab {
-  const q = new URLSearchParams(window.location.search).get("tab");
-  if (q && SETTINGS_TABS.some((t) => t.id === q)) return q as SettingsTab;
-  if (window.location.hash === "#schedule") return "backups";
+function settingsInitialTab(search: string, hash: string): SettingsTab {
+  const named = tabNamedBy(search);
+  if (named) return named;
+  if (hash === "#schedule") return "backups";
   // F223: the recovery wizard's step 1 lands here. The card lives on Advanced,
   // so the anchor has to choose the tab as well as the scroll position — an
   // anchor pointing at something that is not in the DOM is a dead link.
-  if (window.location.hash === "#app-backup") return "advanced";
+  if (hash === "#app-backup") return "advanced";
   return "backups"; // open on a functional tab, not the cosmetic one
 }
+
+const DEVICES_NAME = "the signed-in devices";
+const PRUNE_NEEDS_SAVED_POLICY = "This preview is for the policy on screen, which is not saved. Prune now uses the saved policy: save, preview again, then prune.";
+
+const retentionCountsOf = (policy: Policy): RetentionCounts => ({
+  generations: policy.generations, keep_daily: policy.keep_daily ?? 0, keep_weekly: policy.keep_weekly ?? 0,
+  keep_monthly: policy.keep_monthly ?? 0, keep_yearly: policy.keep_yearly ?? 0,
+});
+
+const readDevices = () => api.listSessions().then((answer) => answer.sessions);
 
 export default function Settings() {
   // The provider hosts the single global Save bar + unsaved-changes navigation
@@ -226,18 +251,25 @@ export default function Settings() {
 function SettingsInner() {
   const toast = useToast();
   const { confirmed, dialog: stepUpDialog } = useStepUp();
-  const [tab, setTab] = useState<SettingsTab>(settingsInitialTab);
+  const { search, hash } = useLocation();
+  const [tab, setTab] = useState<SettingsTab>(() => settingsInitialTab(search, hash));
+  // A link to another tab followed while Settings is already open changes the
+  // address and not the page: the tab was read from the address once, at mount.
+  useEffect(() => {
+    const named = tabNamedBy(search);
+    if (named) setTab(named);
+  }, [search]);
   // Legacy deep link: /settings#schedule lands on the Backups tab and scrolls to the
   // Schedules card (which is only in the DOM while that tab is active).
   useEffect(() => {
-    if (tab === "backups" && window.location.hash === "#schedule") {
+    if (tab === "backups" && hash === "#schedule") {
       document.getElementById("schedule")?.scrollIntoView({ block: "start" });
     }
     // F223: same for the app-backup card, which is only in the DOM on Advanced.
-    if (tab === "advanced" && window.location.hash === "#app-backup") {
+    if (tab === "advanced" && hash === "#app-backup") {
       document.getElementById("app-backup")?.scrollIntoView({ block: "start" });
     }
-  }, [tab]);
+  }, [tab, hash]);
   const [s, setS] = useState<Record<string, string>>({});
   const [sBaseline, setSBaseline] = useState<Record<string, string>>({}); // last-saved encryption opts
   // F39: egress allow-list — self-contained save + host test (not part of the
@@ -360,18 +392,34 @@ function SettingsInner() {
   // Saved with its own button rather than the shared save bar because it is
   // step-up gated: the request may come back asking for the password, and that
   // exchange belongs beside the fields that triggered it.
-  const [polTTL, setPolTTL] = useState("12");
-  const [polIdle, setPolIdle] = useState("30");
+  const [polTTL, setPolTTL] = useState(DEFAULT_SESSION_TTL_HOURS);
+  const [polIdle, setPolIdle] = useState(DEFAULT_SESSION_IDLE_MINUTES);
   const [polMinPw, setPolMinPw] = useState(String(PASSWORD_LEN_FLOOR));
+  const savedSignInPolicy = (saved: Record<string, string>) => ({
+    ttl: saved[POLICY_TTL_KEY] ?? DEFAULT_SESSION_TTL_HOURS,
+    idle: saved[POLICY_IDLE_KEY] ?? DEFAULT_SESSION_IDLE_MINUTES,
+    minPassword: saved[POLICY_MIN_PASSWORD_KEY] ?? String(PASSWORD_LEN_FLOOR),
+  });
+  const showSignInPolicy = (saved: Record<string, string>) => {
+    const shown = savedSignInPolicy(saved);
+    setPolTTL(shown.ttl); setPolIdle(shown.idle); setPolMinPw(shown.minPassword);
+  };
+  // Another section's save moves the baseline too; a policy value typed and not
+  // saved must outlive that.
+  const policyBaselineSeen = useRef(sBaseline);
   useEffect(() => {
-    setPolTTL(sBaseline["security.session_ttl_hours"] ?? "12");
-    setPolIdle(sBaseline["security.session_idle_minutes"] ?? "30");
-    setPolMinPw(sBaseline["security.min_password_len"] ?? String(PASSWORD_LEN_FLOOR));
+    const before = savedSignInPolicy(policyBaselineSeen.current);
+    const now = savedSignInPolicy(sBaseline);
+    policyBaselineSeen.current = sBaseline;
+    setPolTTL((typed) => fieldAfterRefresh(typed, before.ttl, now.ttl));
+    setPolIdle((typed) => fieldAfterRefresh(typed, before.idle, now.idle));
+    setPolMinPw((typed) => fieldAfterRefresh(typed, before.minPassword, now.minPassword));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sBaseline]);
   const polPatch: Record<string, string> = {
-    "security.session_ttl_hours": polTTL,
-    "security.session_idle_minutes": polIdle,
-    "security.min_password_len": polMinPw,
+    [POLICY_TTL_KEY]: polTTL,
+    [POLICY_IDLE_KEY]: polIdle,
+    [POLICY_MIN_PASSWORD_KEY]: polMinPw,
   };
   const polDirty = Object.entries(polPatch).some(([k, v]) => v !== (sBaseline[k] ?? ""));
   const [polBusy, setPolBusy] = useState(false);
@@ -384,11 +432,17 @@ function SettingsInner() {
       // are stripped server-side before validation — never stored as settings.
       if (pw) { patch["__step_up_password"] = pw; patch["__step_up_code"] = code; }
       await api.setSettings(patch);
+      setPolStepUp(null);
       // Re-read rather than assuming: the server clamps, so what was saved may
       // not be what was typed, and the field must show what is enforced.
-      const v = await api.getSettings();
-      setS(v); setSBaseline(v);
-      setPolStepUp(null);
+      const enforced = await api.getSettings().catch(() => null);
+      if (!enforced) {
+        setSBaseline((saved) => ({ ...saved, ...polPatch }));
+        toast.success("Sign-in policy saved. The page could not read it back, so it shows what you typed; the server may have adjusted a value out of range.");
+        return;
+      }
+      showSignInPolicy(enforced);
+      adoptServerSettings(enforced);
       toast.success("Sign-in policy saved");
     } catch (e) {
       if (e instanceof StepUpError) setPolStepUp({ totp: e.totp_required, err: pw ? e.message : "" });
@@ -573,6 +627,10 @@ function SettingsInner() {
   // Stable Discard handlers — revert each section to its last-saved baseline. The
   // two settings-map sections (encryption, tuning) only reset THEIR keys, so
   // discarding one never touches the other's edits.
+  const adoptServerSettings = useCallback((fromServer: Record<string, string>) => {
+    setS((draft) => draftAfterRefresh(draft, sBaseRef.current, fromServer));
+    setSBaseline(fromServer);
+  }, []);
   const resetPolicy = useCallback(() => setPolicy(policyBaseRef.current), []);
   const resetAbSched = useCallback(() => setAbSched(abSchedBaseRef.current), []);
   const resetScheds = useCallback(() => setScheds(schedsBaseRef.current), []);
@@ -590,18 +648,21 @@ function SettingsInner() {
   useRegisterSaver("schedules", schedsDirty, saveScheds, resetScheds);
   useRegisterSaver("tuning", tuningDirty, saveTuning, resetTuning);
 
-  // Dry-run preview of what retention would prune (PLAN §4.6). Persists the
-  // on-screen policy first (via the shared saver) so the preview is accurate.
+  // Dry-run preview of what retention would prune (PLAN §4.6), for the policy on
+  // screen. It saves nothing: a preview that saved the policy made the next
+  // scheduled prune use numbers the operator was only trying out.
+  // A preview answers for the counts it was asked about, so changing one drops it.
+  useEffect(() => { setPreview(null); }, [policy.generations, policy.keep_daily, policy.keep_weekly, policy.keep_monthly, policy.keep_yearly]);
   const previewPrune = async () => {
     setPruning(true);
-    try { await savePolicy(); setPreview(await api.retentionPreview()); }
+    try { setPreview(await api.retentionPreviewOf(retentionCountsOf(policyRef.current))); }
     catch (e) { alert((e as Error).message); }
     finally { setPruning(false); }
   };
   const runPrune = async () => {
     if (!preview || !confirm(`Permanently delete ${preview.total_prune} backup(s) (freeing ${fmtBytes(preview.total_prune_bytes)}) from all their locations? This cannot be undone.`)) return;
     setPruning(true);
-    try { await api.retentionPrune(); setPreview(await api.retentionPreview()); }
+    try { await api.retentionPrune(preview.policy); setPreview(await api.retentionPreview()); }
     catch (e) { alert((e as Error).message); }
     finally { setPruning(false); }
   };
@@ -671,6 +732,7 @@ function SettingsInner() {
       setCurPw(""); setNewPw(""); setConfPw("");
       const extra = r.revoked_other_sessions > 0 ? ` ${r.revoked_other_sessions} other session(s) signed out.` : "";
       setPwMsg({ ok: true, text: "Password changed." + extra });
+      loadDevices();
     } catch (e) { setPwMsg({ ok: false, text: (e as Error).message }); }
     finally { setPwBusy(false); }
   };
@@ -678,11 +740,8 @@ function SettingsInner() {
   // F202: the signed-in devices. Loaded when the security tab is shown rather
   // than on every Settings mount, so opening Settings for an unrelated reason
   // costs nothing.
-  const [devices, setDevices] = useState<SessionDevice[] | null>(null);
+  const { value: devices, failed: devicesFailed, load: loadDevices } = useReading(readDevices);
   const [devBusy, setDevBusy] = useState("");
-  const loadDevices = useCallback(() => {
-    api.listSessions().then((r) => setDevices(r.sessions)).catch(() => setDevices([]));
-  }, []);
   useEffect(() => { if (tab === "security") loadDevices(); }, [tab, loadDevices]);
   const revokeDevice = async (d: SessionDevice) => {
     setDevBusy(d.id); setSoMsg(null);
@@ -1043,7 +1102,8 @@ function SettingsInner() {
                       );
                     })}
                   </div>
-                  <Button variant="danger" className="mt-3" onClick={runPrune} disabled={pruning}>{pruning ? "Pruning…" : `Prune now (delete ${preview.total_prune})`}</Button>
+                  <Button variant="danger" className="mt-3" onClick={runPrune} disabled={pruning || policyDirty}>{pruning ? "Pruning…" : `Prune now (delete ${preview.total_prune})`}</Button>
+                  {policyDirty && <p className="mt-2 text-xs text-on-surface-variant">{PRUNE_NEEDS_SAVED_POLICY}</p>}
                 </>
               )}
             </div>
@@ -1073,11 +1133,11 @@ function SettingsInner() {
             {mig && (
               <p className="mt-1.5 text-xs tnum text-on-surface-variant">
                 {mig.running
-                  ? <>Working — {mig.moved} moved · {mig.skipped_worm} skipped (immutable) · {mig.failed} failed · {mig.remaining} remaining</>
+                  ? <>Working — {mig.moved} moved · {mig.skipped_worm} skipped (immutable){mig.skipped_versioned ? ` · ${mig.skipped_versioned} left in place (version-pinned)` : ""} · {mig.failed} failed · {mig.remaining} remaining</>
                   : mig.remaining > 0
                     ? <>{mig.remaining} backup{mig.remaining === 1 ? "" : "s"} still use the old flat layout.</>
                     : mig.total > 0
-                      ? <>Done — {mig.moved} moved · {mig.skipped_worm} skipped (immutable) · {mig.failed} failed.</>
+                      ? <>Done — {mig.moved} moved · {mig.skipped_worm} skipped (immutable){mig.skipped_versioned ? ` · ${mig.skipped_versioned} left in place (version-pinned)` : ""} · {mig.failed} failed.</>
                       : <>All backups already use the per-stack layout.</>}
               </p>
             )}
@@ -1097,7 +1157,7 @@ function SettingsInner() {
           <div className="mt-4 rounded border border-outline-variant bg-surface-lowest px-3 py-2.5 text-sm">
             <div className="flex flex-wrap gap-2">
               <KeyBackupButton />
-              <KeyRotateButton onRotated={() => api.getSettings().then((v) => { setS(v); setSBaseline(v); }).catch(() => {})} />
+              <KeyRotateButton onRotated={() => api.getSettings().then(adoptServerSettings).catch(() => {})} />
             </div>
             <p className="mt-1.5 text-xs text-on-surface-variant">Lose this key and every backup is permanently unrecoverable. Save it offline. <b>Rotate</b> swaps in a new key and re-wraps existing backups in place — back up the new key first.</p>
           </div>
@@ -1723,6 +1783,7 @@ function SettingsInner() {
           {/* The state line. Two or more sessions is the one worth flagging, and
               it names the fix — signing one out ends that session, changing the
               password ends all of them. */}
+          {devicesFailed && <ReadFailedNotice what={DEVICES_NAME} stale={devices !== null} onRetry={loadDevices} />}
           {devices !== null && (otherDevices > 0 ? (
             <div className="mb-3 flex items-start gap-2.5 rounded border border-warning/40 bg-warning/10 px-3 py-2.5 text-sm text-warning">
               <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -1742,7 +1803,7 @@ function SettingsInner() {
           ))}
 
           {devices === null ? (
-            <div className="flex items-center gap-2 text-sm text-on-surface-variant"><Loader2 size={14} className="animate-spin" /> Loading signed-in devices…</div>
+            !devicesFailed && <div className="flex items-center gap-2 text-sm text-on-surface-variant"><Loader2 size={14} className="animate-spin" /> Loading signed-in devices…</div>
           ) : devices.length === 0 ? (
             <p className="text-sm text-on-surface-variant">No active sessions.</p>
           ) : (
@@ -2294,40 +2355,38 @@ function SettingsInner() {
 // TargetPicker lets the user select whole nodes or specific containers.
 function TargetPicker({ nodes, targets, includeStopped, onChange }: { nodes: Node[]; targets: ScheduleTarget[]; includeStopped?: boolean; onChange: (t: ScheduleTarget[]) => void }) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const [conts, setConts] = useState<Record<string, Container[]>>({});
-  const [loaded, setLoaded] = useState<Record<string, boolean>>({});
+  const [inventories, setInventories] = useState<Record<string, NodeInventory>>({});
+  const requests = useRef(latestOnly()).current;
+  const containersOf = (n: string) => inventories[n]?.containers ?? [];
 
   const isSpecific = (t: ScheduleTarget) => !!(t.container_id || t.container_name);
   const isStack = (t: ScheduleTarget) => !!t.stack;
   const hasWhole = (n: string) => targets.some((t) => t.node_id === n && !isSpecific(t) && !isStack(t));
   // Match a saved target to a live container by NAME (preferred, survives
   // recreation) or legacy ID.
-  const matches = (t: ScheduleTarget, c: Container) =>
-    (t.container_name ? t.container_name === c.name : t.container_id === c.id);
+  const matches = targetIs;
   const hasCont = (n: string, c: Container) => targets.some((t) => t.node_id === n && isSpecific(t) && matches(t, c));
 
-  // Saved specific targets for a node whose container is NOT in the live list —
-  // e.g. the user removed it. Surfaced so it can be cleaned up (PLAN §4.7).
-  const missing = (n: string): ScheduleTarget[] => {
-    if (!loaded[n]) return [];
-    const live = conts[n] || [];
-    const liveStacks = new Set(live.map((c) => c.stack).filter(Boolean));
-    return targets.filter((t) => t.node_id === n && (
-      (isSpecific(t) && !live.some((c) => matches(t, c))) ||
-      (isStack(t) && !liveStacks.has(t.stack!))
-    ));
-  };
+  // Saved targets whose container is not in a list that was read successfully
+  // from a reachable node (FIX-086). A node that could not be asked has no
+  // missing targets, only unresolved ones, and those are never offered for removal.
+  const missing = (n: string) => missingTargets(targets, n, inventories[n]);
 
+  const readInventory = async (n: string): Promise<NodeInventory> => {
+    try { return inventoryFrom(await api.containers(n)); }
+    catch (e) { return inventoryFailed(e); }
+  };
   const fetchConts = async (n: string) => {
-    try { const d = await api.containers(n); setConts((c) => ({ ...c, [n]: d.containers })); }
-    catch { /* leave unloaded */ }
-    finally { setLoaded((l) => ({ ...l, [n]: true })); }
+    const ticket = requests.begin(n);
+    const inventory = await readInventory(n);
+    // An answer overtaken by a newer request for the same node is dropped.
+    if (requests.isNewest(n, ticket)) setInventories((known) => ({ ...known, [n]: inventory }));
   };
   // Auto-load containers for nodes that already have specific targets, so stale
   // (removed-container) targets surface immediately without expanding.
   useEffect(() => {
     nodes.forEach((n) => {
-      if (!loaded[n.id] && targets.some((t) => t.node_id === n.id && (isSpecific(t) || isStack(t)))) fetchConts(n.id);
+      if (!inventories[n.id] && targets.some((t) => t.node_id === n.id && (isSpecific(t) || isStack(t)))) fetchConts(n.id);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes, targets]);
@@ -2342,11 +2401,22 @@ function TargetPicker({ nodes, targets, includeStopped, onChange }: { nodes: Nod
     if (on) t = [...t, { node_id: n, container_id: c.id, container_name: c.name }];
     onChange(t);
   };
-  const removeTarget = (t: ScheduleTarget) => onChange(targets.filter((x) => x !== t));
+  // The node is read again before anything is removed: the list on screen can be
+  // minutes old, and a target is dropped only if it is still absent now.
+  const [confirming, setConfirming] = useState(false);
+  const removeMissing = async (candidates: ScheduleTarget[]) => {
+    setConfirming(true);
+    try {
+      const { confirmed, inventories: fresh } = await confirmedMissing(candidates, targets, readInventory);
+      setInventories((known) => ({ ...known, ...fresh }));
+      const dead = new Set(confirmed);
+      if (dead.size > 0) onChange(targets.filter((t) => !dead.has(t)));
+    } finally { setConfirming(false); }
+  };
 
   // F47: whole-stack targets. Distinct compose projects come from the loaded
   // container list, so no extra fetch is needed.
-  const stacksOf = (n: string) => [...new Set((conts[n] || []).map((c) => c.stack).filter(Boolean))].sort();
+  const stacksOf = (n: string) => [...new Set(containersOf(n).map((c) => c.stack).filter(Boolean))].sort();
   const hasStack = (n: string, stack: string) => targets.some((t) => t.node_id === n && t.stack === stack);
   const stackConsistent = (n: string, stack: string) => !!targets.find((t) => t.node_id === n && t.stack === stack)?.consistent;
   const toggleStack = (n: string, stack: string, on: boolean) => {
@@ -2359,15 +2429,12 @@ function TargetPicker({ nodes, targets, includeStopped, onChange }: { nodes: Nod
 
   const expand = async (n: string) => {
     setOpen((o) => ({ ...o, [n]: !o[n] }));
-    if (!loaded[n]) fetchConts(n);
+    if (!inventories[n]) fetchConts(n);
   };
 
   // All stale targets across every node — for the one-click bulk cleanup (F13).
   const allMissing = nodes.flatMap((n) => missing(n.id));
-  const removeAllMissing = () => {
-    const dead = new Set(allMissing);
-    onChange(targets.filter((t) => !dead.has(t)));
-  };
+  const unresolvedNodes = nodes.filter((n) => unresolvedTargets(targets, n.id, inventories[n.id]).length > 0);
 
   if (nodes.length === 0) return <div className="rounded border border-outline-variant bg-surface-lowest px-3 py-3 text-sm text-on-surface-variant">No nodes connected.</div>;
 
@@ -2377,7 +2444,14 @@ function TargetPicker({ nodes, targets, includeStopped, onChange }: { nodes: Nod
         <div className="flex items-center gap-2 border-b border-outline-variant/40 bg-warning/10 px-3 py-2 text-sm text-warning">
           <AlertTriangle size={14} className="shrink-0" />
           <span>{allMissing.length} scheduled target{allMissing.length === 1 ? "" : "s"} point at containers that no longer exist.</span>
-          <button onClick={removeAllMissing} className="ml-auto rounded border border-warning/40 px-2 py-0.5 text-xs font-medium hover:bg-warning/10">Remove all missing</button>
+          <button onClick={() => removeMissing(allMissing)} disabled={confirming} className="ml-auto rounded border border-warning/40 px-2 py-0.5 text-xs font-medium hover:bg-warning/10 disabled:opacity-50">{confirming ? "Checking…" : "Remove all missing"}</button>
+        </div>
+      )}
+      {unresolvedNodes.length > 0 && (
+        <div className="flex items-center gap-2 border-b border-outline-variant/40 bg-surface px-3 py-2 text-sm text-on-surface-variant">
+          <AlertTriangle size={14} className="shrink-0" />
+          <span>The containers on {unresolvedNodes.map((n) => n.name).join(", ")} could not be confirmed, so the targets there are kept as they are.</span>
+          <button onClick={() => unresolvedNodes.forEach((n) => fetchConts(n.id))} className="ml-auto flex items-center gap-1 rounded border border-outline-variant px-2 py-0.5 text-xs font-medium hover:bg-surface-high"><RefreshCw size={12} /> Retry</button>
         </div>
       )}
       <div className="divide-y divide-outline-variant/40">
@@ -2426,7 +2500,14 @@ function TargetPicker({ nodes, targets, includeStopped, onChange }: { nodes: Nod
                   })}
                 </div>
               )}
-              {(conts[n.id] || []).map((c) => {
+              {unconfirmedReason(inventories[n.id]) && (
+                <div className="flex items-center gap-2 text-xs text-warning">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span>Not confirmed: {unconfirmedReason(inventories[n.id])}.</span>
+                  <button onClick={() => fetchConts(n.id)} className="ml-auto rounded border border-warning/40 px-1.5 py-0.5 font-medium hover:bg-warning/10">Retry</button>
+                </div>
+              )}
+              {containersOf(n.id).map((c) => {
                 const badge = c.state === "running" ? null : (c.state === "paused" ? "paused" : "stopped");
                 // A whole-node target that excludes stopped containers won't cover a
                 // stopped one — so keep its checkbox actionable (not force-checked) so
@@ -2443,14 +2524,14 @@ function TargetPicker({ nodes, targets, includeStopped, onChange }: { nodes: Nod
                   </label>
                 );
               })}
-              {(conts[n.id] || []).length === 0 && <div className="text-xs text-on-surface-variant">No containers.</div>}
+              {inventories[n.id]?.state === "listed" && containersOf(n.id).length === 0 && <div className="text-xs text-on-surface-variant">No containers.</div>}
               {/* Stale targets whose container was removed — offer to clean up. */}
               {miss.map((t, i) => (
                 <div key={`m${i}`} className="flex items-center gap-2 text-sm text-warning">
                   <AlertTriangle size={13} className="shrink-0" />
                   <span className="line-through decoration-warning/50">{t.stack ? `stack: ${t.stack}` : (t.container_name || t.container_id)}</span>
                   <span className="text-[11px] not-italic">no longer exists</span>
-                  <button onClick={() => removeTarget(t)} title="Remove from schedule" className="ml-auto rounded p-0.5 hover:bg-warning/10"><X size={13} /></button>
+                  <button onClick={() => removeMissing([t])} disabled={confirming} title="Remove from schedule" className="ml-auto rounded p-0.5 hover:bg-warning/10 disabled:opacity-50"><X size={13} /></button>
                 </div>
               ))}
             </div>

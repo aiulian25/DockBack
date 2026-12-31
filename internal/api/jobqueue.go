@@ -329,39 +329,50 @@ func (s *Server) resumeQueuedJobs() {
 	if err != nil || len(rows) == 0 {
 		return
 	}
-	var maxSeq int64
 	for _, r := range rows {
-		var opts backup.Options
-		if json.Unmarshal([]byte(r.OptsJSON), &opts) != nil {
-			_ = s.store.DeleteQueuedJob(r.ID) // unreadable row; drop it
-			continue
-		}
-		opts.BackupID = r.ID
-		s.jobMu.Lock()
-		s.jobs[r.ID] = &backupJob{nodeID: r.NodeID, nodeName: r.NodeName, containerID: opts.ContainerID, scheduleID: r.ScheduleID}
-		s.jobMu.Unlock()
-		sk, ck := s.backupExclusionKeys(opts)
-		s.queueMu.Lock()
-		s.queue = append(s.queue, &queuedJob{
-			id: r.ID, nodeID: r.NodeID, nodeName: r.NodeName, opts: opts,
-			priority: r.Priority, seq: r.Seq, notBefore: time.Unix(r.NotBefore, 0),
-			stackKey:   sk,
-			ctrKey:     ck,
-			scheduleID: r.ScheduleID,
-			queuedAt:   time.Unix(r.QueuedAt, 0),
-		})
-		s.queueMu.Unlock()
-		if r.Seq > maxSeq {
-			maxSeq = r.Seq
-		}
+		s.requeue(r)
 	}
-	s.queueMu.Lock()
-	if maxSeq > s.queueSeq {
-		s.queueSeq = maxSeq
-	}
-	s.queueMu.Unlock()
 	s.logSink("queue", "INFO", fmt.Sprintf("Resumed %d queued backup(s) from a previous run", len(rows)))
 	s.signalQueue()
+}
+
+// queuedJobFromRow is the job a persisted row describes. ok is false for a row
+// whose options cannot be read.
+func (s *Server) queuedJobFromRow(r *store.QueuedJobRow) (job *queuedJob, ok bool) {
+	var opts backup.Options
+	if json.Unmarshal([]byte(r.OptsJSON), &opts) != nil {
+		return nil, false
+	}
+	opts.BackupID = r.ID
+	sk, ck := s.backupExclusionKeys(opts)
+	return &queuedJob{
+		id: r.ID, nodeID: r.NodeID, nodeName: r.NodeName, opts: opts,
+		priority: r.Priority, seq: r.Seq, notBefore: time.Unix(r.NotBefore, 0),
+		stackKey:   sk,
+		ctrKey:     ck,
+		scheduleID: r.ScheduleID,
+		queuedAt:   time.Unix(r.QueuedAt, 0),
+	}, true
+}
+
+// requeue puts a persisted job back into the queue this process works from. A
+// row that cannot be read is dropped from the catalog.
+func (s *Server) requeue(r *store.QueuedJobRow) bool {
+	job, ok := s.queuedJobFromRow(r)
+	if !ok {
+		_ = s.store.DeleteQueuedJob(r.ID)
+		return false
+	}
+	s.jobMu.Lock()
+	s.jobs[r.ID] = &backupJob{nodeID: r.NodeID, nodeName: r.NodeName, containerID: job.opts.ContainerID, scheduleID: r.ScheduleID}
+	s.jobMu.Unlock()
+	s.queueMu.Lock()
+	s.queue = append(s.queue, job)
+	if r.Seq > s.queueSeq {
+		s.queueSeq = r.Seq
+	}
+	s.queueMu.Unlock()
+	return true
 }
 
 // signalQueue wakes the dispatcher without blocking (buffered, coalesced).

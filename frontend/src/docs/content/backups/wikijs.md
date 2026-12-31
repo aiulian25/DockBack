@@ -20,7 +20,7 @@ The verification now walks every database on the server and reports **tables and
 
 ## What a backup contains
 
-Run it as a **stack** backup, so the database and the application are captured in one window and are a matched set.
+Run it as a **stack** backup with **App-consistent snapshot** ticked, so the database and the application are captured in one window and are a matched set. A manual stack backup leaves that box unticked by default, and then the services are captured one after another.
 
 - **The database** — a full logical dump with a completeness contract: the primary and foreign keys it declares are recorded at capture and checked after the import. A dump that was cut short fails loudly instead of importing quietly.
 - **The configuration file** — small, and here it is the stock template whose values all come from environment variables. Worth keeping for a faithful rebuild.

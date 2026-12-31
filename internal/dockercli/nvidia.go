@@ -11,7 +11,6 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
 )
 
 // NVIDIA GPU telemetry (F105).
@@ -122,6 +121,8 @@ func ProbeNvidiaSMI(ctx context.Context, c *client.Client) ([]NvidiaStat, error)
 // errNoGPURuntime means the host cannot expose a GPU to a container at all —
 // the NVIDIA Container Toolkit is missing. Distinguished so the caller stops
 // retrying and can say something actionable.
+var errNvidiaProbeTimedOut = errors.New("nvidia probe timed out")
+
 var errNoGPURuntime = errors.New("no GPU-capable container runtime on this host (NVIDIA Container Toolkit not installed?)")
 
 // gpuProbeHostConfigs is the two ways to request a GPU, newest first. Either way
@@ -162,7 +163,7 @@ func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []
 	var created container.CreateResponse
 	var err error
 	for _, hc := range attempts {
-		created, err = c.ContainerCreate(ctx, cfg, hc, nil, nil, "")
+		created, err = createHelper(ctx, c, cfg, hc)
 		if err == nil {
 			break
 		}
@@ -183,10 +184,15 @@ func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []
 
 	var stdout, stderr bytes.Buffer
 	lw := &limitedWriter{w: &stdout, n: 1 << 20}
-	_, copyErr := stdcopy.StdCopy(lw, &stderr, att.Reader)
+	copyErr := readAttached(ctx, att.Close, att.Reader, lw, &stderr)
 	att.Close()
+	if ctx.Err() != nil {
+		return nil, errNvidiaProbeTimedOut
+	}
 
-	waitCh, errCh := c.ContainerWait(context.Background(), created.ID, container.WaitConditionNotRunning)
+	waitCtx, stopWaiting := context.WithCancel(context.Background())
+	defer stopWaiting()
+	waitCh, errCh := c.ContainerWait(waitCtx, created.ID, container.WaitConditionNotRunning)
 	select {
 	case <-waitCh:
 	case e := <-errCh:
@@ -194,7 +200,7 @@ func runNvidiaQuery(ctx context.Context, c *client.Client, img string, fields []
 			copyErr = e
 		}
 	case <-ctx.Done():
-		return nil, errors.New("nvidia probe timed out")
+		return nil, errNvidiaProbeTimedOut
 	}
 	if copyErr != nil {
 		return nil, copyErr

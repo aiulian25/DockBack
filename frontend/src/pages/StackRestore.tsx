@@ -14,6 +14,8 @@
 // levels.
 import { useEffect, useRef, useState } from "react";
 import { ipFromNodeAddr } from "../lib/nodeAddress";
+import { projectFilesOptions } from "../lib/projectFiles";
+import { replicaChip, replicaNote } from "../lib/stackReplicas";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { ChevronRight, RotateCcw, Loader2, Database, Box, AlertTriangle, Info, Layers, ShieldCheck, Lock, HardDrive, Download } from "lucide-react";
 import { baseDirInvalid, baseDirProblem } from "../lib/absoluteBase";
@@ -22,12 +24,26 @@ import { api, RestoreNeedsConfirmError, BindSourcePlan, CrossRestoreDefaults, No
 import { Button, Card, Chip, Select } from "../components/ui";
 import StepUpPrompt from "../components/StepUpPrompt";
 import ExportDownloadButton from "../components/ExportDownloadButton";
-import { readStackRestoreSeed, StackRestoreSeed } from "../lib/stackRestoreSeed";
-import { capacityTone } from "../lib/capacityTone";
+import { discardStackRestoreSeed, peekStackRestoreSeed, StackRestoreSeed } from "../lib/stackRestoreSeed";
+import { addressChangesOf, DOMAIN_PAIR_INCOMPLETE, domainPairIncomplete } from "../lib/addressChanges";
+import { capacityBlocks, capacityTone } from "../lib/capacityTone";
 
 type RestoreOptions = NonNullable<Parameters<typeof api.restoreStack>[2]>;
 // Step 27: what the operator has accepted the target lacks, one prompt at a time.
 type AcceptedGaps = { devices?: boolean; networks?: boolean };
+
+// Whether the snapshot group a clicked backup brought with it is one this
+// restore can use: still being looked up, usable, not usable, or not known
+// because the lookup failed.
+type SeededGroup = "checking" | "confirmed" | "unavailable" | "unknown";
+
+const SEEDED_GROUP_LABEL = "The point in time of the backup you opened";
+const SEEDED_GROUP_NOTICE: Record<SeededGroup, string> = {
+  checking: "Checking that the backup you opened belongs to a snapshot that covers the whole stack. The restore can start once that is known.",
+  confirmed: "",
+  unavailable: "The backup you opened is not part of a snapshot that covers the whole stack, so this restore cannot use its point in time. Choose another point in time below to go on. Nothing is restored from the latest backups unless you choose that.",
+  unknown: "The snapshot list could not be loaded, so the point in time of the backup you opened cannot be confirmed. Reload the page to try again, or choose the latest backups below.",
+};
 
 export default function StackRestore() {
   const { id: sourceNodeID = "", project = "" } = useParams();
@@ -36,14 +52,20 @@ export default function StackRestore() {
   // The caller's already-made choices, handed over out-of-band (see
   // lib/stackRestoreSeed). Read ONCE on mount and consumed, so a reload of this
   // URL is a clean start rather than a replay of somebody's old selections.
-  const [initial] = useState<StackRestoreSeed | null>(() => readStackRestoreSeed(sourceNodeID, project));
+  const [initial] = useState<StackRestoreSeed | null>(() => peekStackRestoreSeed(sourceNodeID, project));
+  useEffect(() => { discardStackRestoreSeed(); }, []);
 
   const [targetNode, setTargetNode] = useState(initial?.targetNode || sourceNodeID);
   const [recreate, setRecreate] = useState(initial?.recreate ?? false);
   const [allowDifferentImage, setAllowDifferentImage] = useState(false); // step 22
   const [filesOnly, setFilesOnly] = useState(false); // step 23: the stack's files only, no service touched
   const [snapshot, setSnapshot] = useState(initial?.snapshot ?? true);
-  const [group, setGroup] = useState(""); // "" = latest backup of each service
+  // "" = latest backup of each service. A backup the operator clicked brings its
+  // snapshot group with it, selected from the start: left as "latest" until the
+  // group list answered, a restore confirmed in that gap ran from the newest
+  // backups instead of the point in time that was chosen.
+  const [group, setGroup] = useState(initial?.group ?? "");
+  const [seededGroup, setSeededGroup] = useState<SeededGroup>(initial?.group ? "checking" : "confirmed");
   const [groups, setGroups] = useState<{ id: string; at: number; services: string[]; complete: boolean }[]>([]);
   // null until the operator ticks or unticks it: the default follows the target.
   const [reconstructChoice, setReconstructHost] = useState<boolean | null>(initial?.reconstructHost ?? null);
@@ -98,8 +120,14 @@ export default function StackRestore() {
   const planSeq = useRef(0);
 
   const crossHost = targetNode !== sourceNodeID;
+  // The operator has not chosen another point in time, and the one they arrived
+  // with is not confirmed.
+  const seededGroupUnconfirmed = !!initial?.group && group === initial.group && seededGroup !== "confirmed";
   const folderOwner = useFolderOwner(targetNode);
   const reconstructHost = reconstructChoice ?? true;
+  // One answer to "does this restore write project files to the host", used by
+  // the plan, the request, the validation, the owner save and what is shown.
+  const projectFiles = projectFilesOptions(reconstructHost, filesOnly, hostBaseDir);
   const stackHome = `/servers/${sourceNodeID}/stacks/${encodeURIComponent(project)}`;
 
   useEffect(() => { api.nodes().then(setNodes).catch(() => setNodes([])); }, []);
@@ -109,19 +137,38 @@ export default function StackRestore() {
     api.stackGroups(sourceNodeID, project).then((gs) => {
       const complete = gs.filter((g) => g.complete);
       setGroups(complete);
-      // Honor the clicked backup's point in time: preselect its snapshot group
-      // when that group can cover the whole stack.
-      if (initial?.group && complete.some((g) => g.id === initial.group)) setGroup(initial.group);
-    }).catch(() => setGroups([]));
+      // The clicked backup's point in time is confirmed only when its snapshot
+      // group can cover the whole stack.
+      if (initial?.group) setSeededGroup(complete.some((g) => g.id === initial.group) ? "confirmed" : "unavailable");
+    }).catch(() => { setGroups([]); if (initial?.group) setSeededGroup("unknown"); });
     api.containers(sourceNodeID).then(({ containers }) => setLiveServices(
       containers.filter((c) => c.stack === project).map((c) => c.service || c.name),
     )).catch(() => setLiveServices(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceNodeID, project]);
 
+  // What the page filled in from one target's remembered values. A value the
+  // operator has not changed since is that target's, so it is taken back when
+  // the target changes: it used to stay in the field and be sent to the new one.
+  const offeredValues = useRef<Record<string, string>>({});
+  const offer = (field: string, set: React.Dispatch<React.SetStateAction<string>>, value?: string) =>
+    set((current) => {
+      if (current || !value) return current;
+      offeredValues.current[field] = value;
+      return value;
+    });
+  const takeBack = (field: string, set: React.Dispatch<React.SetStateAction<string>>) =>
+    set((current) => (current !== "" && current === offeredValues.current[field] ? "" : current));
+
   // F215: fetch what this route needed last time, whenever the target changes.
   useEffect(() => {
-    if (!targetNode) { setRemembered(null); return; }
+    takeBack("domainFrom", setDomainFrom); takeBack("domainTo", setDomainTo);
+    takeBack("pathFrom", setPathFrom); takeBack("pathTo", setPathTo);
+    takeBack("remapFrom", setRemapFrom); takeBack("remapTo", setRemapTo);
+    takeBack("hostBaseDir", setHostBaseDir);
+    takeBack("newSiteAddress", setNewSiteAddress); takeBack("newUpstreamAddress", setNewUpstreamAddress);
+    setRemembered(null);
+    if (!targetNode) return;
     let gone = false;
     api.stackRestoreDefaults(sourceNodeID, project, targetNode)
       .then((d) => { if (!gone) setRemembered(d && Object.keys(d).length > 0 ? d : null); })
@@ -138,15 +185,15 @@ export default function StackRestore() {
   // under the target select tells them what this route used last time.
   useEffect(() => {
     if (!remembered) return;
-    setDomainFrom((c) => c || remembered.remap_from_domain || "");
-    setDomainTo((c) => c || remembered.remap_to_domain || "");
-    setPathFrom((c) => c || remembered.remap_from_path || "");
-    setPathTo((c) => c || remembered.remap_to_path || "");
-    setRemapFrom((c) => c || remembered.remap_from_ip || "");
-    setRemapTo((c) => c || remembered.remap_to_ip || "");
-    setHostBaseDir((c) => c || remembered.host_base_dir || "");
-    setNewSiteAddress((c) => c || remembered.new_site_address || "");
-    setNewUpstreamAddress((c) => c || remembered.new_upstream_address || "");
+    offer("domainFrom", setDomainFrom, remembered.remap_from_domain);
+    offer("domainTo", setDomainTo, remembered.remap_to_domain);
+    offer("pathFrom", setPathFrom, remembered.remap_from_path);
+    offer("pathTo", setPathTo, remembered.remap_to_path);
+    offer("remapFrom", setRemapFrom, remembered.remap_from_ip);
+    offer("remapTo", setRemapTo, remembered.remap_to_ip);
+    offer("hostBaseDir", setHostBaseDir, remembered.host_base_dir);
+    offer("newSiteAddress", setNewSiteAddress, remembered.new_site_address);
+    offer("newUpstreamAddress", setNewUpstreamAddress, remembered.new_upstream_address);
   }, [remembered]);
 
   // Prefill remap fields on enable (same behavior as the per-backup drawer).
@@ -174,7 +221,7 @@ export default function StackRestore() {
       api.stackRestorePlan(sourceNodeID, project, {
         ...(group ? { group } : {}),
         ...(partial ? { services: keptServices.map((s) => s.service) } : {}),
-        ...(reconstructHost || filesOnly ? { reconstruct_host: true, ...(hostBaseDir.trim() ? { host_base_dir: hostBaseDir.trim() } : {}) } : {}),
+        ...projectFiles.plan,
         ...(remapPath ? { remap_path: true, ...(pathFrom.trim() ? { remap_from_path: pathFrom.trim() } : {}), ...(pathTo.trim() ? { remap_to_path: pathTo.trim() } : {}) } : {}),
         // F81: the plan can only say which bind sources are missing if it knows
         // which host to look at.
@@ -197,14 +244,15 @@ export default function StackRestore() {
     ...(partial ? { services: keptServices.map((s) => s.service) } : {}),
     ...(source ? { source } : {}),
     ...(privKey.trim() ? { private_key: privKey.trim() } : {}),
-    ...(newSiteAddress.trim() ? { new_site_address: newSiteAddress.trim() } : {}),
-    ...(newUpstreamAddress.trim() ? { new_upstream_address: newUpstreamAddress.trim() } : {}),
+    // Only what the plan asks for on screen. A value in a field this plan does
+    // not show is not something the operator can see or agree to.
+    ...(plan?.app_preconditions?.address_prompt && newSiteAddress.trim() ? { new_site_address: newSiteAddress.trim() } : {}),
+    ...(plan?.app_preconditions?.upstream_prompt && newUpstreamAddress.trim() ? { new_upstream_address: newUpstreamAddress.trim() } : {}),
     ...(group ? { group } : {}),
     ...(skippedLive.length > 0 ? { confirm_missing: true } : {}),
     ...(lacking.length > 0 ? { confirm_missing_devices: true } : {}),
     ...(allowDifferentImage ? { allow_different_image: true } : {}),
-    ...(filesOnly ? { files_only: true } : {}),
-    ...(reconstructHost ? { reconstruct_host: true, ...(hostBaseDir.trim() ? { host_base_dir: hostBaseDir.trim() } : {}) } : {}),
+    ...projectFiles.restore,
     ...(promoteRestart ? { promote_restart_policy: true } : {}),
     ...(injectHealthchecks ? { inject_healthchecks: true } : {}),
     ...(remapIP ? { remap_ip: true, ...(remapFrom.trim() ? { remap_from_ip: remapFrom.trim() } : {}), ...(remapTo.trim() ? { remap_to_ip: remapTo.trim() } : {}) } : {}),
@@ -241,7 +289,7 @@ export default function StackRestore() {
   const submit = async (reviewed: RestoreOptions, accepted: AcceptedGaps = {}, creds?: { password: string; code: string }) => {
     setBusy(true); setErr("");
     try {
-      if (reviewed.reconstruct_host) await folderOwner.save();
+      if (reviewed.reconstruct_host || reviewed.files_only) await folderOwner.save();
       await api.restoreStack(sourceNodeID, project, {
         ...reviewed,
         ...(accepted.devices ? { confirm_missing_devices: true } : {}),
@@ -337,9 +385,11 @@ export default function StackRestore() {
   // A base directory the dialog can already see is wrong blocks the button here,
   // rather than being discovered by the plan request and returned as a banner.
   const baseDirsInvalid = (remapPath && (baseDirInvalid(pathFrom) || baseDirInvalid(pathTo))) ||
-    (reconstructHost && (baseDirInvalid(hostBaseDir) || folderOwner.problem !== ""));
-  const blocked = busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn;
+    (projectFiles.writesProjectFiles && (baseDirInvalid(hostBaseDir) || folderOwner.problem !== ""));
+  const domainIncomplete = domainPairIncomplete(remapDomain, domainFrom, domainTo);
+  const blocked = busy || planLoading || !plan || keptServices.length === 0 || !!plan.atomic_block || (needsKey && !privKey.trim()) || baseDirsInvalid || sourceWithdrawn || seededGroupUnconfirmed || domainIncomplete || capacityBlocks(plan.capacity);
   const targetName = nodes.find((n) => n.id === targetNode)?.name || targetNode;
+  const addressChanges = addressChangesOf(reviewedOptions());
   // The prompt completes the request that was confirmed, so it is offered only
   // while the page still shows that request. Any other choice, including one made
   // while the request was in flight, goes through the confirm again.
@@ -464,10 +514,14 @@ export default function StackRestore() {
                           {s.atomic && <Chip kind="muted">atomic</Chip>}
                           {s.partial && <Chip kind="warn"><AlertTriangle size={11} /> Partial</Chip>}
                           {s.incremental && <Chip kind="info"><Layers size={11} /> delta</Chip>}
+                          {(s.other_replicas || []).length > 0 && <Chip kind="warn"><AlertTriangle size={11} /> {replicaChip(s.other_replicas)}</Chip>}
                           {(s.portability || []).length > 0 && <Chip kind="warn"><AlertTriangle size={11} /> host mismatch</Chip>}
                           {s.restore_block && <Chip kind="err"><AlertTriangle size={11} /> needs a change first</Chip>}
                           {(s.address_vars || []).length > 0 && <Chip kind="warn"><AlertTriangle size={11} /> records an address</Chip>}
                         </div>
+                        {(s.other_replicas || []).length > 0 && (
+                          <p className="mt-1 break-words rounded bg-warning/10 px-2 py-1 text-xs text-warning">{replicaNote(s.target_name, s.other_replicas)}</p>
+                        )}
                         {plan.target_dirs[s.service] && (
                           <p className="mt-1 break-all font-mono text-[11px] text-on-surface-variant">target folder: {plan.target_dirs[s.service]}</p>
                         )}
@@ -529,6 +583,14 @@ export default function StackRestore() {
           {/* F146: this application's services are only meaningful together and
               the chosen backups do not form one complete snapshot. The fix is to
               pick a different point in time, which is a choice on this page. */}
+          {plan?.order_provisional && (
+            <Card className="border-warning/30 bg-warning/10 p-5">
+              <div className="flex items-center gap-2 font-semibold text-warning">
+                <AlertTriangle size={15} className="shrink-0" /> The order below is provisional
+              </div>
+              <p className="mt-1 break-words text-sm text-on-surface">{plan.order_provisional}</p>
+            </Card>
+          )}
           {plan?.atomic_block && (
             <Card className="border-error/30 bg-error/10 p-5">
               <div className="flex items-center gap-2 font-semibold text-error">
@@ -618,10 +680,17 @@ export default function StackRestore() {
             </div>
 
             {/* Point-in-time (F43). */}
-            {groups.length > 0 && (
+            {(groups.length > 0 || seededGroupUnconfirmed) && (
               <div className="mb-4">
                 <div className="mb-1 text-xs font-medium uppercase tracking-wider text-on-surface-variant">Point in time</div>
+                {seededGroupUnconfirmed && <p role="alert" className="mb-1.5 rounded bg-warning/10 px-3 py-2 text-xs text-warning">{SEEDED_GROUP_NOTICE[seededGroup]}</p>}
                 <div className="flex flex-col gap-1.5">
+                  {seededGroupUnconfirmed && (
+                    <label className="flex cursor-pointer items-start gap-2 rounded border border-outline-variant/60 px-3 py-2 text-sm">
+                      <input type="radio" name="srp-group" className="mt-0.5 shrink-0" checked readOnly />
+                      <span className="min-w-0 font-medium text-on-surface">{SEEDED_GROUP_LABEL}</span>
+                    </label>
+                  )}
                   <label className="flex cursor-pointer items-start gap-2 rounded border border-outline-variant/60 px-3 py-2 text-sm">
                     <input type="radio" name="srp-group" className="mt-0.5 shrink-0" checked={group === ""} onChange={() => setGroup("")} />
                     <span className="min-w-0"><span className="font-medium text-on-surface">Latest backup of each service</span><span className="text-on-surface-variant"> (may span different times)</span></span>
@@ -695,10 +764,10 @@ export default function StackRestore() {
             </label>
             {reconstructHost && partial && (
               <p className="mb-2 break-words rounded bg-warning/10 px-3 py-2 text-xs text-warning">
-                The stack&rsquo;s compose file is <b>not</b> rewritten when only some services are restored — it describes the whole project, and a partial restore has no business replacing it.
+                With only some services restored, files that are already in the project folder are <b>left as they are</b>: the compose file and .env there describe the whole project. Only files that are missing are put back from the backup. Restore the whole stack to replace them.
               </p>
             )}
-            {reconstructHost && (
+            {projectFiles.writesProjectFiles && (
               <div className="mb-2 rounded bg-secondary/10 px-3 py-2 text-xs text-secondary">
                 <span className="mb-1 block">Base folder for non-compose services:</span>
                 <input value={hostBaseDir} onChange={(e) => { setHostBaseDir(e.target.value); try { localStorage.setItem("dockback.hostBaseDir", e.target.value); } catch { /* ignore */ } }}
@@ -753,6 +822,7 @@ export default function StackRestore() {
                 <input value={domainTo} onChange={(e) => setDomainTo(e.target.value)} placeholder="app.new-home.net" spellCheck={false}
                   className="w-full rounded border border-outline-variant/60 bg-surface px-2 py-1 font-mono text-on-surface placeholder:text-on-surface-variant/50" />
                 <span className="col-span-2 break-words text-on-surface-variant">Plain domain names only &mdash; no scheme, port or path. Subdomains are separate hosts and need their own pass.</span>
+                {domainIncomplete && <span role="alert" className="col-span-2 break-words text-error">{DOMAIN_PAIR_INCOMPLETE}</span>}
               </div>
             )}
             <label className="mb-2 flex cursor-pointer items-start gap-2 rounded border border-outline-variant/50 bg-surface-lowest px-3 py-2 text-sm text-on-surface-variant">
@@ -820,7 +890,8 @@ export default function StackRestore() {
           {plan
             ? <><b className="text-on-surface">{keptServices.length} of {plan.services.length} service{plan.services.length === 1 ? "" : "s"}</b> onto <b className="text-on-surface">{targetName}</b>
                 {snapshot ? " · safety snapshot first" : " · NO safety snapshot"}
-                {` · ${sourceSummary}`}</>
+                {` · ${sourceSummary}`}
+                {addressChanges.length > 0 && <span className="mt-1 block">Also changes: {addressChanges.join("; ")}.</span>}</>
             : "Loading the plan…"}
         </p>
         <Link to={stackHome} className="shrink-0 rounded border border-outline-variant px-3 py-1.5 text-sm text-on-surface-variant hover:text-on-surface">Cancel</Link>

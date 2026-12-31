@@ -89,7 +89,17 @@ func humanBytes(n int64) string {
 // restarts. Severity/priority/routing are decided in the notify package by kind.
 func (s *Server) notify(kind, title, message string) {
 	s.storeAlertRow(kind, "", title, message)
-	go s.notifier.Send(kind, title, message)
+	s.sendOutbound(func() { s.notifier.Send(kind, title, message) })
+}
+
+// sendOutbound runs one delivery to the notification channels off the caller's
+// path, and counts it, so that what was sent can be waited for and then counted.
+func (s *Server) sendOutbound(deliver func()) {
+	s.outbound.Add(1)
+	go func() {
+		defer s.outbound.Done()
+		deliver()
+	}()
 }
 
 // alertDedup is the dedup key stored on an alert row: the kind, optionally scoped
@@ -200,7 +210,7 @@ func (s *Server) notifyThrottled(kind, dedup, title, message string, cooldown ti
 		return // outbound send is still throttled
 	}
 	s.recordAlert(key)
-	go s.notifier.Send(kind, title, message)
+	s.sendOutbound(func() { s.notifier.Send(kind, title, message) })
 }
 
 // engineNotify is wired into the backup engine. It applies throttling to the
@@ -215,6 +225,9 @@ func (s *Server) engineNotify(kind, title, message string) {
 	// (success-mode "digest") — the digest carries the aggregated "it ran" signal
 	// instead (F15). Failures and critical alerts are never gated here.
 	if kind == notify.KindBackupSuccess && s.digestReplacesPerBackup() {
+		// The message is replaced by the summary. The heartbeat is not a message:
+		// the monitor still hears about each verified backup (FIX-026).
+		s.sendOutbound(s.notifier.VerifiedBackupBeat)
 		return
 	}
 	s.notify(kind, title, message)

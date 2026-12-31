@@ -357,6 +357,8 @@ func (s *Server) tagStackServices(nodeID string, perService func(cid, name strin
 // stops covering one of the doors.
 type crossRestoreInput struct {
 	ReconstructHost bool
+	// FilesOnly says the restore writes the stack's files and nothing else.
+	FilesOnly       bool
 	HostBaseDir     string
 	RemapIP         bool
 	RemapFromIP     string
@@ -396,8 +398,11 @@ func (s *Server) parseCrossRestoreParams(ctx context.Context, in crossRestoreInp
 	out := crossRestoreParams{ReconstructHost: in.ReconstructHost}
 
 	// Opt-in host-side reconstruction: remember/reuse the base directory used for
-	// a non-compose container's folder so the operator needn't retype it.
-	if in.ReconstructHost {
+	// a non-compose container's folder so the operator needn't retype it. A
+	// files-only restore writes the same project files, so it takes the same
+	// base folder: it used to be read only for a reconstruction, and a
+	// files-only restore then wrote somewhere other than the plan showed (FIX-031).
+	if in.ReconstructHost || in.FilesOnly {
 		if v := strings.TrimSpace(in.HostBaseDir); v != "" && strings.HasPrefix(v, "/") {
 			out.HostBaseDir = v
 			_ = s.store.SetSetting("restore.host_base_dir", v)
@@ -922,6 +927,7 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	// covering one of the doors.
 	cross, cerr := s.parseCrossRestoreParams(r.Context(), crossRestoreInput{
 		ReconstructHost: q.Get("reconstruct_host") == "true" || q.Get("reconstruct_host") == "1",
+		FilesOnly:       filesOnly,
 		HostBaseDir:     q.Get("host_base_dir"),
 		RemapIP:         q.Get("remap_ip") == "true" || q.Get("remap_ip") == "1",
 		RemapFromIP:     q.Get("remap_from_ip"),
@@ -1052,6 +1058,12 @@ func (s *Server) handleRestoreStack(w http.ResponseWriter, r *http.Request) {
 	// is not touched, so it must not be what stops this restore or makes them prove
 	// their password — the gates exist for what this run destroys.
 	selected := selectedPlanEntries(planned, selectedServices)
+	// FIX-032: the capacity verdict the plan showed is enforced here, for the
+	// same selection. The page painted "blocked" and still sent the request.
+	if refusal := s.capacityRefusal(r.Context(), targetID, selected, filesOnly, cross.HostBaseDir, cross.RemapFromPath, cross.RemapToPath); refusal != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": capacityRefusalMessage(refusal), "capacity": refusal})
+		return
+	}
 	// Step 27: the same for a shared network the target does not have.
 	if !filesOnly && q.Get("confirm_missing_networks") != "true" && q.Get("confirm_missing_networks") != "1" {
 		seen := map[string]bool{}
@@ -1477,12 +1489,19 @@ func (s *Server) handleStackRestorePlan(w http.ResponseWriter, r *http.Request) 
 		// about disk space has to describe the set being restored — deselecting
 		// half a stack and still being refused for the whole stack's bytes is a
 		// refusal the operator cannot act on.
-		if capacity := s.restoreCapacity(r.Context(), targetID, selectedEntries(q, entries), hostBase, bindFrom, bindTo); capacity != nil {
+		// A files-only restore writes the stack's files and none of this
+		// payload, so the verdict does not apply to it and is not shown.
+		planFilesOnly := q.Get("files_only") == "true" || q.Get("files_only") == "1"
+		if capacity := s.restoreCapacity(r.Context(), targetID, selectedEntries(q, entries), hostBase, bindFrom, bindTo); capacity != nil && !planFilesOnly {
 			out["capacity"] = capacity
 		}
 	}
 	if atomicBlock != "" {
 		out["atomic_block"] = atomicBlock
+	}
+	// FIX-029: said when the order shown may not be the order the restore uses.
+	if note := s.engine.StackOrderNote(id, project, strings.TrimSpace(q.Get("group"))); note != "" {
+		out["order_provisional"] = note
 	}
 	if pre := s.stackAppPreconditions(entries); pre != nil {
 		out["app_preconditions"] = pre
@@ -1674,7 +1693,8 @@ const stackBindProbeTimeout = 45 * time.Second
 // so that a first snapshot cannot look complete as each row is published.
 // Both checks work offline and cross-host.
 func (s *Server) stackServiceUniverse(id, project string) []string {
-	backups, err := s.store.ListBackupsForStack(id, project, 10000)
+	// One row per service, so none is missed behind a busier one (FIX-022).
+	backups, err := s.store.StackSelectionRows(id, project, "", nil)
 	if err != nil {
 		return nil
 	}

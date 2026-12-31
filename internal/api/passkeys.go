@@ -40,12 +40,17 @@ const (
 	passkeyRelyingPartyApp = "DockBack"
 	passkeyFailureLabel    = "passkey"
 
+	passkeyAlreadyAdded = "this passkey is already added"
+	passkeyNotSaved     = "DockBack could not save the passkey, so it was not added — remove it from your device or password manager, then add it again"
+
 	passkeyPurposeSignIn = "sign-in"
 	passkeyPurposeAdd    = "add"
 
 	localhostName = "localhost"
 	schemeHTTPS   = "https"
 	schemeHTTP    = "http"
+	portHTTPS     = "443"
+	portHTTP      = "80"
 )
 
 // Why passkeys are off, in the words the sign-in page and Settings show.
@@ -65,6 +70,8 @@ const (
 
 // What the passkey's own password manager calls itself, by the AAGUID it
 // reports at registration: a display name only, never trusted for anything.
+var defaultPorts = map[string]string{schemeHTTPS: portHTTPS, schemeHTTP: portHTTP}
+
 var passkeyProviders = map[string]string{
 	"fbfc3007-154e-4ecc-8c0b-6e020557d7bd": "iCloud Keychain",
 	"dd4ec289-e01d-41c9-bb89-70fa845d4bf2": "iCloud Keychain",
@@ -142,7 +149,18 @@ func passkeyRelyingParty(publicURL string) (rpID, origin, unavailable string) {
 	if u.Scheme == schemeHTTP && host != localhostName {
 		return "", "", passkeyReasonInsecure
 	}
-	return host, u.Scheme + "://" + u.Host, ""
+	return host, u.Scheme + "://" + originHost(u), ""
+}
+
+// originHost is the host as a browser writes it in an origin: a browser leaves
+// the scheme's own port out, so a public URL that spells it out would otherwise
+// never equal the address the browser reports.
+func originHost(u *url.URL) string {
+	port := u.Port()
+	if port == "" || port == defaultPorts[u.Scheme] {
+		return u.Hostname()
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 func newPasskeyService(publicURL string) *passkeyService {
@@ -457,16 +475,27 @@ type passkeyView struct {
 	Name       string `json:"name"`
 	CreatedAt  int64  `json:"created_at"`
 	LastUsedAt int64  `json:"last_used_at"`
-	Synced     bool   `json:"synced"`
+	Synced     bool   `json:"synced"`               // what the passkey last reported: backed up by its password manager
 	OtherHost  string `json:"other_host,omitempty"` // made for another address: browsers won't offer it here
 }
 
 func (s *Server) viewOfPasskey(row *store.Passkey) passkeyView {
-	v := passkeyView{ID: row.ID, Name: row.Name, CreatedAt: row.CreatedAt, LastUsedAt: row.LastUsedAt, Synced: row.Synced}
+	v := passkeyView{ID: row.ID, Name: row.Name, CreatedAt: row.CreatedAt, LastUsedAt: row.LastUsedAt, Synced: lastReportedBackedUp(row.CredentialJSON)}
 	if row.RPID != s.passkeys.rpID {
 		v.OtherHost = row.RPID
 	}
 	return v
+}
+
+// lastReportedBackedUp reads the backup state from the stored credential record,
+// which every sign-in rewrites with what the passkey just reported. A record
+// that cannot be read says nothing, so it counts as not reported.
+func lastReportedBackedUp(credentialJSON string) bool {
+	var credential webauthn.Credential
+	if err := json.Unmarshal([]byte(credentialJSON), &credential); err != nil {
+		return false
+	}
+	return credential.Flags.BackupState
 }
 
 // handleListPasskeys lists the signed-in account's passkeys, with whether new
@@ -578,11 +607,10 @@ func (s *Server) handleAddPasskey(w http.ResponseWriter, r *http.Request) {
 		ID: randToken(), UserID: u.ID, RPID: s.passkeys.rpID,
 		CredentialID: credentialIDOf(credential.ID), CredentialJSON: string(stored),
 		Name:      passkeyName(credential.Authenticator.AAGUID, req.Name),
-		Synced:    credential.Flags.BackupState,
 		CreatedAt: s.passkeys.now().Unix(),
 	}
 	if err := s.store.CreatePasskey(row); err != nil {
-		errJSON(w, http.StatusConflict, "this passkey is already added")
+		passkeySaveFailed(w, err)
 		return
 	}
 	_ = s.store.Audit(u.Username, "account.passkey.add", "", "passkey="+safeLabel(row.Name, passkeyNameMaxRunes))
@@ -640,6 +668,16 @@ func (s *Server) handleRemovePasskey(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.Audit(u.Username, "account.passkey.remove", "", "id="+safeLabel(r.PathValue("id"), passkeyNameMaxRunes))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+// passkeySaveFailed tells an owner whose device already made the passkey
+// whether DockBack has it: only a stored credential id is "already added".
+func passkeySaveFailed(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrPasskeyExists) {
+		errJSON(w, http.StatusConflict, passkeyAlreadyAdded)
+		return
+	}
+	errJSON(w, http.StatusInternalServerError, passkeyNotSaved)
 }
 
 func passkeyWriteFailed(w http.ResponseWriter, err error) {

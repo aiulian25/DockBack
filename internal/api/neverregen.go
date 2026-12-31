@@ -1,9 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"dockback/internal/backup"
@@ -56,13 +56,24 @@ func (s *Server) changedIrreplaceableSecrets(ctx context.Context, b *store.Backu
 		return nil
 	}
 
-	var stored bytes.Buffer
-	if err := s.engine.ExtractOne(ictx, b, "", "config/inspect.json", &stored); err != nil {
+	stored, err := s.engine.StoredInspect(ictx, b, "")
+	if err != nil {
+		s.irreplaceableSecretsNotCompared(b, profile, err.Error())
 		return nil
 	}
 	var recorded storedInspect
-	if json.Unmarshal(stored.Bytes(), &recorded) != nil {
+	if json.Unmarshal(stored, &recorded) != nil {
+		s.irreplaceableSecretsNotCompared(b, profile, "its stored configuration is not readable JSON")
 		return nil
 	}
 	return backup.ChangedNeverRegenerateKeys(profile.NeverRegenerate, recorded.Config.Env, live.Config.Env)
+}
+
+// irreplaceableSecretsNotCompared says, in the restore's own log, that the
+// check for a changed key did not happen. The restore is not blocked on a
+// comparison that could not be made, and it is not left to look as if the keys
+// had been checked and found the same (FIX-030).
+func (s *Server) irreplaceableSecretsNotCompared(b *store.Backup, profile *backup.AppProfile, why string) {
+	s.logSink(b.ID, "WARN", "Could not check whether "+profile.Name+"'s irreplaceable keys ("+strings.Join(profile.NeverRegenerate, ", ")+
+		") are the same on the target as in this backup: "+why+". If they differ, data restored without the configuration will be unreadable; compare them before relying on it.")
 }

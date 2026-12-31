@@ -27,7 +27,11 @@ import (
 
 // Event kinds (PLAN §4.10/§9.15).
 const (
-	KindBackupSuccess      = "backup.success"
+	KindBackupSuccess = "backup.success"
+	// KindDailySummary is the once-a-day digest. It is routed like a success
+	// message, and it is not one (FIX-026): it is sent on a day with no backup
+	// and on a day of failures alike, so it never pings the heartbeat monitor.
+	KindDailySummary       = "summary.daily"
 	KindBackupFailed       = "backup.failed"
 	KindVerifyFailed       = "verify.failed"
 	KindScrubFailed        = "scrub.failed"            // stored backup no longer verifies (bit-rot / dest gone bad)
@@ -98,7 +102,7 @@ const (
 // treated as warnings so a new alert is never silently dropped as "success".
 func SeverityOf(kind string) Severity {
 	switch kind {
-	case KindBackupSuccess:
+	case KindBackupSuccess, KindDailySummary:
 		return SevInfo
 	case KindAuditBeacon:
 		// A checkpoint is routine bookkeeping, not an alert (F200). Routing it as
@@ -175,10 +179,6 @@ func (s Severity) priority() int {
 		return 5
 	}
 }
-
-// IsFailure reports whether a kind is anything but a routine success — used to
-// gate the dead-man's-switch heartbeat (only a verified success pings).
-func IsFailure(kind string) bool { return kind != KindBackupSuccess }
 
 // MinSeverity (F14) is an optional per-channel routing floor: when set to
 // "info" | "warning" | "critical" it SUPERSEDES the OnSuccess/OnFailure toggles,
@@ -407,10 +407,33 @@ func (d *Dispatcher) Send(kind, title, message string) {
 	// Heartbeat / dead-man's-switch (PLAN §9.11): ping the external monitor on a
 	// VERIFIED backup success only. A failure deliberately does NOT ping, so the
 	// monitor's absence-of-heartbeat catches sustained failure.
-	if kind == KindBackupSuccess && cfg.Heartbeat.Enabled {
-		if err := d.sendHeartbeat(cfg.Heartbeat); err != nil {
-			d.logf("WARN", "notifications: heartbeat failed: %v", err)
-		}
+	if kind == KindBackupSuccess {
+		d.beatForVerifiedBackup(cfg)
+	}
+}
+
+// VerifiedBackupBeat pings the heartbeat monitor for one verified backup whose
+// success message is not being sent — the daily summary replaces those messages
+// (FIX-026). The monitor is told about a verified backup whichever way the
+// operator chose to read about it. Call it from a goroutine, like Send.
+func (d *Dispatcher) VerifiedBackupBeat() {
+	if d == nil || d.Load == nil {
+		return
+	}
+	cfg, err := d.Load()
+	if err != nil {
+		d.logf("WARN", "notifications: could not load config: %v", err)
+		return
+	}
+	d.beatForVerifiedBackup(cfg)
+}
+
+func (d *Dispatcher) beatForVerifiedBackup(cfg Config) {
+	if !cfg.Heartbeat.Enabled {
+		return
+	}
+	if err := d.sendHeartbeat(cfg.Heartbeat); err != nil {
+		d.logf("WARN", "notifications: heartbeat failed: %v", err)
 	}
 }
 

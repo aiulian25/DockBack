@@ -93,7 +93,7 @@ func refusedForTheImage(refusal error) bool {
 // is no error here.
 func refusedCreator(c *client.Client) helperCreator {
 	return func(ctx context.Context, mounts []mount.Mount) (string, error) {
-		created, err := c.ContainerCreate(ctx, lookerConfig(imageNoDaemonHas), confineLooker(&container.HostConfig{Mounts: mounts}), nil, nil, "")
+		created, err := createHelper(ctx, c, lookerConfig(imageNoDaemonHas), confineLooker(&container.HostConfig{Mounts: mounts}))
 		if err == nil {
 			removeContainer(c, created.ID)
 			return "", errUnmakeableHelperMade

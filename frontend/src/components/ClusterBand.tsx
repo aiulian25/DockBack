@@ -23,6 +23,7 @@ export interface ClusterRollup {
   protected: number;
   oldestBackup: number; // unix seconds of the STALEST node's newest backup; 0 = some node has none
   neverBackedUp: number; // nodes in this cluster with no successful backup at all
+  uncounted: number; // nodes the coverage read did not answer for: their containers are in no total
 }
 
 // rollupClusters folds the fleet into one row per cluster. Pure, so it is
@@ -36,13 +37,13 @@ export function rollupClusters(nodes: Node[], coverage?: CoverageNode[] | null):
     const name = nodeCluster(n);
     let r = by.get(name);
     if (!r) {
-      r = { name, nodes: 0, reachable: 0, running: 0, protected: 0, oldestBackup: 0, neverBackedUp: 0 };
+      r = { name, nodes: 0, reachable: 0, running: 0, protected: 0, oldestBackup: 0, neverBackedUp: 0, uncounted: 0 };
       by.set(name, r);
     }
     r.nodes++;
     if (n.reachable) r.reachable++;
     const c = cov.get(n.id);
-    if (!c) continue;
+    if (!c) { r.uncounted++; continue; }
     r.running += c.running;
     r.protected += c.protected;
     if (!c.last_backup_at) r.neverBackedUp++;
@@ -61,6 +62,8 @@ function relAge(seconds: number): { text: string; tone: "ok" | "warn" | "bad" } 
   const d = Math.floor(h / 24);
   return { text: `${d} d`, tone: d < 7 ? "warn" : "bad" };
 }
+
+const COVERAGE_NOT_READ = "Backup coverage was not read for every server in this cluster, so this is unknown.";
 
 const TONE = {
   ok: "text-success",
@@ -98,6 +101,7 @@ export default function ClusterBand({ r, color, count }: {
   const accent = clusterAccent(r.name, color);
   const unreachable = r.nodes - r.reachable;
   const unprotected = r.running - r.protected;
+  const coverageUnknown = r.uncounted > 0;
 
   // "Oldest backup" is the STALEST node in the cluster — the weakest link, which
   // is what a blast-radius rollup should surface. A node that has never been
@@ -115,7 +119,7 @@ export default function ClusterBand({ r, color, count }: {
           <span className="border-b-2 pb-0.5" style={{ borderColor: accent }}>{r.name}</span>
         </h2>
         <div className="mt-1.5 truncate text-xs text-on-surface-variant">
-          {count ?? r.nodes} node{(count ?? r.nodes) === 1 ? "" : "s"} · {r.running} running container{r.running === 1 ? "" : "s"}
+          {count ?? r.nodes} node{(count ?? r.nodes) === 1 ? "" : "s"}{!coverageUnknown && ` · ${r.running} running container${r.running === 1 ? "" : "s"}`}
         </div>
       </div>
 
@@ -127,15 +131,27 @@ export default function ClusterBand({ r, color, count }: {
         <Bar good={r.reachable} total={r.nodes} restTone="bg-error" />
       </Metric>
 
-      <Metric label="Protected">
+      {coverageUnknown && (
+        <Metric label="Protected">
+          <div className="text-[17px] font-bold text-on-surface-variant" title={COVERAGE_NOT_READ}>?</div>
+          <div className="mt-1.5 h-[4px]" aria-hidden />
+        </Metric>
+      )}
+      {coverageUnknown && (
+        <Metric label="Oldest backup">
+          <div className="text-[17px] font-bold text-on-surface-variant" title={COVERAGE_NOT_READ}>?</div>
+          <div className="mt-1.5 h-[4px]" aria-hidden />
+        </Metric>
+      )}
+      {!coverageUnknown && <Metric label="Protected">
         <div className={`tnum text-[17px] font-bold ${unprotected > 0 ? TONE.warn : TONE.ok}`}>
           {r.protected}
           <span className="ml-0.5 text-[11.5px] font-semibold text-on-surface-variant"> / {r.running}</span>
         </div>
         <Bar good={r.protected} total={r.running} restTone="bg-warning" />
-      </Metric>
+      </Metric>}
 
-      <Metric label="Oldest backup">
+      {!coverageUnknown && <Metric label="Oldest backup">
         {r.neverBackedUp > 0 ? (
           <div className={`tnum text-[17px] font-bold ${TONE.bad}`}>
             {r.neverBackedUp}
@@ -147,7 +163,7 @@ export default function ClusterBand({ r, color, count }: {
           <div className="text-[17px] font-bold text-on-surface-variant">—</div>
         )}
         <div className="mt-1.5 h-[4px]" aria-hidden />
-      </Metric>
+      </Metric>}
     </div>
   );
 }

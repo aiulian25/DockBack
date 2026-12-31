@@ -69,6 +69,11 @@ func pow10(n int) uint32 {
 	return p
 }
 
+// totpClock is the time a code is checked against. A variable so that a test
+// can hold it still: a check against the running clock cannot say which steps
+// are being accepted.
+var totpClock = time.Now
+
 // VerifyTOTPStep reports whether code matches secret within the allowed skew and,
 // on success, returns the matched 30-second step. It enforces single-use: a code
 // whose step is <= lastStep (already consumed) is rejected, closing the ~90s
@@ -83,7 +88,7 @@ func VerifyTOTPStep(secret, code string, lastStep int64) (step int64, ok bool) {
 	if err != nil || len(key) == 0 {
 		return 0, false
 	}
-	now := time.Now().Unix() / totpPeriod
+	now := totpClock().Unix() / totpPeriod
 	matched := int64(-1)
 	for d := -totpSkew; d <= totpSkew; d++ {
 		// Constant-time compare every step (don't short-circuit) to avoid leaking

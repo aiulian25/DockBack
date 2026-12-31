@@ -28,18 +28,28 @@ import (
 // error/log line — enough to diagnose, not a wall of text.
 const maxReportedImportErrors = 5
 
+// maxRetainedImportErrors bounds how many failing lines are kept. Every one is
+// still counted in Failed: a broken import can print one per row, and the
+// verdict must not cost memory in proportion to how broken it is.
+const maxRetainedImportErrors = 100
+
+// maxImportLineBytes bounds one line of client output while it is put together.
+// What decides a line is at its start, so a longer one is judged on this much.
+const maxImportLineBytes = 64 << 10
+
 // ImportOutcome is the classification of one dump import's client output.
 type ImportOutcome struct {
-	Fatal  []string // error lines that mean the dump did NOT fully apply
+	Fatal  []string // the first error lines that mean the dump did NOT fully apply
+	Failed int      // how many such lines there were, kept or not
 	Benign int      // ignorable "already exists" errors (roles/databases/etc.)
 }
 
 // OK reports whether every statement that matters applied.
-func (o ImportOutcome) OK() bool { return len(o.Fatal) == 0 }
+func (o ImportOutcome) OK() bool { return o.Failed == 0 }
 
 // Summary renders the fatal errors for a log line / returned error, capped.
 func (o ImportOutcome) Summary() string {
-	n := len(o.Fatal)
+	n := o.Failed
 	if n == 0 {
 		return ""
 	}
@@ -132,38 +142,81 @@ func trailingInt(s string) string {
 //
 // redis    : redis-cli prefixes a server rejection with `(error)` or `-ERR`.
 func ClassifyImportOutput(engine, out string) ImportOutcome {
-	var o ImportOutcome
-	if out == "" {
-		return o
+	classifier := NewImportClassifier(engine)
+	_, _ = classifier.Write([]byte(out))
+	return classifier.Outcome()
+}
+
+// ImportClassifier classifies a database client's output as it arrives
+// (FIX-058). The import used to be judged on the last megabyte of output, so one
+// failed statement followed by a long run of ordinary lines was dropped from the
+// window and the import was called clean. Every line now passes through here
+// once, wherever it falls in the stream, and only the verdict is kept.
+//
+// It is an io.Writer so the exec layer can hand it every byte the client says.
+// Output arrives in arbitrary pieces, so a line is put together across writes.
+type ImportClassifier struct {
+	engine  string
+	outcome ImportOutcome
+	pending []byte // the line being put together, up to maxImportLineBytes
+}
+
+func NewImportClassifier(engine string) *ImportClassifier {
+	return &ImportClassifier{engine: engine}
+}
+
+func (c *ImportClassifier) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b != '\n' {
+			if len(c.pending) < maxImportLineBytes {
+				c.pending = append(c.pending, b)
+			}
+			continue
+		}
+		c.judge(string(c.pending))
+		c.pending = c.pending[:0]
 	}
-	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		isErr := false
-		switch engine {
-		case "postgres":
-			// "ERROR:  relation ... does not exist" — psql uses a two-space gap.
-			isErr = strings.HasPrefix(line, "ERROR:") || strings.Contains(line, "psql:") && strings.Contains(line, "ERROR:")
-		case "mysql":
-			isErr = strings.HasPrefix(line, "ERROR ") || strings.Contains(line, "] ERROR ")
-		case "mongodb":
-			isErr = mongoRestoreFailure(line)
-		case "redis":
-			isErr = strings.HasPrefix(line, "(error)") || strings.HasPrefix(line, "-ERR") ||
-				strings.Contains(line, " -ERR ")
-		default:
-			continue // exit-code-only engines
-		}
-		if !isErr {
-			continue
-		}
-		if benignImportError(line) {
-			o.Benign++
-			continue
-		}
-		o.Fatal = append(o.Fatal, line)
+	return len(p), nil
+}
+
+// Outcome is the verdict on everything written so far, counting a last line the
+// client did not end with a newline.
+func (c *ImportClassifier) Outcome() ImportOutcome {
+	outcome := c.outcome
+	final := ImportClassifier{engine: c.engine, outcome: outcome}
+	final.judge(string(c.pending))
+	return final.outcome
+}
+
+func (c *ImportClassifier) judge(raw string) {
+	line := strings.TrimSpace(raw)
+	if line == "" || !importErrorLine(c.engine, line) {
+		return
 	}
-	return o
+	if benignImportError(line) {
+		c.outcome.Benign++
+		return
+	}
+	c.outcome.Failed++
+	if len(c.outcome.Fatal) < maxRetainedImportErrors {
+		c.outcome.Fatal = append(c.outcome.Fatal, line)
+	}
+}
+
+// importErrorLine says whether one line of a client's output reports an error.
+// An engine not listed is judged on its exit code alone.
+func importErrorLine(engine, line string) bool {
+	switch engine {
+	case "postgres":
+		// "ERROR:  relation ... does not exist" — psql uses a two-space gap.
+		return strings.HasPrefix(line, "ERROR:") || strings.Contains(line, "psql:") && strings.Contains(line, "ERROR:")
+	case "mysql":
+		return strings.HasPrefix(line, "ERROR ") || strings.Contains(line, "] ERROR ")
+	case "mongodb":
+		return mongoRestoreFailure(line)
+	case "redis":
+		return strings.HasPrefix(line, "(error)") || strings.HasPrefix(line, "-ERR") ||
+			strings.Contains(line, " -ERR ")
+	}
+	return false
 }

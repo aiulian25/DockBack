@@ -2,14 +2,18 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"dockback/internal/backup"
+	"dockback/internal/config"
 	"dockback/internal/dockercli"
 	"dockback/internal/storage"
 	"dockback/internal/store"
@@ -211,6 +215,10 @@ func TestPurgedNodeKeepsBackupsItCouldNotDeleteListed(t *testing.T) {
 	mkStoredRow(t, s.store, "purge-whole", false)
 	mkStoredRow(t, s.store, "purge-partial", true)
 
+	// The sweep removes only nodes that were forgotten.
+	if err := s.store.SoftDeleteNode(deletionNode); err != nil {
+		t.Fatal(err)
+	}
 	s.purgeNode(deletionNode)
 
 	if _, err := s.store.GetNode(deletionNode); err == nil {
@@ -266,5 +274,317 @@ func TestDeleteOfARunningOrBusyBackupIsRefusedWithAReason(t *testing.T) {
 		if status, refused := deleteRefusal(refusal); !refused || status != http.StatusConflict {
 			t.Errorf("%v must answer 409, got %d (refusal=%v)", refusal, status, refused)
 		}
+	}
+}
+
+// FIX-075. Undo brings a forgotten node back with its connection: the registry
+// entry that Forget removed is put back, so the node is reachable without an
+// edit or a restart.
+
+// reachableNode replaces the fixture's node with one whose daemon answers.
+func reachableNode(t *testing.T, s *Server) {
+	t.Helper()
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("API-Version", "1.44")
+		if strings.HasSuffix(r.URL.Path, "/containers/json") {
+			_, _ = w.Write([]byte(`[{"Id":"c1","Names":["/app"],"State":"running","Image":"app:1"}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(daemon.Close)
+	s.cfg = &config.Config{EncryptionKey: make([]byte, 32)}
+	s.watchers = map[string]context.CancelFunc{}
+	node := &store.Node{ID: deletionNode, Name: "gone", Transport: dockercli.TransportTCPProxy, Address: "tcp://" + daemon.Listener.Addr().String()}
+	if err := s.store.UpsertNode(node); err != nil {
+		t.Fatal(err)
+	}
+	s.connectNode(node)
+}
+
+func nodeRequest(method string) *http.Request {
+	request := httptest.NewRequest(method, "/api/nodes/"+deletionNode, nil)
+	request.SetPathValue("id", deletionNode)
+	return request
+}
+
+func forget(t *testing.T, s *Server) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.handleDeleteNode(rec, nodeRequest(http.MethodDelete))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forget = %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := s.reg.Get(deletionNode); err == nil {
+		t.Fatal("a forgotten node must not stay connected")
+	}
+}
+
+func undo(s *Server) int {
+	rec := httptest.NewRecorder()
+	s.handleRestoreNode(rec, nodeRequest(http.MethodPost))
+	return rec.Code
+}
+
+func containersOn(t *testing.T, s *Server) (int, error) {
+	t.Helper()
+	cli, err := s.reg.Get(deletionNode)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	listed, err := dockercli.ListContainers(ctx, cli)
+	return len(listed), err
+}
+
+func watchersOf(s *Server) int {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	return len(s.watchers)
+}
+
+// watchersSettleAt waits for the node's background start-up to reach that many
+// watchers, and reports whether it did.
+func watchersSettleAt(s *Server, want int) bool {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if watchersOf(s) == want {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+func TestUndoReconnectsAForgottenNode(t *testing.T) {
+	s := purgeTestServer(t)
+	reachableNode(t, s)
+	forget(t, s)
+
+	if code := undo(s); code != http.StatusOK {
+		t.Fatalf("undo = %d", code)
+	}
+
+	if listed, err := containersOn(t, s); err != nil || listed != 1 {
+		t.Fatalf("the node's inventory must be readable again without an edit or a restart: listed=%d err=%v", listed, err)
+	}
+	if !watchersSettleAt(s, 1) {
+		t.Errorf("one watcher for the one node, got %d", watchersOf(s))
+	}
+	// A second Undo changes nothing.
+	if code := undo(s); code != http.StatusOK {
+		t.Errorf("a repeated undo: code=%d", code)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if watchers := watchersOf(s); watchers != 1 {
+		t.Errorf("a repeated undo must not start a second watcher, got %d", watchers)
+	}
+	s.stopWatcher(deletionNode)
+	node, err := s.store.GetNode(deletionNode)
+	if err != nil || node.Name != "gone" {
+		t.Errorf("the node keeps its identity and settings: %+v err=%v", node, err)
+	}
+}
+
+func TestUndoIsRefusedOncePermanentRemovalHasBegun(t *testing.T) {
+	s := purgeTestServer(t)
+	reachableNode(t, s)
+	forget(t, s)
+	if !s.beginNodeRemoval(deletionNode) {
+		t.Fatal("a forgotten node can be claimed for removal")
+	}
+
+	if code := undo(s); code != http.StatusNotFound {
+		t.Errorf("undo during the removal = %d, want 404", code)
+	}
+	if _, err := s.reg.Get(deletionNode); err == nil {
+		t.Error("a node that is being removed must not be reconnected")
+	}
+	if forgotten, _ := s.store.NodeForgotten(deletionNode); !forgotten {
+		t.Error("the refused undo must leave the node forgotten")
+	}
+}
+
+func TestAnUndoThatGotInFirstStopsThePermanentRemoval(t *testing.T) {
+	s := purgeTestServer(t)
+	reachableNode(t, s)
+	forget(t, s)
+	if code := undo(s); code != http.StatusOK {
+		t.Fatalf("undo = %d", code)
+	}
+	watchersSettleAt(s, 1)
+	s.stopWatcher(deletionNode)
+
+	// The sweep had already listed the node as expired when the Undo arrived.
+	s.purgeNode(deletionNode)
+
+	if _, err := s.store.GetNode(deletionNode); err != nil {
+		t.Fatalf("the recovered node was removed anyway: %v", err)
+	}
+	if _, err := containersOn(t, s); err != nil {
+		t.Errorf("and it must still be connected: %v", err)
+	}
+}
+
+func TestNoConnectionIsLeftAfterTheFinalRemoval(t *testing.T) {
+	s := purgeTestServer(t)
+	reachableNode(t, s)
+	forget(t, s)
+
+	s.purgeNode(deletionNode)
+
+	if _, err := s.store.GetNode(deletionNode); err == nil {
+		t.Fatal("the node should be gone")
+	}
+	if _, err := s.reg.Get(deletionNode); err == nil {
+		t.Error("a removed node must have no registration left")
+	}
+	if code := undo(s); code != http.StatusNotFound {
+		t.Errorf("undo after the removal = %d, want 404", code)
+	}
+	if watchersOf(s) != 0 {
+		t.Errorf("no watcher for a node that is gone, got %d", watchersOf(s))
+	}
+}
+
+const (
+	purgeFallbackOwner = "owner1"
+	purgeThirdNode     = "third1"
+)
+
+// purgeFixture is a forgotten node with what the audit found left behind: a
+// standby in each role, a helper-image pin and a label marker.
+func purgeFixture(t *testing.T) *Server {
+	t.Helper()
+	s := purgeTestServer(t)
+	for _, id := range []string{purgeFallbackOwner, purgeThirdNode} {
+		if err := s.store.UpsertNode(&store.Node{ID: id, Name: id, Transport: "ssh", Address: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, standby := range []struct{ node, target, fallback string }{
+		{deletionNode, "db", purgeThirdNode},
+		{purgeFallbackOwner, "web", deletionNode},
+	} {
+		if err := s.store.SetStandby(standby.node, standby.target, standby.fallback, 7); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"sidecar.pin." + deletionNode, labelMarkerKey(deletionNode, "db")} {
+		if err := s.store.SetSetting(key, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.saveAutosnap(map[string]bool{autosnapKey(deletionNode, "db"): true, autosnapKey(purgeFallbackOwner, "web"): true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.SoftDeleteNode(deletionNode); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func purgeAudited(t *testing.T, s *Server) bool {
+	t.Helper()
+	audited, err := s.store.AuditHas("node.purge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return audited
+}
+
+func TestAPurgedNodeLeavesNoStandbyPinOrMarker(t *testing.T) {
+	s := purgeFixture(t)
+
+	s.purgeNode(deletionNode)
+	s.outbound.Wait()
+
+	if _, err := s.store.GetStandby(deletionNode, "db"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the purged node's own standby is still there: %v", err)
+	}
+	for _, key := range []string{"sidecar.pin." + deletionNode, labelMarkerKey(deletionNode, "db")} {
+		if value, _ := s.store.GetSetting(key, ""); value != "" {
+			t.Errorf("setting %q survived the purge", key)
+		}
+	}
+	protected := s.loadAutosnap()
+	if protected[autosnapKey(deletionNode, "db")] || !protected[autosnapKey(purgeFallbackOwner, "web")] {
+		t.Fatalf("event-snapshot list after the purge: %v", protected)
+	}
+	lost, err := s.store.GetStandby(purgeFallbackOwner, "web")
+	if err != nil || lost.LastOK || lost.LastDetail != store.StandbyFallbackRemovedDetail {
+		t.Fatalf("the standby that lost its fallback: %+v, %v", lost, err)
+	}
+	if due := overdueStandby([]*store.Standby{lost}, time.Now().Unix()); len(due) != 0 {
+		t.Fatal("a standby with no fallback must not be queued for a rehearsal the moment its server is removed")
+	}
+	alerts, err := s.store.ListAlerts(true, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	told := false
+	for _, alert := range alerts {
+		told = told || strings.Contains(alert.Title, "Standby has no fallback server") && strings.Contains(alert.Message, purgeFallbackOwner+"/web")
+	}
+	if !told {
+		t.Fatalf("the owner of the affected standby was not told: %+v", alerts)
+	}
+	if !purgeAudited(t, s) {
+		t.Fatal("the purge was not recorded")
+	}
+}
+
+// The catalog refuses part of the cleanup: the purge is not announced, the node
+// stays forgotten, and the next sweep finishes it.
+func TestAPurgeThatCannotFinishIsNotAnnouncedAndIsRetried(t *testing.T) {
+	s := purgeFixture(t)
+	if err := s.store.SetSetting(criticalSetting, "not a map"); err != nil {
+		t.Fatal(err)
+	}
+
+	s.purgeNode(deletionNode)
+
+	if forgotten, _ := s.store.NodeForgotten(deletionNode); !forgotten {
+		t.Fatal("the node must stay forgotten so the purge is tried again")
+	}
+	if purgeAudited(t, s) {
+		t.Fatal("a purge that did not finish was recorded as done")
+	}
+	if _, err := s.store.GetStandby(deletionNode, "db"); err != nil {
+		t.Fatalf("a purge that did not finish removed part of the node's data: %v", err)
+	}
+
+	if err := s.store.SetSetting(criticalSetting, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	s.purgeNode(deletionNode)
+	s.outbound.Wait()
+
+	if _, err := s.store.GetNode(deletionNode); err == nil {
+		t.Fatal("the retry did not remove the node")
+	}
+	if !purgeAudited(t, s) {
+		t.Fatal("the finished purge was not recorded")
+	}
+}
+
+func TestUndoBeforeThePurgeKeepsStandbysAndSettings(t *testing.T) {
+	s := purgeFixture(t)
+	if err := s.store.RestoreNode(deletionNode); err != nil {
+		t.Fatal(err)
+	}
+
+	s.purgeNode(deletionNode)
+
+	if _, err := s.store.GetStandby(deletionNode, "db"); err != nil {
+		t.Fatalf("a node that was brought back lost its standby: %v", err)
+	}
+	if kept, err := s.store.GetStandby(purgeFallbackOwner, "web"); err != nil || kept.LastDetail != "" {
+		t.Fatalf("a standby that uses the node as fallback was marked: %+v, %v", kept, err)
+	}
+	if value, _ := s.store.GetSetting("sidecar.pin."+deletionNode, ""); value == "" {
+		t.Fatal("a node that was brought back lost its pin")
 	}
 }

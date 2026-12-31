@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,32 @@ func (s *Server) fsUsageFor(ctx context.Context, nodeID, hostPath string) (docke
 	s.fsUsage.entries[key] = fsUsageEntry{usage: usage, at: now, err: err}
 	s.fsUsage.mu.Unlock()
 	return usage, err
+}
+
+// capacityRefusal is the aggregate verdict that stops a stack restore before it
+// starts (FIX-032): the selection's payload does not fit the destination with
+// the margin kept. It is the same sum the plan showed, for the same selection
+// and the same folders, so the page and the server cannot disagree. Nil when
+// the restore may go on: it fits, nothing could be measured, or it writes only
+// the stack's files, whose size this sum does not describe.
+func (s *Server) capacityRefusal(ctx context.Context, targetNodeID string, selected []backup.StackPlanEntry, filesOnly bool, hostBase, fromPath, toPath string) *backup.RestoreCapacity {
+	if filesOnly {
+		return nil
+	}
+	if strings.TrimSpace(hostBase) == "" {
+		hostBase, _ = s.store.GetSetting("restore.host_base_dir", "")
+	}
+	capacity := s.restoreCapacity(ctx, targetNodeID, selected, hostBase, fromPath, toPath)
+	if capacity == nil || !capacity.Refuse {
+		return nil
+	}
+	return capacity
+}
+
+// capacityRefusalMessage words the refusal with the numbers behind it.
+func capacityRefusalMessage(c *backup.RestoreCapacity) string {
+	return fmt.Sprintf("restore blocked: not enough room on the destination disk. It would write %s into %s, which has %s free, and would leave %s; at least %s must stay free. Free space there, restore fewer services, or choose another folder.",
+		humanBytes(c.PayloadBytes), c.Path, humanBytes(c.FreeBytes), humanBytes(c.AfterBytes), humanBytes(c.MarginBytes))
 }
 
 // restoreCapacity sums what this selection will write and measures where it goes.

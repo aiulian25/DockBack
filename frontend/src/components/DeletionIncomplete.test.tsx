@@ -60,6 +60,18 @@ describe("DeletionIncomplete", () => {
     expect(text).toContain("can no longer be restored");
   });
 
+  it("says the copies could not be loaded instead of loading forever, and loads on retry", async () => {
+    const read = vi.spyOn(api, "backup").mockRejectedValue(new Error("offline"));
+    await open();
+    expect(dialog().textContent).toContain("Couldn't load which copies are still stored");
+    expect(dialog().textContent).not.toContain("Loading…");
+
+    read.mockResolvedValue(deletingBackup());
+    await act(async () => button("Try again").click());
+    expect(dialog().textContent).toContain(LOCKED_COPY);
+    expect(dialog().textContent).not.toContain("Couldn't load");
+  });
+
   it("closes once a retry removes the last copy", async () => {
     const retry = vi.spyOn(api, "deleteBackup").mockResolvedValue({ status: "deleted" });
     await open();

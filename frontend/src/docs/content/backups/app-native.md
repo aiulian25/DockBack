@@ -36,7 +36,7 @@ So you can define a working profile once and reuse it on the same app running on
 
 Copy/Paste solves one profile at a time. When you run the same app on several containers or several nodes, promote the recipe to a **named preset** in *Settings → Backups → App-native export presets*:
 
-- **Add preset** — give it a name ("Nextcloud occ export"), the export directory, the export and import commands, and optionally a run-as user.
+- **Add preset** — give it a name ("Nextcloud occ export"), the export directory, the export and import commands, and optionally a run-as user. That user runs the **whole recipe**: the export at backup time, and the import and the check after a restore. It is recorded in each backup, so a restore uses the user the backup was made with even if the recipe has changed since. A backup made before this was recorded, and a recipe that names no user, run the import and the check as the container's default user.
 - **Image match** (optional) — a substring of the image reference, e.g. `nextcloud`. Any container whose image contains it is offered your preset automatically. Leave it blank to keep the preset library-only: applied by hand, never claiming an image on its own.
 - On a container's page, **Use preset…** above the export fields fills them in. It only fills — you review the commands and press *Save export profile* yourself.
 

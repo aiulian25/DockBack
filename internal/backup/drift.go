@@ -25,6 +25,9 @@ import (
 type DriftReport struct {
 	Changed bool     `json:"changed"`
 	Fields  []string `json:"fields,omitempty"`
+	// Unavailable says why no comparison was made. Changed is then false because
+	// nothing is known, not because nothing changed (FIX-030).
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // driftSections fixes the comparison sections and their user-facing labels.

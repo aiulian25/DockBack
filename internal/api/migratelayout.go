@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -18,13 +19,16 @@ import (
 
 // migrateLayoutState is the job's live progress, returned by the GET endpoint.
 type migrateLayoutState struct {
-	Running     bool  `json:"running"`
-	Total       int   `json:"total"`
-	Moved       int   `json:"moved"`
-	SkippedWORM int   `json:"skipped_worm"`
-	Failed      int   `json:"failed"`
-	Remaining   int   `json:"remaining"`
-	StartedAt   int64 `json:"started_at,omitempty"`
+	Running     bool `json:"running"`
+	Total       int  `json:"total"`
+	Moved       int  `json:"moved"`
+	SkippedWORM int  `json:"skipped_worm"`
+	// SkippedVersioned counts backups left in place because a copy is pinned to
+	// an object version a move would not carry over (FIX-081).
+	SkippedVersioned int   `json:"skipped_versioned"`
+	Failed           int   `json:"failed"`
+	Remaining        int   `json:"remaining"`
+	StartedAt        int64 `json:"started_at,omitempty"`
 }
 
 // migrateCandidate pairs a row with its parsed manifest + target key.
@@ -53,6 +57,13 @@ func migrateLayoutCandidates(all []*store.Backup) []migrateCandidate {
 	return out
 }
 
+// layoutMigrationCandidates finds every backup still stored under the old
+// layout, wherever it is in the catalog (FIX-022): an old archive behind
+// 100,000 newer ones used to be left out, and the status read "none remaining".
+func (s *Server) layoutMigrationCandidates() ([]migrateCandidate, error) {
+	return collectFromCatalog(s.store, store.FullBackups, "", migrateLayoutCandidates)
+}
+
 func (s *Server) migrateLayoutGet() migrateLayoutState {
 	s.migrateMu.Lock()
 	defer s.migrateMu.Unlock()
@@ -65,8 +76,8 @@ func (s *Server) migrateLayoutGet() migrateLayoutState {
 func (s *Server) handleMigrateLayoutStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.migrateLayoutGet()
 	if !st.Running {
-		if all, err := s.store.ListBackups("", 100000); err == nil {
-			st.Remaining = len(migrateLayoutCandidates(all))
+		if cands, err := s.layoutMigrationCandidates(); err == nil {
+			st.Remaining = len(cands)
 		}
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -75,12 +86,11 @@ func (s *Server) handleMigrateLayoutStatus(w http.ResponseWriter, r *http.Reques
 // handleMigrateLayout — POST /api/maintenance/migrate-layout (auth+csrf,
 // audited). Starts the background sweep; 409 while one is running.
 func (s *Server) handleMigrateLayout(w http.ResponseWriter, r *http.Request) {
-	all, err := s.store.ListBackups("", 100000)
+	cands, err := s.layoutMigrationCandidates()
 	if err != nil {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cands := migrateLayoutCandidates(all)
 
 	s.migrateMu.Lock()
 	if s.migrateLayout.Running {
@@ -113,6 +123,9 @@ func (s *Server) handleMigrateLayout(w http.ResponseWriter, r *http.Request) {
 			moved, worm, merr := s.engine.MigrateBackupLayout(ctx, b, c.newKey)
 			cancel()
 			switch {
+			case errors.Is(merr, backup.ErrVersionedLayoutMove):
+				s.migrateBump(func(st *migrateLayoutState) { st.SkippedVersioned++; st.Remaining-- })
+				s.logSink("migrate", "INFO", fmt.Sprintf("Layout migration: %s (%s) left where it is — %v", b.TargetName, b.ID, merr))
 			case merr != nil:
 				s.migrateBump(func(st *migrateLayoutState) { st.Failed++; st.Remaining-- })
 				s.logSink("migrate", "ERR", fmt.Sprintf("Layout migration: %s (%s) failed: %v — old objects kept", b.TargetName, b.ID, merr))
@@ -127,8 +140,8 @@ func (s *Server) handleMigrateLayout(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		st := s.migrateLayoutGet()
-		s.logSink("migrate", "INFO", fmt.Sprintf("Layout migration finished — %d moved, %d skipped (immutable), %d failed of %d.", st.Moved, st.SkippedWORM, st.Failed, st.Total))
-		_ = s.store.Audit("migrate", "maintenance.migrate_layout.done", "", fmt.Sprintf("moved=%d skipped_worm=%d failed=%d total=%d", st.Moved, st.SkippedWORM, st.Failed, st.Total))
+		s.logSink("migrate", "INFO", fmt.Sprintf("Layout migration finished — %d moved, %d skipped (immutable), %d left in place (pinned to an object version), %d failed of %d.", st.Moved, st.SkippedWORM, st.SkippedVersioned, st.Failed, st.Total))
+		_ = s.store.Audit("migrate", "maintenance.migrate_layout.done", "", fmt.Sprintf("moved=%d skipped_worm=%d skipped_versioned=%d failed=%d total=%d", st.Moved, st.SkippedWORM, st.SkippedVersioned, st.Failed, st.Total))
 	}()
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started", "candidates": len(cands)})

@@ -392,6 +392,28 @@ has_own_marker() { [ "$(marker_in "$1")" = "$(owner_marker "$1" "$2")" ]; }
 # file_in <volume or host folder> <file> — a file's content, read without the container.
 file_in() { docker run --rm -v "$1":/owned:ro alpine cat "/owned/$2" 2>/dev/null | tr -d '[:space:]'; }
 
+# A fixture's data is written once its container runs, and never by the command
+# the container starts with. A restore starts the container again, and a file
+# its command wrote back would then pass for one the restore brought back.
+
+# holds_exactly <volume or host folder> <file> <line> — whether the file is that one line, byte for byte.
+holds_exactly() {
+  local held wanted
+  held="$(docker run --rm -v "$1":/owned:ro alpine sha256sum "/owned/$2" 2>/dev/null | cut -d' ' -f1)"
+  wanted="$(printf '%s\n' "$3" | sha256sum | cut -d' ' -f1)"
+  [ "$held" = "$wanted" ]
+}
+
+# restarted_and_unchanged <container> <volume or host folder> <file> <line> — the
+# control for a restore that follows: the container is started again without
+# one, and the file has to stay as it was changed.
+FIXTURE_STOP_SECONDS=1
+restarted_and_unchanged() {
+  docker restart -t "$FIXTURE_STOP_SECONDS" "$1" >/dev/null
+  holds_exactly "$2" "$3" "$4" \
+    || fail "the test is void: starting $1 again changed $3, so a restore could not be told from a restart"
+}
+
 # fingerprint_of <volume or host folder> — one hash over every entry's name, type,
 # mode, owner, link target and bytes.
 fingerprint_of() {
@@ -1220,9 +1242,10 @@ table_hashes() {
 case_sentinel() {
   step "Create throwaway target container with sentinel '$SENTINEL'"
   docker volume create "$VOL" >/dev/null
-  docker run -d --name "$TARGET" -v "$VOL":/data alpine sh -c "echo '$SENTINEL' > /data/sentinel; sleep 600" >/dev/null
+  docker run -d --name "$TARGET" -v "$VOL":/data alpine sleep 600 >/dev/null
+  docker exec "$TARGET" sh -c "echo '$SENTINEL' > /data/sentinel"
   readvol() { docker run --rm -v "$VOL":/d:ro alpine cat /d/sentinel 2>/dev/null | tr -d '[:space:]'; }
-  [ "$(readvol)" = "$SENTINEL" ] || fail "sentinel not written"
+  holds_exactly "$VOL" sentinel "$SENTINEL" || fail "sentinel not written"
 
   step "Find the target container on the local node"
   local CID BID
@@ -1235,6 +1258,7 @@ case_sentinel() {
 
   step "Recover the archive WITHOUT DockBack (F35: dockback-recover.py on the host)"
   E2E_PROJECT="$PROJECT" E2E_COMPOSE_FILE="scripts/e2e.compose.yml" \
+    E2E_BACKUP_ID="$BID" E2E_ARCHIVE_KEY="$(catalog_field "$BID" 'd["storage_key"]')" \
     bash scripts/test-recover.sh "$TARGET" || fail "offline recovery (dockback-recover.py) failed"
 
   step "TAMPER the volume — SAME SIZE, different bytes (R5 §9.3's defeat of manifests)"
@@ -1249,19 +1273,16 @@ case_sentinel() {
   [ "${#TAMPERED}" = "${#SENTINEL}" ] || fail "the tamper changed the size, which is not the case being tested"
   echo "  tampered in place: ${#SENTINEL} bytes before and after"
 
-  step "Restore the backup into the target"
-  curl -fsS "${auth[@]}" -X POST "$BASE/api/backups/$BID/restore" \
-    -d "{\"node_id\":\"local\",\"target_id\":\"$CID\",\"volumes\":true,\"database\":false,\"confirm\":true}" >/dev/null
+  step "Control: started again without a restore, the target still holds the tampered bytes"
+  restarted_and_unchanged "$TARGET" "$VOL" sentinel "$TAMPERED"
+  echo "  a restart alone brings nothing back"
 
-  step "Wait for the original sentinel to return"
-  ok=""
-  for i in $(seq 1 60); do
-    cur="$(readvol || true)"
-    echo "  [$i] sentinel=$cur"
-    if [ "$cur" = "$SENTINEL" ]; then ok=1; break; fi
-    sleep 3
-  done
-  [ -n "$ok" ] || fail "restore did not bring back the original data (got '$(readvol)')"
+  step "Restore the backup into the target, and wait for that restore's own record to say it ended well"
+  finished_restore "$BID" "\"node_id\":\"local\",\"target_id\":\"$CID\",\"volumes\":true,\"database\":false"
+
+  step "The original sentinel is back, byte for byte"
+  holds_exactly "$VOL" sentinel "$SENTINEL" || fail "restore did not bring back the original data (got '$(readvol)')"
+  echo "  sentinel=$(readvol)"
 
   # #1: the empty-data guard refuses to start a container whose restored mounts are
   # empty where the backup recorded data. This run round-tripped its data, so the
@@ -2071,6 +2092,8 @@ case_revert_rollback() {
 
 case_shutdown_holds() {
   local OPERATOR_PAUSED="$TARGET-operator" APP="$PROJECT-backup-app-1" LARGE_FILE_MB=400 i
+  # Ninety seconds, looked at five times a second.
+  local EXIT_WAIT_FIFTHS=450 EXIT_TOOK=""
   EXTRA_CONTAINERS+=("$OPERATOR_PAUSED")
   is_paused() { [ "$(docker inspect -f '{{.State.Paused}}' "$1")" = "true" ]; }
 
@@ -2094,10 +2117,17 @@ case_shutdown_holds() {
       [ "$i" = 1500 ] && fail "the backup never paused the container"
       sleep 0.1
     done
+    local sent
+    sent="$(date +%s.%N)"
     docker kill -s "$1" "$APP" >/dev/null
-    for i in $(seq 1 90); do
-      [ "$(docker inspect -f '{{.State.Running}}' "$APP")" = "false" ] && return 0
-      sleep 1
+    for i in $(seq 1 "$EXIT_WAIT_FIFTHS"); do
+      if [ "$(docker inspect -f '{{.State.Running}}' "$APP")" = "false" ]; then
+        # How long the exit took is what says whether Docker's default of ten
+        # seconds between SIGTERM and SIGKILL would have cut this drain short.
+        EXIT_TOOK="$(python3 -c 'import sys; print("%.1f" % (float(sys.argv[2]) - float(sys.argv[1])))' "$sent" "$(date +%s.%N)")"
+        return 0
+      fi
+      sleep 0.2
     done
     fail "DockBack did not exit after $1"
   }
@@ -2106,7 +2136,7 @@ case_shutdown_holds() {
   stop_during_hold TERM
   is_paused "$TARGET" && fail "DockBack exited on SIGTERM and left the container paused"
   [ "$(docker inspect -f '{{.State.ExitCode}}' "$APP")" = "0" ] || fail "a clean drain should exit 0, got $(docker inspect -f '{{.State.ExitCode}}' "$APP")"
-  echo "  released, and DockBack exited cleanly"
+  echo "  released, and DockBack exited cleanly, ${EXIT_TOOK}s after SIGTERM"
 
   step "Bring DockBack back; the interrupted backup runs again and pauses again"
   docker start "$APP" >/dev/null
@@ -3030,7 +3060,8 @@ case_shared_writers() {
   heartbeat() { file_in "$WRITER_VOLUME" heartbeat; }
 
   step "Two containers write to one folder, and only one of them is backed up"
-  docker run -d --name "$TARGET" -v "$SHARED":/data alpine sh -c 'echo first > /data/generation; exec sleep 900' >/dev/null
+  docker run -d --name "$TARGET" -v "$SHARED":/data alpine sleep 900 >/dev/null
+  docker exec "$TARGET" sh -c 'echo first > /data/generation'
   docker run -d --name "$WRITER" -v "$SHARED":/data -v "$WRITER_VOLUME":/own alpine sh -c \
     'n=0; while true; do n=$((n+1)); echo "$n" >> /data/writer.log; echo "$n" > /own/heartbeat; sleep 0.2; done' >/dev/null
   # By their exact names: the writer's begins with the target's.
@@ -3071,6 +3102,7 @@ case_shared_writers() {
 
   step "A restore in place brings the target's data back, and still leaves the other writer alone"
   docker exec "$TARGET" sh -c 'echo second > /data/generation'
+  restarted_and_unchanged "$TARGET" "$SHARED" generation second
   SINCE="$(date +%s)"
   EXECUTION="$(begin_restore "$BID" "\"node_id\":\"local\",\"target_id\":\"$CID\",\"volumes\":true,\"database\":false,\"snapshot\":true")"
   OUTCOME="$(await_restore "$BID" "$EXECUTION")"
@@ -3081,7 +3113,7 @@ case_shared_writers() {
     run_log "$BID" | tail -n 14 | cut -c1-400
     fail "a restore in place beside another writer should work, or refuse before it touches anything"
   fi
-  [ "$(tr -d '[:space:]' < "$SHARED/generation")" = "first" ] || fail "the target's data did not come back: $(cat "$SHARED/generation")"
+  holds_exactly "$SHARED" generation first || fail "the target's data did not come back: $(cat "$SHARED/generation")"
   has_own_marker "$SHARED" "$ROLE_TARGET" || fail "the shared folder's marker is not its own: $(marker_in "$SHARED")"
   [ -z "$(disturbances "$WRITER" "$SINCE")" ] || fail "the restore disturbed the other writer: $(disturbances "$WRITER" "$SINCE")"
   has_own_marker "$WRITER_VOLUME" "$ROLE_BYSTANDER" || fail "the other writer's own volume lost its marker: $(marker_in "$WRITER_VOLUME")"
@@ -3379,7 +3411,8 @@ case_create_refused() {
   EXTRA_NETWORKS+=("$SECOND_NETWORK")
   owned_volume "$VOL" "$ROLE_TARGET"
   docker network create "$SECOND_NETWORK" >/dev/null
-  docker run -d --name "$TARGET" -v "$VOL":/data alpine sh -c 'echo first > /data/generation; exec sleep 900' >/dev/null
+  docker run -d --name "$TARGET" -v "$VOL":/data alpine sleep 900 >/dev/null
+  docker exec "$TARGET" sh -c 'echo first > /data/generation'
   docker network connect "$SECOND_NETWORK" "$TARGET"
   networks_of() { docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$TARGET"; }
   restore_with_recreate() { printf '"node_id":"local","target_id":"%s","volumes":true,"database":false,"snapshot":true,"recreate":true' "$CID"; }
@@ -3403,6 +3436,7 @@ case_create_refused() {
   CID="$(find_container "$TARGET")"
   BID="$(verified_backup local "$CID")"
   docker exec "$TARGET" sh -c 'echo second > /data/generation'
+  restarted_and_unchanged "$TARGET" "$VOL" generation second
   DOCKER_ID="$(docker inspect -f '{{.Id}}' "$TARGET")"
   NETWORKS_BEFORE="$(networks_of)"
 
@@ -3420,7 +3454,7 @@ case_create_refused() {
   proxy_refuses
   reload_proxy
   finished_restore "$BID" "$(restore_with_recreate)"
-  [ "$(file_in "$VOL" generation)" = "first" ] || fail "the backup's data did not come back: '$(file_in "$VOL" generation)'"
+  holds_exactly "$VOL" generation first || fail "the backup's data did not come back: '$(file_in "$VOL" generation)'"
   [ "$(networks_of)" = "$NETWORKS_BEFORE" ] || fail "the recreated container is not on the networks it had: $(networks_of)"
   has_own_marker "$VOL" "$ROLE_TARGET" || fail "the volume's marker is not its own: $(marker_in "$VOL")"
 
@@ -3696,14 +3730,17 @@ case_mutual_tls_host() {
 
   step "A container of that host, backed up over that connection"
   on_second owned_volume "$VOL" "$SECOND_HOST_ROLE_SECOND"
-  on_second docker run -d --name "$TARGET" -v "$VOL":/data "$SECOND_HOST_FIXTURE_IMAGE" sh -c 'echo from-the-second-host > /data/origin; exec sleep 900' >/dev/null
+  on_second docker run -d --name "$TARGET" -v "$VOL":/data "$SECOND_HOST_FIXTURE_IMAGE" sleep 900 >/dev/null
+  on_second docker exec "$TARGET" sh -c 'echo from-the-second-host > /data/origin'
   BID="$(verified_backup "$NODE" "$(app_id_on "$NODE" "$TARGET")")"
   PRINT="$(on_second fingerprint_of "$VOL")"
 
   step "Lose its data there, and restore it over that connection"
   on_second docker exec "$TARGET" sh -c 'echo lost > /data/origin'
+  on_second restarted_and_unchanged "$TARGET" "$VOL" origin lost
   finished_restore "$BID" "\"node_id\":\"$NODE\",\"target_id\":\"$(app_id_on "$NODE" "$TARGET")\",\"volumes\":true,\"database\":false,\"snapshot\":false"
   [ "$(on_second fingerprint_of "$VOL")" = "$PRINT" ] || fail "the data did not come back over mutual TLS"
+  on_second holds_exactly "$VOL" origin from-the-second-host || fail "the restored file is not the one that was backed up"
   [ "$(on_second marker_in "$VOL")" = "$(owner_marker "$VOL" "$SECOND_HOST_ROLE_SECOND")" ] || fail "the volume's marker is not its own: $(on_second marker_in "$VOL")"
 
   printf '\033[1;32mE2E PASSED (mutual-tls-host): a host reached over mutual TLS was backed up and restored over that connection.\033[0m\n'
@@ -3744,7 +3781,8 @@ case_object_lock() {
   VERSIONED="$(add_bucket "$VERSIONED_NAME" "$VERSIONED_BUCKET")" || fail "could not add the versioned destination"
   LOCKED="$(add_bucket "$LOCKED_NAME" "$LOCKED_BUCKET" "\"object_lock\":\"$LOCK_MODE\",\"lock_days\":\"$LOCK_DAYS\"")" || fail "could not add the locked destination"
   owned_volume "$VOL" "$ROLE_TARGET"
-  docker run -d --name "$TARGET" -v "$VOL":/data alpine sh -c 'echo first > /data/generation; exec sleep 900' >/dev/null
+  docker run -d --name "$TARGET" -v "$VOL":/data alpine sleep 900 >/dev/null
+  docker exec "$TARGET" sh -c 'echo first > /data/generation'
   CID="$(find_container "$TARGET")"
 
   step "Versions: a copy in the versioned bucket is recorded with the version the bucket gave it"
@@ -3757,8 +3795,9 @@ case_object_lock() {
     || fail "could not write a newer object at the key"
   s3api delete-object --bucket "$VERSIONED_BUCKET" --key "$KEY" >/dev/null || fail "could not put a delete marker on the key"
   docker exec "$TARGET" sh -c 'echo second > /data/generation'
+  restarted_and_unchanged "$TARGET" "$VOL" generation second
   finished_restore "$BID" "\"node_id\":\"local\",\"target_id\":\"$CID\",\"volumes\":true,\"database\":false,\"snapshot\":false,\"source\":\"$VERSIONED\""
-  [ "$(file_in "$VOL" generation)" = "first" ] || fail "the restore from the versioned bucket did not bring the backup's data back"
+  holds_exactly "$VOL" generation first || fail "the restore from the versioned bucket did not bring the backup's data back"
   has_own_marker "$VOL" "$ROLE_TARGET" || fail "the volume's marker is not its own: $(marker_in "$VOL")"
 
   step "Deleting the backup removes the version on record, and no other"
@@ -4335,8 +4374,9 @@ case_adopted_versions() {
   version_is_recorded() { [ "$(recorded_version)" = "$VERSION" ] || fail "the catalog holds version '$(recorded_version)' for the copy, and the bucket gave it $VERSION"; }
   comes_back() {
     docker exec "$TARGET" sh -c 'echo second > /data/generation'
+    restarted_and_unchanged "$TARGET" "$VOL" generation second
     finished_restore "$BID" "\"node_id\":\"local\",\"target_id\":\"$CID\",\"volumes\":true,\"database\":false,\"snapshot\":false,\"source\":\"$DEST\""
-    [ "$(file_in "$VOL" generation)" = "first" ] || fail "the backup's data did not come back: '$(file_in "$VOL" generation)'"
+    holds_exactly "$VOL" generation first || fail "the backup's data did not come back: '$(file_in "$VOL" generation)'"
   }
   bucket_still_holds_it() { [ -n "$(version_field "$BUCKET" "$VERSION" VersionId)" ] || fail "the test is void: the bucket no longer holds the version"; }
   said_behind_marker() {
@@ -4353,7 +4393,8 @@ case_adopted_versions() {
   s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled || fail "could not turn versioning on"
   DEST="$(add_bucket "$BUCKET_NAME" "$BUCKET")" || fail "could not add the bucket"
   owned_volume "$VOL" "$ROLE_TARGET"
-  docker run -d --name "$TARGET" -v "$VOL":/data alpine sh -c 'echo first > /data/generation; exec sleep 3600' >/dev/null
+  docker run -d --name "$TARGET" -v "$VOL":/data alpine sleep 3600 >/dev/null
+  docker exec "$TARGET" sh -c 'echo first > /data/generation'
   CID="$(find_container "$TARGET")"
   BID="$(verified_backup local "$CID")"
   api POST "/api/backups/$BID/mirror" "{\"destinations\":[\"$DEST\"]}" >/dev/null
@@ -5096,7 +5137,7 @@ backup_ends_as() { [ "$(await_backup "$1")" = "$2" ]; }
 # the volume holds what the backup held.
 restore_brings_back() {
   finished_restore "$1" "\"node_id\":\"local\",\"target_id\":\"$2\",\"volumes\":true,\"database\":false,\"snapshot\":true"
-  [ "$(file_in "$VOL" sentinel.txt)" = "$SENTINEL" ]
+  holds_exactly "$VOL" sentinel.txt "$SENTINEL"
 }
 
 case_shipped_limits() {
@@ -5146,12 +5187,14 @@ case_shipped_limits() {
 
   step "A backup, its check and a restore in place, under those limits and with its system calls written down"
   docker volume create "$VOL" >/dev/null
-  docker run -d --name "$TARGET" -v "$VOL":/data alpine sh -c "echo '$SENTINEL' > /data/sentinel.txt; sleep 3600" >/dev/null
+  docker run -d --name "$TARGET" -v "$VOL":/data alpine sleep 3600 >/dev/null
+  docker exec "$TARGET" sh -c "echo '$SENTINEL' > /data/sentinel.txt"
   CID="$(find_container "$TARGET")"
   trace "$SYSTEM_CALLS_AT_WORK" "$(app_process)"
   BID="$(start_backup local "$CID" '"pause_mode":"stop"')"
   cell "$work" "a backup made with the container stopped passes its check" backup_ends_as "$BID" "success/verified"
   docker exec "$TARGET" sh -c 'echo CHANGED > /data/sentinel.txt'
+  restarted_and_unchanged "$TARGET" "$VOL" sentinel.txt CHANGED
   cell "$work" "a restore in place brings the data back" restore_brings_back "$BID" "$CID"
   end_trace
 

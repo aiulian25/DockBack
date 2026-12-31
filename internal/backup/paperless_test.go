@@ -13,18 +13,22 @@ import (
 // ("fewer than captured is a failure") that restore FAILED. It is a perfectly
 // good backup of a task broker.
 func TestRedisImportVerdictExpiredKeysAreNotLoss(t *testing.T) {
-	exp := DumpExpect{Keys: 8, VolatileKeys: 5}
+	exp := DumpExpect{Keys: 8, VolatileKeys: 5, VolatileKnown: true}
 	fail, note := redisImportVerdict(exp, 3)
 	if fail != nil {
-		t.Fatalf("every key that could not expire came back — this must not fail: %v", fail)
+		t.Fatalf("as many keys came back as could not expire — this must not fail: %v", fail)
 	}
 	if note == "" {
 		t.Fatal("the numbers should still be explained rather than passing in silence")
 	}
-	for _, want := range []string{"3 of the 8", "expiry", "nothing was lost"} {
+	for _, want := range []string{"3 of the 8", "expiry", "what expiry alone would leave", "cannot show that they are the same keys"} {
 		if !strings.Contains(note, want) {
 			t.Errorf("the note should contain %q; got %q", want, note)
 		}
+	}
+	// A count is not proof of which keys came back, and the note must not say so.
+	if strings.Contains(note, "nothing was lost") {
+		t.Errorf("the note claims more than a count can show: %q", note)
 	}
 	// The old rule, for contrast: it would have refused this restore.
 	if err := VerifyImportCounts("redis", exp, 3); err == nil {
@@ -35,14 +39,14 @@ func TestRedisImportVerdictExpiredKeysAreNotLoss(t *testing.T) {
 // ...but a key that could not expire going missing is real loss, and still fails.
 func TestRedisImportVerdictPersistentLossFails(t *testing.T) {
 	// 8 keys, 5 volatile → 3 could not expire. Only 2 came back.
-	fail, note := redisImportVerdict(DumpExpect{Keys: 8, VolatileKeys: 5}, 2)
+	fail, note := redisImportVerdict(DumpExpect{Keys: 8, VolatileKeys: 5, VolatileKnown: true}, 2)
 	if fail == nil {
 		t.Fatal("losing a key that cannot expire must fail the restore")
 	}
 	if note != "" {
 		t.Error("a failure and a reassurance must not be produced together")
 	}
-	for _, want := range []string{"cannot have expired", "1 key(s) are genuinely missing"} {
+	for _, want := range []string{"cannot have expired", "at least 1 key(s) are genuinely missing"} {
 		if !strings.Contains(fail.Error(), want) {
 			t.Errorf("the failure should say %q; got %q", want, fail)
 		}
@@ -50,11 +54,11 @@ func TestRedisImportVerdictPersistentLossFails(t *testing.T) {
 }
 
 func TestRedisImportVerdictQuietWhenWhole(t *testing.T) {
-	if fail, note := redisImportVerdict(DumpExpect{Keys: 8, VolatileKeys: 5}, 8); fail != nil || note != "" {
+	if fail, note := redisImportVerdict(DumpExpect{Keys: 8, VolatileKeys: 5, VolatileKnown: true}, 8); fail != nil || note != "" {
 		t.Errorf("a complete restore says nothing: %v / %q", fail, note)
 	}
 	// More keys than captured — the container has been running and taking work.
-	if fail, note := redisImportVerdict(DumpExpect{Keys: 8, VolatileKeys: 5}, 12); fail != nil || note != "" {
+	if fail, note := redisImportVerdict(DumpExpect{Keys: 8, VolatileKeys: 5, VolatileKnown: true}, 12); fail != nil || note != "" {
 		t.Errorf("a target holding more is not a shortfall: %v / %q", fail, note)
 	}
 	// Nothing recorded, or a genuinely empty Redis: nothing to claim either way.
@@ -81,7 +85,7 @@ func TestRedisImportVerdictLegacyBackup(t *testing.T) {
 	if fail != nil {
 		t.Errorf("without a volatile count, a partial shortfall must not fail: %v", fail)
 	}
-	if !strings.Contains(note, "predates") {
+	if !strings.Contains(note, "does not record how many of its keys carried an expiry") {
 		t.Errorf("the note should say why it cannot be judged precisely; got %q", note)
 	}
 }

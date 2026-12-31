@@ -118,20 +118,8 @@ func TestAtomicApplicationRefusesASubset(t *testing.T) {
 	}
 }
 
-// AC3 — no selection means the whole stack, byte-for-byte as before.
-func TestNoSelectionRestoresEverything(t *testing.T) {
-	// The filter is only reached when Services is non-empty; an empty slice must
-	// therefore never narrow anything.
-	var opts StackRestoreOptions
-	if len(opts.Services) != 0 {
-		t.Fatal("the zero value must mean the whole stack")
-	}
-	// And a caller that passes an explicitly empty slice is the same thing.
-	opts.Services = []string{}
-	if len(opts.Services) != 0 {
-		t.Error("an empty selection is not a selection")
-	}
-}
+// AC3, no selection means the whole stack, is checked through RestoreStack
+// itself in stackselectionrun_test.go.
 
 // The plan marks members of an atomic application, so the dialog can disable
 // their checkboxes instead of letting the operator discover the refusal after

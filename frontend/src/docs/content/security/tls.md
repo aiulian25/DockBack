@@ -40,6 +40,17 @@ DOCKBACK_TLS_SELF_SIGNED=true
 
 The self-signed key is generated **in memory** (nothing written to disk). To reach it from other machines, also bind beyond loopback (e.g. `HOST=0.0.0.0`) and map the port.
 
+**With Docker Compose.** The published `docker-compose.yml` passes these three variables through, so set them in `.env` beside it. Your own certificate also has to be mounted into the container; add this to the `dockback` service:
+
+```yaml
+    volumes:
+      - ./certs:/app/certs:ro
+```
+
+To check what Compose will start, run `docker compose config` and look for the `DOCKBACK_TLS_` lines under `dockback`. A Compose file from before this change does not pass the variables through: add the three lines to its `environment:` block, or the setting in `.env` has no effect.
+
+The container's health check follows the same setting: it asks the server over HTTPS when built-in TLS is on, and over HTTP otherwise. It connects from inside the container to itself and does not verify the certificate, so a self-signed or internally issued certificate does not make a working server report *unhealthy*.
+
 ## What turns on automatically under TLS
 
 However TLS is provided (proxy or built-in), DockBack detects the secure connection and:

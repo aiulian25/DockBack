@@ -554,7 +554,9 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 	// A delta's payload is only what changed, so its volumes are put together from
 	// the chain below, after this walk has checked the delta's own bytes.
 	payloadMember := volPayloadMember(man)
-	spoolPayload := len(man.Volumes) > 0 && !man.Incremental
+	plan := planDrill(man)
+	spoolPayload := plan.needsPayload() && !man.Incremental
+	fileMembers := map[string][]byte{}
 
 	// One tar walk: authenticate every entry, hash the volume payload, and spool
 	// DB dumps to disk (they're small — MB) for test-restore after the walk.
@@ -612,6 +614,12 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 				return false, "reading container config: " + rerr.Error()
 			}
 			inspectBytes = data
+		case plan.holdsFileAt(hdr.Name):
+			content, rerr := readFileMember(tr)
+			if rerr != nil {
+				return false, "reading " + hdr.Name + ": " + rerr.Error()
+			}
+			fileMembers[hdr.Name] = content
 		case strings.HasPrefix(hdr.Name, "db/"):
 			f, ferr := os.CreateTemp(e.WorkDir, "drill-*")
 			if ferr != nil {
@@ -637,15 +645,19 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 	if man.VolumesSHA256 != "" && volSHA != man.VolumesSHA256 {
 		return false, "volume payload checksum mismatch (corruption/tamper)"
 	}
-	if len(man.Volumes) > 0 && man.Incremental {
+	if plan.needsPayload() && man.Incremental {
 		merged, merr := e.materializeChainVolumes(ctx, b, man)
 		if merr != nil {
 			return false, "the backup chain could not be put together: " + merr.Error()
 		}
 		volTmp = merged
 	}
-	if len(man.Volumes) > 0 && volTmp == "" {
+	if plan.needsPayload() && volTmp == "" {
 		return false, "the manifest lists volumes but the archive holds no " + payloadMember
+	}
+	stagedFiles, missingFile := plan.stagedFiles(fileMembers)
+	if missingFile != "" {
+		return false, missingFile
 	}
 	hasVol := len(man.Volumes) > 0
 	image := drillImageRef(man)
@@ -660,22 +672,19 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 	// throwaway volume and boot an isolated copy of the container to prove the app
 	// actually comes back, not just that the archive is intact.
 	if hasVol {
-		f, oerr := os.Open(volTmp)
+		payload, closePayload, oerr := openDrillPayload(volTmp)
 		if oerr != nil {
 			return false, "reopening volume payload: " + oerr.Error()
 		}
-		dests := make([]string, 0, len(man.Volumes))
-		for _, v := range man.Volumes {
-			if v.Destination != "" {
-				dests = append(dests, v.Destination)
-			}
-		}
-		summary, bootEnv, verr := dockercli.VerifyRestoreVolumes(ctx, cli, image, inspectBytes, dests, f)
-		f.Close()
+		summary, bootEnv, verr := dockercli.VerifyRestoreVolumes(ctx, cli, image, inspectBytes, plan.directories, payload, stagedFiles)
+		closePayload()
 		if verr != nil {
 			return false, "volume restore did not boot: " + verr.Error()
 		}
 		parts = append(parts, "volumes: "+summary)
+		if len(stagedFiles) > 0 {
+			parts = append(parts, fmt.Sprintf("%d single-file mount(s) put in place", len(stagedFiles)))
+		}
 		// #38: the drill boots the throwaway from the recorded configuration, so
 		// its environment is the same claim a real restore makes. Checking it here
 		// costs nothing and catches the case where the recorded inspect did not

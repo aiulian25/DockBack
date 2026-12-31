@@ -161,9 +161,9 @@ func ensureVolumePart(ctx context.Context, c *client.Client, part VolumePart) (b
 		Type: mount.TypeVolume, Source: part.Volume, Target: volumePartMount,
 		VolumeOptions: &mount.VolumeOptions{NoCopy: true},
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", volumePartHelperLife}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Mounts: []mount.Mount{wholeVolume}}), nil, nil, "")
+		confineHelper(&container.HostConfig{Mounts: []mount.Mount{wholeVolume}}))
 	if err != nil {
 		return false, fmt.Errorf("volume-part sidecar create: %w", err)
 	}

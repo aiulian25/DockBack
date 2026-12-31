@@ -43,7 +43,10 @@ func TestNodeRestorePlanOrdering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	plan := s.nodeRestorePlan("n1")
+	plan, err := s.nodeRestorePlan("n1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(plan) != 3 {
 		t.Fatalf("want 3 services (newest per target), got %d: %+v", len(plan), plan)
 	}

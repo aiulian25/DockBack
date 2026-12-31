@@ -57,21 +57,25 @@ export function writeStackRestoreSeed(seed: StackRestoreSeed) {
   try { sessionStorage.setItem(SEED_KEY, JSON.stringify(seed)); } catch { /* ignore */ }
 }
 
-// readStackRestoreSeed consumes the seed, if one was left for THIS stack.
-//
-// Always removes what it found, whether or not it matched: a seed that is not
-// for this page is stale by definition, and leaving it would apply somebody's
-// old selections to a later restore of a different stack.
-export function readStackRestoreSeed(nodeID: string, project: string): StackRestoreSeed | null {
+// peekStackRestoreSeed reads the seed, if one was left for THIS stack, and
+// leaves it where it is. It changes nothing, so it is safe in a state
+// initializer, which React may run twice: a read that also removed the seed
+// handed the first run the choices and the second run nothing.
+export function peekStackRestoreSeed(nodeID: string, project: string): StackRestoreSeed | null {
   let raw: string | null = null;
-  try {
-    raw = sessionStorage.getItem(SEED_KEY);
-    if (raw !== null) sessionStorage.removeItem(SEED_KEY);
-  } catch { return null; }
+  try { raw = sessionStorage.getItem(SEED_KEY); } catch { return null; }
   if (!raw) return null;
   try {
     const s = JSON.parse(raw) as StackRestoreSeed;
     if (!s || s.nodeID !== nodeID || s.project !== project) return null;
     return s;
   } catch { return null; }
+}
+
+// discardStackRestoreSeed removes whatever seed is stored, once the page that
+// read it is on screen. Whether or not it matched: a seed that is not for this
+// page is stale by definition, and leaving it would apply somebody's old
+// selections to a later restore of a different stack, or replay them on reload.
+export function discardStackRestoreSeed() {
+  try { sessionStorage.removeItem(SEED_KEY); } catch { /* ignore */ }
 }

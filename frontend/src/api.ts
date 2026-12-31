@@ -306,6 +306,7 @@ export interface Backup {
   manifest_json: string; verification_json: string; locations: string; error: string; created_at: number; completed_at: number;
   summary?: BackupSummary; // present on slim list rows (blobs empty)
   chain_dependents?: number; // F63: live deltas depending on this backup (full-row endpoint)
+  chain_issue?: string; // why chain_dependents cannot be relied on: the recorded parents loop (full-row endpoint)
   last_verified_at?: number; // last successful scrub/re-verify (PLAN §9.4)
   key_mismatch?: boolean; // encrypted with a master key that isn't the current one (PLAN §3.3)
   confidence?: { grade: string; reasons: string[] }; // F50: restore-confidence grade A–F + what lowered it
@@ -359,6 +360,7 @@ export interface Destination {
 // Test-connection result, incl. the Object-Lock (WORM) preflight (PLAN §9.1).
 export interface TestDestResult {
   ok: boolean; error?: string; free_bytes?: number; total_bytes?: number;
+  retained_object?: string;         // a test object the destination would not delete
   object_lock_requested?: boolean;  // the config asked for immutability
   object_lock_enforced?: boolean;   // the bucket actually enforces Object Lock
   object_lock_checked?: boolean;    // we could determine it (false = e.g. append-only key)
@@ -457,7 +459,9 @@ export interface NodePolicy { global: Policy; override: PolicyOverride; effectiv
 // A registered cluster (F104). Membership still lives on the node's `cluster`
 // field (which holds the NAME); this record adds identity — description, colour,
 // rename and delete — plus the cluster tier of the policy chain.
-export interface Cluster { name: string; description: string; color: string; created_at: number; nodes: number; }
+// policy_conflict: policy scopes saved under another spelling of the name with
+// different contents; not applied until the cluster's policy is saved again.
+export interface Cluster { name: string; description: string; color: string; created_at: number; nodes: number; policy_conflict?: string[]; }
 // The cluster tier on its own: the global default, this cluster's override, and
 // what its members inherit BEFORE their own node/container overrides apply.
 export interface ClusterPolicy { global: Policy; override: PolicyOverride; resolved: Policy; nodes: number; }
@@ -487,8 +491,11 @@ export interface StackSchedule extends NamedSchedule {
 export interface StackScheduleTiming {
   enabled: boolean; kind: string; time: string; weekday: number; monthday: number; cron: string; consistent: boolean;
 }
+// The global retention counts a preview was computed for. Sent back with a prune,
+// which runs only when they are the saved policy.
+export interface RetentionCounts { generations: number; keep_daily: number; keep_weekly: number; keep_monthly: number; keep_yearly: number }
 export interface RetentionPreview {
-  active: boolean; total_prune: number; total_prune_bytes: number;
+  active: boolean; total_prune: number; total_prune_bytes: number; policy: RetentionCounts;
   targets: { node_id: string; node_name: string; target: string; keep: number; prune: number; prune_bytes: number; held?: boolean; no_known_good?: boolean;
     items: { id: string; created_at: number; size_bytes: number; verified: string; action: string; pinned?: boolean; label?: string; reason?: string }[] }[];
 }
@@ -513,7 +520,7 @@ export interface Insights {
   fleet: { backup_success_rate: number; backups_30d: number; backups_verified: number };
   backups_daily: InsightsDay[];
   destinations: InsightsDest[];
-  drills: { total: number; passed: number; failed: number; recent: InsightsDrill[] };
+  drills: { total: number; passed: number; failed: number; untested?: number; recent: InsightsDrill[] };
   rpo: { total: number; meeting: number; breaching: number; containers: InsightsRPOItem[] };
   top_growth: InsightsGrowth[];
 }
@@ -542,7 +549,7 @@ export interface SessionDevice {
 export interface ApiToken { id: string; name: string; scopes: string; created_at: number; last_used: number; expires_at: number; allowed_cidrs?: string; } // expires_at (F65): unix seconds, 0 = never; allowed_cidrs (F201): "" = any source
 
 // F77: layout-migration job progress.
-export interface MigrateLayoutStatus { running: boolean; total: number; moved: number; skipped_worm: number; failed: number; remaining: number; started_at?: number; }
+export interface MigrateLayoutStatus { running: boolean; total: number; moved: number; skipped_worm: number; skipped_versioned?: number; failed: number; remaining: number; started_at?: number; }
 
 // F46: a persisted operational alert.
 export interface Alert { id: number; ts: number; kind: string; severity: string; title: string; message: string; dedup: string; acked: boolean; }
@@ -566,6 +573,9 @@ export interface StackPlanEntry {
   order: number; service: string; backup_id: string; target_name: string;
   created_at: number; verified: string; data_tier: boolean;
   partial: boolean; incremental: boolean; group_id?: string;
+  // A scaled service: the other containers of this service that have a backup of
+  // their own, which this restore does not use.
+  other_replicas?: { target_name: string; backup_id: string; created_at: number }[];
   configuration_issues?: ConfigurationIssue[];
   skipped_mounts?: (RunbookSkipped & { source?: string; required?: boolean })[];
   // F94: what the TARGET host cannot honor for this service on a cross-host
@@ -685,6 +695,9 @@ export interface StackRestorePlan {
   // snapshot. Shown before the operator commits, because the fix is to pick a
   // different snapshot and this dialog is the only place that choice exists.
   atomic_block?: string;
+  // Set when the order shown may differ from the order the restore uses: the
+  // services carry no dependencies and the restore reads them from the archive.
+  order_provisional?: string;
   // F149: the anchor application's own preconditions — the things that decide
   // whether a restored stack actually works (addresses, ports, agents), which
   // were previously only ever shown in the single-backup drawer.
@@ -1027,7 +1040,7 @@ export interface Passkey {
   name: string;
   created_at: number;
   last_used_at: number; // 0 = not used yet
-  synced: boolean; // kept by a password manager that syncs it between devices
+  synced: boolean; // it last reported being backed up by its password manager (when added or last used)
   other_host?: string; // made for another address: browsers won't offer it here
 }
 
@@ -1200,7 +1213,9 @@ export const api = {
     // The server snapshots unless told not to, so an unticked box must say so
     // whether or not this is a revert.
     if (opts?.snapshot === false) qs.set("snapshot", "false");
-    if (opts?.reconstruct_host) { qs.set("reconstruct_host", "true"); if (opts?.host_base_dir) qs.set("host_base_dir", opts.host_base_dir); }
+    if (opts?.reconstruct_host) qs.set("reconstruct_host", "true");
+    // The base folder goes with whatever writes project files: a reconstruction or a files-only restore.
+    if (opts?.host_base_dir) qs.set("host_base_dir", opts.host_base_dir);
     if (opts?.target_node && opts.target_node !== id) qs.set("target_node", opts.target_node);
     if (opts?.remap_ip) { qs.set("remap_ip", "true"); if (opts?.remap_from_ip) qs.set("remap_from_ip", opts.remap_from_ip); if (opts?.remap_to_ip) qs.set("remap_to_ip", opts.remap_to_ip); }
     // F195: the domain rewrite — both endpoints required, so both are sent together or not at all.
@@ -1265,9 +1280,10 @@ export const api = {
   // restore, where the paths are already there by definition.
   // `services` narrows the capacity and project-directory checks — the response
   // still lists every member so the picker can offer them.
-  stackRestorePlan: (id: string, project: string, opts?: { group?: string; services?: string[]; reconstruct_host?: boolean; host_base_dir?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; target_node?: string }) =>
+  stackRestorePlan: (id: string, project: string, opts?: { group?: string; services?: string[]; files_only?: boolean; reconstruct_host?: boolean; host_base_dir?: string; remap_path?: boolean; remap_from_path?: string; remap_to_path?: string; target_node?: string }) =>
     req<StackRestorePlan>("GET", `/api/nodes/${id}/stacks/${encodeURIComponent(project)}/restore-plan${qstr({
       group: opts?.group, services: opts?.services?.join(",") || "",
+      files_only: opts?.files_only ? "true" : "",
       reconstruct_host: opts?.reconstruct_host ? "true" : "", host_base_dir: opts?.host_base_dir,
       remap_path: opts?.remap_path ? "true" : "", remap_from_path: opts?.remap_from_path, remap_to_path: opts?.remap_to_path,
       target_node: opts?.target_node && opts.target_node !== id ? opts.target_node : "",
@@ -1321,6 +1337,12 @@ export const api = {
   // "already_queued" mean a duplicate click was coalesced onto the id returned.
   createBackup: (node_id: string, container_id: string, stop_app: boolean, compression: string = "balanced", destinations?: string[], app_export = false, mounts?: string[], save_image = false, pause_mode?: string, databases?: string[], incremental?: { enabled: boolean; full_every: number }) =>
     req<{ status: string; backup_id?: string }>("POST", "/api/backups", { node_id, container_id, stop_app, compression, app_export, save_image, ...(pause_mode !== undefined ? { pause_mode } : {}), ...(destinations !== undefined ? { destinations } : {}), ...(mounts !== undefined ? { mounts } : {}), ...(databases !== undefined ? { databases } : {}), ...(incremental !== undefined ? { incremental: incremental.enabled, incremental_full_every: incremental.full_every } : {}) }),
+  // A shortcut: no choices are stated, so the server uses the compression, image
+  // and export settings remembered for the container and leaves them as they are.
+  // createBackup always states them, and a shortcut that used it replaced a
+  // deliberate choice with its defaults (FIX-084).
+  startSavedBackup: (node_id: string, container_id: string) =>
+    req<{ status: string; backup_id?: string }>("POST", "/api/backups", { node_id, container_id, stop_app: false }),
   // F222: back up by container NAME. An id dies on every recreate; the name is
   // what survives one, and the server resolves it to whatever id it has now.
   createBackupByName: (node_id: string, container_name: string) =>
@@ -1370,7 +1392,7 @@ export const api = {
   clearTripwire: (id: string, cid: string, credentials?: StepUpCredentials) =>
     req<{ status: string; rows_cleared: number }>("POST", `/api/nodes/${id}/containers/${cid}/tripwire/clear`, { ...credentials }),
   // F73: field-by-field config-drift breakdown vs the newest successful backup.
-  containerDrift: (id: string, cid: string) => req<{ changed: boolean; fields?: string[] }>("GET", `/api/nodes/${id}/containers/${cid}/drift`),
+  containerDrift: (id: string, cid: string) => req<{ changed: boolean; fields?: string[]; unavailable?: string }>("GET", `/api/nodes/${id}/containers/${cid}/drift`),
   // Per-container large-bind cutoff override (F12); gib <= 0 clears the override.
   setBindThreshold: (id: string, cid: string, gib: number) =>
     req<{ bind_skip_gib: number; bind_skip_gib_override: number }>("PUT", `/api/nodes/${id}/containers/${cid}/bind-threshold`, { gib }),
@@ -1399,7 +1421,11 @@ export const api = {
   deleteBackups: (ids: string[]) => req<{ deleted: number; incomplete?: string[]; failed: { id: string; error: string }[] }>("POST", "/api/backups/delete", { ids }),
   cancelBackup: (id: string) => req<{ status: string }>("POST", `/api/backups/${id}/cancel`),
   // SO-5: the backups that are queued and have not started, next to start first.
-  waitingBackups: () => req<{ waiting: WaitingBackup[] }>("GET", "/api/backups/queue"),
+  waitingBackups: () => req<{ waiting: WaitingBackup[]; held?: WaitingBackup[] }>("GET", "/api/backups/queue"),
+  // CAT-B: backups that were queued inside a restored application backup. None
+  // starts until somebody asks for it here, or dismisses it.
+  runHeldBackup: (id: string) => req<{ status: string }>("POST", `/api/backups/queue/held/${encodeURIComponent(id)}/run`),
+  dismissHeldBackup: (id: string) => req<{ status: string }>("DELETE", `/api/backups/queue/held/${encodeURIComponent(id)}`),
   // F44: re-verify (scrub) a backup. Pass a source ("local" or a destination ID) to
   // scrub a specific copy; omit to scrub the local copy (or, for an adopted
   // destination-only backup, its offsite copy).
@@ -1614,10 +1640,12 @@ export const api = {
   rotateKey: (current_hex: string, new_hex: string, password: string, code?: string) =>
     req<KeyRotateResult>("POST", "/api/security/key-rotate", { current_hex, new_hex, password, code }),
   retentionPreview: () => req<RetentionPreview>("GET", "/api/retention/preview"),
+  // A dry run of a policy that has not been saved. It writes nothing.
+  retentionPreviewOf: (draft: RetentionCounts) => req<RetentionPreview>("POST", "/api/retention/preview", draft),
   // F77: migrate legacy flat-layout archives into the per-stack folder layout.
   migrateLayout: () => req<{ status: string; candidates: number }>("POST", "/api/maintenance/migrate-layout", {}),
   migrateLayoutStatus: () => req<MigrateLayoutStatus>("GET", "/api/maintenance/migrate-layout"),
-  retentionPrune: () => req<{ pruned: number; freed_bytes: number }>("POST", "/api/retention/prune", {}),
+  retentionPrune: (previewed: RetentionCounts) => req<{ pruned: number; freed_bytes: number }>("POST", "/api/retention/prune", { previewed }),
   runSchedule: () => req<{ status: string }>("POST", "/api/policy/run", {}),
   // Named backup schedules (F6).
   schedules: () => req<NamedSchedule[]>("GET", "/api/schedules"),

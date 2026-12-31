@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testMarker = "DOCKBACK-test"
@@ -314,19 +315,80 @@ func TestChainDescendants(t *testing.T) {
 		"d1": "full", "d2": "d1", "d3": "d2", "d1b": "full",
 		"x1": "xfull",
 	}
-	got := ChainDescendants("full", parentOf)
+	got, err := ChainDescendants("full", parentOf)
 	want := []string{"d1", "d1b", "d2", "d3"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("descendants of full = %v, want %v", got, want)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("descendants of full = %v, %v; want %v", got, err, want)
 	}
-	if got := ChainDescendants("d2", parentOf); !reflect.DeepEqual(got, []string{"d3"}) {
-		t.Fatalf("descendants of d2 = %v, want [d3]", got)
+	if got, err := ChainDescendants("d2", parentOf); err != nil || !reflect.DeepEqual(got, []string{"d3"}) {
+		t.Fatalf("descendants of d2 = %v, %v; want [d3]", got, err)
 	}
-	if got := ChainDescendants("d3", parentOf); len(got) != 0 {
-		t.Fatalf("a leaf has no descendants, got %v", got)
+	if got, err := ChainDescendants("d3", parentOf); err != nil || len(got) != 0 {
+		t.Fatalf("a leaf has no descendants, got %v, %v", got, err)
 	}
-	if got := ChainDescendants("unknown", parentOf); len(got) != 0 {
-		t.Fatalf("unknown id has no descendants, got %v", got)
+	if got, err := ChainDescendants("unknown", parentOf); err != nil || len(got) != 0 {
+		t.Fatalf("unknown id has no descendants, got %v, %v", got, err)
+	}
+}
+
+// A parent map that loops used to be walked for ever. The walk now ends, says
+// the chain loops, and still returns what it gathered.
+func TestChainDescendantsEndsOnRecordsThatLoop(t *testing.T) {
+	cases := map[string]struct {
+		parentOf map[string]string
+		from     string
+		want     []string
+	}{
+		"a backup that is its own parent":          {map[string]string{"a": "a"}, "a", nil},
+		"two backups that are each other's parent": {map[string]string{"a": "b", "b": "a"}, "a", []string{"b"}},
+		"a loop of three reached from outside it":  {map[string]string{"x": "full", "a": "c", "b": "a", "c": "b", "tail": "a"}, "a", []string{"b", "c", "tail"}},
+		"a loop below a sound baseline":            {map[string]string{"d1": "full", "a": "d1", "b": "a", "d1b": "b", "loop": "loop2", "loop2": "loop"}, "loop", []string{"loop2"}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			finished := make(chan struct{})
+			var got []string
+			var err error
+			go func() {
+				got, err = ChainDescendants(c.from, c.parentOf)
+				close(finished)
+			}()
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the walk did not end")
+			}
+			if !errors.Is(err, ErrChainLoop) {
+				t.Fatalf("want the loop reported, got %v", err)
+			}
+			if !reflect.DeepEqual(got, c.want) && (len(got) != 0 || len(c.want) != 0) {
+				t.Fatalf("gathered %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// A loop elsewhere in the same target's records does not disturb a sound chain.
+func TestChainDescendantsOfASoundBranchIgnoreALoopElsewhere(t *testing.T) {
+	parentOf := map[string]string{"d1": "full", "d2": "d1", "loop-a": "loop-b", "loop-b": "loop-a"}
+	got, err := ChainDescendants("full", parentOf)
+	if err != nil || !reflect.DeepEqual(got, []string{"d1", "d2"}) {
+		t.Fatalf("descendants of full = %v, %v", got, err)
+	}
+}
+
+func TestChainDescendantsOfALongChainAreAllFound(t *testing.T) {
+	const generations = 20_000
+	parentOf := map[string]string{}
+	previous := "full"
+	for generation := 0; generation < generations; generation++ {
+		id := fmt.Sprintf("d%05d", generation)
+		parentOf[id] = previous
+		previous = id
+	}
+	got, err := ChainDescendants("full", parentOf)
+	if err != nil || len(got) != generations || got[0] != "d00000" || got[generations-1] != previous {
+		t.Fatalf("found %d of %d, %v", len(got), generations, err)
 	}
 }
 

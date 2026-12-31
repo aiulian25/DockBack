@@ -14,25 +14,40 @@ type Passkey struct {
 	CredentialID   string // base64url, the lookup key during sign-in
 	CredentialJSON string
 	Name           string
-	Synced         bool
 	CreatedAt      int64
 	LastUsedAt     int64
 }
 
-const passkeyColumns = `id, user_id, rp_id, credential_id, credential_json, name, synced, created_at, last_used_at`
+// The table also has a `synced` column from before the backup state was read
+// from credential_json. It is no longer read or written.
+const passkeyColumns = `id, user_id, rp_id, credential_id, credential_json, name, created_at, last_used_at`
 
 func scanPasskey(row interface{ Scan(...any) error }) (*Passkey, error) {
 	p := &Passkey{}
-	err := row.Scan(&p.ID, &p.UserID, &p.RPID, &p.CredentialID, &p.CredentialJSON, &p.Name, &p.Synced, &p.CreatedAt, &p.LastUsedAt)
+	err := row.Scan(&p.ID, &p.UserID, &p.RPID, &p.CredentialID, &p.CredentialJSON, &p.Name, &p.CreatedAt, &p.LastUsedAt)
 	return p, err
 }
 
-// CreatePasskey stores a new passkey. A credential id already stored is refused
-// by the UNIQUE constraint.
+// ErrPasskeyExists says the credential id is already stored.
+var ErrPasskeyExists = errors.New("passkey already stored")
+
+// CreatePasskey stores a new passkey, or returns ErrPasskeyExists for a
+// credential id already stored. Any other error is a write that did not happen.
 func (s *Store) CreatePasskey(p *Passkey) error {
-	_, err := s.db.Exec(`INSERT INTO passkeys(`+passkeyColumns+`) VALUES(?,?,?,?,?,?,?,?,0)`,
-		p.ID, p.UserID, p.RPID, p.CredentialID, p.CredentialJSON, p.Name, p.Synced, p.CreatedAt)
-	return err
+	res, err := s.db.Exec(`INSERT INTO passkeys(`+passkeyColumns+`) VALUES(?,?,?,?,?,?,?,0)
+		ON CONFLICT(credential_id) DO NOTHING`,
+		p.ID, p.UserID, p.RPID, p.CredentialID, p.CredentialJSON, p.Name, p.CreatedAt)
+	if err != nil {
+		return err
+	}
+	stored, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if stored == 0 {
+		return ErrPasskeyExists
+	}
+	return nil
 }
 
 // ListPasskeys returns a user's passkeys, oldest first.

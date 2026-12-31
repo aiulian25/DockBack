@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -469,5 +470,101 @@ func TestTheListRowSaysWhatHoldsACopyBack(t *testing.T) {
 	copies := b.Summary.Copies
 	if len(copies) != 3 || copies[1].Blocked != backup.BlockedParentMissing || copies[2].Blocked != "" {
 		t.Fatalf("only the held-back copy says so: %+v", copies)
+	}
+}
+
+// FIX-028: a member of a group snapshot whose dump tools could not be checked is
+// graded and explained like any other database captured as files, with the
+// reason that was recorded and not an assumed one.
+func TestAnUncheckedDumpToolFallbackCapsTheGradeAndSaysWhy(t *testing.T) {
+	const recorded = "postgres: the dump tools could not be checked — captured as raw files, no dump was taken"
+	grade, reasons := gradeBackup(&store.Backup{Verified: "verified"}, &backup.Manifest{DBFallback: recorded, ConsistencyGroup: "g1"},
+		[]backup.Location{local(), destOK()}, drillPass(), nil)
+	if grade != "C" {
+		t.Fatalf("grade = %q, want C", grade)
+	}
+	if joined := strings.Join(reasons, "\n"); !strings.Contains(joined, recorded) || strings.Contains(joined, "were missing") {
+		t.Errorf("the reason must be the recorded one:\n%s", joined)
+	}
+	notes := strings.Join(runbookNotes(runbookService{Container: "db", Role: "application", DBFallback: recorded}), "\n")
+	for _, want := range []string{"RAW FILES", recorded, "not a dump import"} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("the runbook must mention %q:\n%s", want, notes)
+		}
+	}
+}
+
+// FIX-033. A copy that is stored and failed its last check is not off-machine
+// protection: the engine will not count it, so the grade must not either.
+
+func failedCheckCopy() backup.Location {
+	failed := false
+	return backup.Location{Kind: "dest", DestID: "d1", Name: "NAS", Type: "smb", VerifiedAt: 1700000000, VerifyOK: &failed}
+}
+
+func TestACopyThatFailedItsLastCheckIsNotAnOffsiteCopy(t *testing.T) {
+	grade, reasons := gradeBackup(&store.Backup{Verified: "verified"}, &backup.Manifest{},
+		[]backup.Location{local(), failedCheckCopy()}, drillPass(), nil)
+
+	if grade == "A" || grade == "B" {
+		t.Fatalf("the only remote copy failed its check, yet the grade is %q", grade)
+	}
+	joined := strings.Join(reasons, "\n")
+	if !strings.Contains(joined, "NAS failed its last check") || strings.Contains(joined, "failed to upload") {
+		t.Errorf("the reason must name the failed check, not an upload that did not happen:\n%s", joined)
+	}
+	if !strings.Contains(joined, "no offsite copy") {
+		t.Errorf("with no other remote copy there is none to count:\n%s", joined)
+	}
+}
+
+func TestAReplacementCopyRestoresTheGrade(t *testing.T) {
+	// An upload that replaces the copy writes a new entry without the stamp.
+	if grade, reasons := gradeBackup(&store.Backup{Verified: "verified"}, &backup.Manifest{},
+		[]backup.Location{local(), destOK()}, drillPass(), nil); grade != "A" {
+		t.Fatalf("a replaced copy is a good one: grade %q, %v", grade, reasons)
+	}
+	// And a second, good copy beside the failed one keeps the off-machine copy
+	// while still reporting the one that failed.
+	grade, reasons := gradeBackup(&store.Backup{Verified: "verified"}, &backup.Manifest{},
+		[]backup.Location{local(), failedCheckCopy(), destOK()}, drillPass(), nil)
+	joined := strings.Join(reasons, "\n")
+	if grade != "D" || strings.Contains(joined, "no offsite copy") || !strings.Contains(joined, "failed its last check") {
+		t.Errorf("grade %q:\n%s", grade, joined)
+	}
+}
+
+// A pass that restored nothing is no drill, to every projection alike.
+func TestALegacyUntestedPassIsNoDrillEverywhere(t *testing.T) {
+	legacy := &store.Drill{BackupID: "b1", OK: true, Detail: backup.LegacyUntestedDrillDetail, RanAt: 1700000000}
+	passed := &store.Drill{BackupID: "b2", OK: true, Detail: "restored and booted", RanAt: 1700000100}
+	failed := &store.Drill{BackupID: "b3", OK: false, Detail: "did not boot", RanAt: 1700000200}
+
+	tested, untested := testedDrills([]*store.Drill{legacy, passed, failed})
+	if len(tested) != 2 || untested != 1 || tested[0] != passed || tested[1] != failed {
+		t.Fatalf("tested=%d untested=%d", len(tested), untested)
+	}
+	if testedDrill(legacy) != nil || testedDrill(nil) != nil || testedDrill(failed) != failed {
+		t.Error("a legacy pass and no drill are both no drill; a failure is a drill")
+	}
+
+	st := testStore(t)
+	s := &Server{store: st}
+	for _, drill := range []*store.Drill{legacy, passed, failed} {
+		if err := st.UpsertDrill(drill.BackupID, drill.OK, drill.Detail, drill.RanAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if byBackup := s.drillMap(); byBackup["b1"] != nil || byBackup["b2"] == nil || byBackup["b3"] == nil {
+		t.Errorf("the grade's drills: %+v", byBackup)
+	}
+	rec := httptest.NewRecorder()
+	s.handleListDrills(rec, httptest.NewRequest("GET", "/api/drills", nil))
+	if body := rec.Body.String(); strings.Contains(body, `"b1"`) || !strings.Contains(body, `"b2"`) || !strings.Contains(body, `"b3"`) {
+		t.Errorf("the pages' drills: %s", body)
+	}
+	// The record itself is kept.
+	if kept, err := st.GetDrill("b1"); err != nil || kept == nil {
+		t.Errorf("the historical record must stay in the catalog: %v", err)
 	}
 }

@@ -58,7 +58,7 @@ func TestWizardFreshInstallIgnoresTheAutoLocalNode(t *testing.T) {
 	}
 	// The fixture's own node is "n1" — an operator-added one. Remove it so this
 	// install is genuinely empty.
-	if err := s.store.DeleteNode("n1"); err != nil {
+	if err := removeNodeForGood(s.store, "n1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -83,7 +83,7 @@ func TestWizardFreshInstallIgnoresTheAutoLocalNode(t *testing.T) {
 // connected — that is precisely the state a restored app-backup leaves behind.
 func TestWizardIsNotFreshOnceBackupsExist(t *testing.T) {
 	s := wizardServer(t)
-	if err := s.store.DeleteNode("n1"); err != nil {
+	if err := removeNodeForGood(s.store, "n1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := wizardState(t, s); !got.FreshInstall {
@@ -150,7 +150,7 @@ func TestWizardMarkerSurvivesTheDatabaseSwap(t *testing.T) {
 	// data directory — which is exactly what carries the note across.
 	restored := wizardServer(t)
 	restored.cfg.DataDir = s.cfg.DataDir
-	if err := restored.store.DeleteNode("n1"); err != nil {
+	if err := removeNodeForGood(restored.store, "n1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,4 +198,14 @@ func TestWizardIgnoresAnUnreadableMarker(t *testing.T) {
 	if got := wizardState(t, bare); got.Step != "" {
 		t.Errorf("no data dir means no marker machinery, got %q", got.Step)
 	}
+}
+
+// removeNodeForGood takes a node out of the catalog the way the purge sweep
+// does: forgotten first, then removed with everything that was only its.
+func removeNodeForGood(catalog *store.Store, id string) error {
+	if err := catalog.SoftDeleteNode(id); err != nil {
+		return err
+	}
+	_, err := catalog.PurgeForgottenNode(id, nil, 0)
+	return err
 }

@@ -30,6 +30,7 @@ func TestDecideHoldRecovery(t *testing.T) {
 		return store.WorkloadHold{Kind: holdKindStop, State: state, PriorStartedAt: priorStart, CreatedAt: intentAt.Unix()}
 	}
 	pauseRow := store.WorkloadHold{Kind: holdKindPause, State: holdStateAcquired, PriorStartedAt: priorStart, CreatedAt: intentAt.Unix()}
+	pauseIntent := store.WorkloadHold{Kind: holdKindPause, State: holdStateIntent, PriorStartedAt: priorStart, CreatedAt: intentAt.Unix()}
 	stopped := func(startedAt string, finishedAt time.Time) holdObservation {
 		return holdObservation{exists: true, startedAt: startedAt, finishedAt: finishedAt}
 	}
@@ -42,8 +43,15 @@ func TestDecideHoldRecovery(t *testing.T) {
 	}{
 		{"a container that is gone has nothing to undo", pauseRow, holdObservation{}, holdClear},
 		{"paused under our pause: release", pauseRow, holdObservation{exists: true, paused: true, startedAt: priorStart}, holdRelease},
-		{"a pause intent the daemon carried out: release", store.WorkloadHold{Kind: holdKindPause, State: holdStateIntent}, holdObservation{exists: true, paused: true}, holdRelease},
-		{"a pause intent never carried out: nothing to do", store.WorkloadHold{Kind: holdKindPause, State: holdStateIntent}, holdObservation{exists: true, running: true}, holdClear},
+		{"a pause intent the daemon carried out: release", pauseIntent, holdObservation{exists: true, paused: true, startedAt: priorStart}, holdRelease},
+		{"a pause intent never carried out: nothing to do", pauseIntent, holdObservation{exists: true, running: true, startedAt: priorStart}, holdClear},
+		// A pause does not survive a restart: one found on a later run of the
+		// container is somebody else's, and stays.
+		{"our pause, restarted and paused since: an operator's pause", pauseRow, holdObservation{exists: true, paused: true, startedAt: laterStart}, holdClear},
+		{"a pause intent, restarted and paused since: an operator's pause", pauseIntent, holdObservation{exists: true, paused: true, startedAt: laterStart}, holdClear},
+		{"a pause recorded without a start time: cannot be proved ours", store.WorkloadHold{Kind: holdKindPause, State: holdStateAcquired}, holdObservation{exists: true, paused: true, startedAt: priorStart}, holdReport},
+		{"a paused container that reports no start time: cannot be proved ours", pauseRow, holdObservation{exists: true, paused: true}, holdReport},
+		{"our pause, restarted and running: nothing to do", pauseRow, holdObservation{exists: true, running: true, startedAt: laterStart}, holdClear},
 		{"our stop, not run since: start it", stopRow(holdStateAcquired), stopped(priorStart, intentAt), holdRelease},
 		{"already running again: nothing to do", stopRow(holdStateAcquired), holdObservation{exists: true, running: true, startedAt: laterStart}, holdClear},
 		// It ran again after us, so this stop is somebody else's, and stays.
@@ -721,13 +729,8 @@ func TestARestoreIsNotJournaledOnACatalogThatCannotTakeIt(t *testing.T) {
 	if !errors.Is(err, ErrHoldNotJournaled) {
 		t.Errorf("err = %v", err)
 	}
-	restore, rerr := os.ReadFile("restore.go")
-	if rerr != nil {
-		t.Fatal(rerr)
-	}
-	if !strings.Contains(string(restore), "restoreRowID, jerr = e.journalRestore(b, opts.NodeID, opts.TargetID)\n\t\tif jerr != nil {\n\t\t\treturn ") {
-		t.Error("a restore must not start when its record could not be written")
-	}
+	// That a restore does not start without its record is checked through Restore
+	// itself in restorejournalrefused_test.go.
 }
 
 // Unreachable, then reachable, for a hold: the row waits with what was found, and

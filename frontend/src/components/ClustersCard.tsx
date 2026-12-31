@@ -434,6 +434,11 @@ function ClusterRow({ c, others, dests, onChanged }: {
               <span className="border-b-2 pb-0.5" style={{ borderColor: clusterAccent(c.name, c.color) }}>{c.name}</span>
             </span>
             {c.description && <span className="block truncate text-xs text-on-surface-variant">{c.description}</span>}
+            {!!c.policy_conflict?.length && (
+              <span className="block text-xs text-warning">
+                A second, different policy was saved under another spelling of this name and is not applied. Open the policy and save it to settle which one you want.
+              </span>
+            )}
           </span>
         </button>
         <span className="tnum shrink-0 rounded-full bg-surface-highest px-2 py-0.5 text-[11px] text-on-surface-variant">

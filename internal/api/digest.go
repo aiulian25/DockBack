@@ -22,26 +22,6 @@ import (
 
 const digestLastSentKey = "digest.last_sent"
 
-// aggregateBackupCounts counts finished backups created at/after `since`,
-// mirroring the Insights catalog rules (a still-running backup is skipped;
-// verified means verification passed; failed means the run failed) so the digest
-// matches the Insights page for the same window. Pure.
-func aggregateBackupCounts(list []*store.Backup, since int64) (total, verified, failed int) {
-	for _, b := range list {
-		if b.Status == "running" || b.Deleting() || b.CreatedAt < since {
-			continue
-		}
-		total++
-		if b.Verified == "verified" {
-			verified++
-		}
-		if b.Status == "failed" {
-			failed++
-		}
-	}
-	return
-}
-
 // parseHHMM parses "HH:MM" (matching the schedule format), returning ok=false on
 // anything malformed or out of range.
 func parseHHMM(s string) (h, m int, ok bool) {
@@ -110,9 +90,11 @@ func (s *Server) digestTick() {
 	}
 	includeDR := cfg.Digest.IncludeDR == nil || *cfg.Digest.IncludeDR // absent = on (F60)
 	title, body := s.composeDigest(time.Now(), includeDR)
-	// KindBackupSuccess (info severity) so the digest routes to the same channels a
-	// success ping would — it IS the aggregated success signal.
-	s.notify(notify.KindBackupSuccess, title, body)
+	// Its own kind, at the severity of a success message so that it reaches the
+	// same channels. It used to be sent AS a success, and the notifier pings the
+	// heartbeat monitor for every success: a day with no backup at all, or only
+	// failed ones, told the monitor a backup had verified (FIX-026).
+	s.notify(notify.KindDailySummary, title, body)
 	s.logSink("digest", "INFO", "Sent daily summary: "+body)
 }
 
@@ -120,8 +102,13 @@ func (s *Server) digestTick() {
 // 24h plus cheap RPO/destination context (F15). No Docker or network probes.
 func (s *Server) composeDigest(now time.Time, includeDR bool) (title, body string) {
 	since := now.Add(-24 * time.Hour).Unix()
-	list, _ := s.store.ListBackups("", 5000)
-	total, verified, failed := aggregateBackupCounts(list, since)
+	// FIX-022: counted by the database over the whole day. A summary built from
+	// the newest 5,000 rows lost a failure from early in a busy day.
+	counts, err := s.store.BackupCountsSince("", since)
+	if err != nil {
+		return "DockBack daily summary", "The daily summary is unavailable: the backup catalog could not be read (" + err.Error() + ")."
+	}
+	total, verified, failed := counts.Total, counts.Verified, counts.Failed
 	breaches, rpoTotal := s.criticalRPOBreaches()
 	destHealthy, destTotal := s.destinationsHealthy()
 
@@ -143,7 +130,10 @@ func (s *Server) composeDigest(now time.Time, includeDR bool) (title, body strin
 	}
 	// F60: DR-confidence block from the SAME catalog pass (no Docker/network probes).
 	if includeDR {
-		b.WriteString(drConfidenceLine(s.drConfidence(list, now.Unix())))
+		// The newest successful backup of every target, however far back it is.
+		if latest, lerr := s.store.LatestSuccessfulBackups(""); lerr == nil {
+			b.WriteString(drConfidenceLine(s.drConfidence(latest, now.Unix())))
+		}
 	}
 	return "DockBack daily summary", b.String()
 }
@@ -172,10 +162,12 @@ func (s *Server) drConfidence(list []*store.Backup, now int64) drCounts {
 	c := drCounts{Now: now}
 	drills := map[string]*store.Drill{}
 	if ds, err := s.store.ListDrills(); err == nil {
-		for _, d := range ds {
+		tested, _ := testedDrills(ds)
+		for _, d := range tested {
 			drills[d.BackupID] = d
 		}
 	}
+	cover := s.engine.NewCoverReview()
 	seen := map[string]bool{} // newest success per (node,target); list is newest-first
 	for _, b := range list {
 		if b.Status != "success" {
@@ -202,7 +194,7 @@ func (s *Server) drConfidence(list []*store.Backup, now int64) drCounts {
 			}
 			if json.Unmarshal([]byte(b.ManifestJSON), &m) == nil {
 				for _, sk := range m.SkippedMounts {
-					if sk.CoveredBy == "" {
+					if sk.CoveredBy == "" || cover.Standing(b.NodeID, sk) != backup.CoverUsable {
 						c.Partial++
 						break
 					}

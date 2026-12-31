@@ -25,7 +25,7 @@ import (
 
 const (
 	waitingBackupsPath   = "/api/backups/queue"
-	emptyWaitingList     = `{"waiting":[]}`
+	emptyWaitingList     = `{"waiting":[],"held":[]}`
 	volumeBackedUpAlone  = "pgdata"
 	secondAttempt        = 2
 	shortBackupIDLength  = 8

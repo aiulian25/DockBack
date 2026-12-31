@@ -212,20 +212,22 @@ func TestRunLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2500 {
-		t.Fatalf("expected 2500 lines before trim, got %d", len(got))
+	// The log is trimmed as it is written: it holds the newest lines, never more
+	// than the ceiling, and the lines that remain keep their sequence numbers.
+	if len(got) < RunLogKeep || len(got) > RunLogCeiling {
+		t.Fatalf("expected between %d and %d lines, got %d", RunLogKeep, RunLogCeiling, len(got))
 	}
 	for i := 1; i < len(got); i++ {
-		if got[i].Seq <= got[i-1].Seq {
-			t.Fatalf("seq not increasing at %d: %d <= %d", i, got[i].Seq, got[i-1].Seq)
+		if got[i].Seq != got[i-1].Seq+1 {
+			t.Fatalf("seq not consecutive at %d: %d after %d", i, got[i].Seq, got[i-1].Seq)
 		}
 	}
-	if got[0].Msg != "line 0" || got[len(got)-1].Msg != "line 2499" {
-		t.Fatalf("order wrong: first=%q last=%q", got[0].Msg, got[len(got)-1].Msg)
+	if got[len(got)-1].Msg != "line 2499" || got[len(got)-1].Seq != 2500 {
+		t.Fatalf("the newest line must be last and keep its number: %+v", got[len(got)-1])
 	}
 
-	// Trim to the newest 2000 — oldest lines drop, newest survive in order.
-	if err := st.TrimRunLog("b1", 2000); err != nil {
+	// An explicit trim to the newest 2000 — oldest lines drop, newest survive in order.
+	if err := st.trimRunLog("b1", 2000); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = st.GetRunLog("b1")

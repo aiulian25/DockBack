@@ -8,14 +8,25 @@ import (
 	"testing"
 )
 
-func TestIsFailure(t *testing.T) {
-	if IsFailure(KindBackupSuccess) {
-		t.Error("backup.success should not be a failure")
+// FIX-026: the daily summary is routed like a success message and is not one.
+func TestTheDailySummaryIsInfoAndDoesNotPingTheHeartbeat(t *testing.T) {
+	if SeverityOf(KindDailySummary) != SevInfo {
+		t.Error("the summary must reach the channels a success message reaches")
 	}
-	for _, k := range []string{KindBackupFailed, KindVerifyFailed} {
-		if !IsFailure(k) {
-			t.Errorf("%s should be a failure", k)
-		}
+	pings := 0
+	monitor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { pings++ }))
+	defer monitor.Close()
+	d := New(func() (Config, error) {
+		return Config{Heartbeat: HeartbeatConfig{Enabled: true, URL: monitor.URL}}, nil
+	}, nil)
+
+	d.Send(KindDailySummary, "DockBack daily summary", "Last 24h: 0 backups")
+	if pings != 0 {
+		t.Fatalf("the summary pinged the monitor %d time(s)", pings)
+	}
+	d.VerifiedBackupBeat()
+	if pings != 1 {
+		t.Fatalf("a verified backup whose message is not sent must still ping once, got %d", pings)
 	}
 }
 

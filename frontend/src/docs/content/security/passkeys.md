@@ -27,7 +27,7 @@ Until it is set, Settings → Security → **Passkeys** says why passkeys are of
 2. Your browser or phone asks you to create the passkey with your fingerprint, face or PIN.
 3. The passkey is named after the password manager that keeps it (iCloud Keychain, Google Password Manager, 1Password, Bitwarden, Windows Hello and others), or after your browser when it doesn't say. Rename it any time.
 
-A **synced** badge means a password manager keeps the passkey and copies it to your other devices. Up to 20 passkeys per account.
+A **backed up** badge means the passkey said, when you added it or last signed in with it, that a password manager holds a backup of it. That is what it last reported: DockBack can't check that the passkey is on your other devices, so try it on one before you rely on it. Up to 20 passkeys per account.
 
 ## Sign in
 
@@ -37,7 +37,9 @@ Your password still works, so a lost phone doesn't lock you out. Remove that pho
 
 ## How it is protected
 
-- **Only public keys are stored**, together with a sign counter the authenticator updates on every use.
+- **The private key never leaves your device** or password manager. DockBack stores the public key and a few details about the passkey: its name, when it was added and last used, and what it last reported about itself (its sign counter and whether it is backed up). None of that can sign in.
+- **The sign counter depends on the passkey.** Some count every use. Many, including most that a password manager syncs, don't count at all and stay at zero. Both are normal, and a counter that never moves does not mean a sign-in failed or that the passkey needs replacing.
+- **A counter that goes backwards is recorded, not refused.** If a passkey that does count reports a number no higher than last time, the sign-in still works and the audit trail gets a `security.passkey.clone_warning` entry. That can mean a copy of the passkey exists, and it can also be a passkey that counts unreliably. On its own it doesn't show misuse: check it against the sign-ins you recognise, and remove the passkey and add a new one if you are unsure.
 - **Every challenge works once**, within five minutes, and only for what it was made for: a sign-in challenge can't add a passkey, and the reverse.
 - **A request that is waiting is never dropped to make room.** Sign-ins and passkeys being added are counted apart, so requests nobody answers on the sign-in page can't end the passkey you are adding. Each address can have 10 sign-ins waiting and each account 10 passkeys being added; past that, a new request is refused with how long to wait, and the earlier ones still work. Your password signs in throughout.
 - **A refused passkey counts against the same lockout as a wrong password** and raises the same alerts.

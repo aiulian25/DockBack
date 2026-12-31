@@ -30,7 +30,7 @@ DockBack only ever touches the **sub-path** you set. An app password technically
 
 ## Large backups (chunked upload)
 
-Big archives (e.g. a Jellyfin/Plex `/config`) are uploaded to Nextcloud in **32 MiB chunks** via its chunked-upload API, then assembled server-side. This avoids the **HTTP 413 "Payload Too Large"** error a single multi-GB `PUT` triggers on Nextcloud's reverse-proxy / PHP upload limits — so large offsite copies actually complete. The remote size is verified after assembly, and a failed upload cleans up its temporary chunks (no junk left behind). Plain WebDAV / Synology targets and small files use a normal single upload.
+Big archives (e.g. a Jellyfin/Plex `/config`) are uploaded to Nextcloud in **32 MiB chunks** via its chunked-upload API, then assembled server-side. This avoids the **HTTP 413 "Payload Too Large"** error a single multi-GB `PUT` triggers on Nextcloud's reverse-proxy / PHP upload limits — so large offsite copies actually complete. The remote size is verified after assembly, and a failed upload cleans up its temporary chunks (no junk left behind). If Nextcloud refuses the assembly, the upload fails, whatever is at the destination. If the answer is lost (a proxy timeout while a large file is assembled) and a file of the same size was already there, as when a damaged copy is being replaced, DockBack reads the file back and compares it with what it sent before calling the copy good. Plain WebDAV / Synology targets and small files use a normal single upload.
 
 ## Performance
 

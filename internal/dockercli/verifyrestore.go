@@ -1,12 +1,14 @@
 package dockercli
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,8 +141,10 @@ func DrillBootWaitSeconds() int { return int(drillBootWait() / time.Second) }
 // privileges/capabilities/devices, no restart loop, no published ports — waits
 // briefly for it to come up healthy/running, then force-removes the container AND
 // its anonymous volumes. Returns a short human summary. dests are the mount
-// destinations to (re)create as throwaway volumes (the manifest's volume list).
-func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, inspectJSON []byte, dests []string, volTar io.Reader) (string, []string, error) {
+// destinations to (re)create as throwaway volumes: the directories the volume
+// payload fills. volTar is nil when the backup holds none. files are the mounts
+// whose root is a single file, written into the throwaway's own filesystem.
+func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, inspectJSON []byte, dests []string, volTar io.Reader, files []DrillFile) (string, []string, error) {
 	if image == "" {
 		return "", nil, fmt.Errorf("no image recorded for this backup — cannot boot a test-restore")
 	}
@@ -201,8 +205,13 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 	// Extract the captured volume payload into the throwaway's fresh volumes via the
 	// same --volumes-from tar path a real restore uses. A corrupt/short payload
 	// fails here.
-	if err := UntarToVolumes(ctx, c, id, volTar); err != nil {
-		return "", nil, fmt.Errorf("volume data failed to extract into a fresh volume: %w", err)
+	if volTar != nil {
+		if err := UntarToVolumes(ctx, c, id, volTar); err != nil {
+			return "", nil, fmt.Errorf("volume data failed to extract into a fresh volume: %w", err)
+		}
+	}
+	if err := stageDrillFiles(ctx, c, id, files); err != nil {
+		return "", nil, err
 	}
 
 	if err := c.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
@@ -219,6 +228,40 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 	}
 	summary, err := waitBootProof(ctx, c, id)
 	return summary, bootEnv, err
+}
+
+// DrillFile is one mount of the backup whose root is a single file. A drill
+// mounts nothing of the host, so the file is written into the throwaway
+// container's own filesystem at the path the application reads it from.
+type DrillFile struct {
+	Destination string
+	Content     []byte
+	Mode        int64
+	UID, GID    int
+}
+
+const containerRoot = "/"
+
+// stageDrillFiles writes each file into the created, not yet started container.
+// Each travels as one regular-file entry named by its whole path and unpacked
+// at the root, so the daemon makes any folder above it that the image lacks
+// and the entry cannot change a folder the image has.
+func stageDrillFiles(ctx context.Context, c *client.Client, id string, files []DrillFile) error {
+	for _, file := range files {
+		folder, name, err := splitContainerPath(file.Destination)
+		if err != nil {
+			return fmt.Errorf("the file mounted at %q cannot be staged: %w", file.Destination, err)
+		}
+		member := strings.TrimPrefix(path.Join(folder, name), containerRoot)
+		meta := FileMeta{Mode: file.Mode, Size: int64(len(file.Content)), UID: file.UID, GID: file.GID}
+		staged := singleFileTar(member, meta, bytes.NewReader(file.Content))
+		err = c.CopyToContainer(ctx, id, containerRoot, staged, container.CopyToContainerOptions{})
+		staged.Close()
+		if err != nil {
+			return fmt.Errorf("the file mounted at %s could not be staged in the throwaway container: %w", file.Destination, err)
+		}
+	}
+	return nil
 }
 
 // drillLabels is what a drill's throwaway container carries: the recorded

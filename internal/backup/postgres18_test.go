@@ -70,7 +70,7 @@ func TestAPostgres18MountIsLeftOutOfTheCapture(t *testing.T) {
 	e.saveMountSelection("node1", "wiki-db", []string{postgres18Mount, initScriptsMount}, nil)
 
 	dataDir := dockercli.DatabaseDataDir("postgres", insp.Config.Env)
-	dests, _, skipped := e.selectMounts(context.Background(), nil, insp, Options{NodeID: "node1"}, "id", dataDir)
+	dests, _, skipped := e.selectMounts(context.Background(), nil, insp, Options{NodeID: "node1"}, "id", dumpOfEngine(dataDir))
 
 	if slices.Contains(dests, postgres18Mount) {
 		t.Fatalf("the live cluster's raw files would be captured beside the dump: %v", dests)

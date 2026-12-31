@@ -10,7 +10,7 @@
 | **db** | Everything else — books, chapters, pages, **full revision history**, users, roles, permissions, comments, tags, the audit log and settings | a consistent MariaDB dump; the raw data directory is excluded automatically |
 | **both** | The container environment, including `APP_KEY` and the database and mail passwords | inside the encrypted archive only |
 
-Back them up **together as a stack**, so the database dump and the uploaded files come from one pause window. That matters more than it sounds: page HTML references image files by path, so a database captured at one moment and files captured at another can give you pages with broken images.
+Back them up **together as a stack with *App-consistent snapshot* ticked**, so the database dump and the uploaded files come from one pause window. The tick matters: a manual stack backup has it **off** by default, and without it each service is captured at its own moment. That matters more than it sounds: page HTML references image files by path, so a database captured at one moment and files captured at another can give you pages with broken images.
 
 ## `APP_KEY` must be preserved — and it is, automatically
 

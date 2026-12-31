@@ -27,6 +27,8 @@ var recoveryManifestFields = []string{
 	"app_export",
 	"skipped_mounts",
 	"wrapped_key_pub",
+	"has_original_compose",
+	"project_folder",
 }
 
 // mountTypeBind is VolumeRef.Type and SkippedMount.Type for a host bind.
@@ -38,7 +40,46 @@ const (
 	holdingDatabasePrefix = "database:"
 	holdingBundledImage   = "bundled-image"
 	holdingAppExport      = "app-export"
+	holdingProjectFiles   = "project-files"
+	// kindOfDatabaseDump is the kind every database holding belongs to.
+	kindOfDatabaseDump = "database-dump"
 )
+
+// kindOf names what sort of thing a holding is, for the holdings that are not
+// mounts: a database dump of whatever coverage, a bundled image, an application
+// export, the project's files. A mount has no kind: whether a backup covers the
+// mounts is what wholeWorkload says. Pure.
+func kindOf(holding string) string {
+	if strings.HasPrefix(holding, holdingMountPrefix) {
+		return ""
+	}
+	if strings.HasPrefix(holding, holdingDatabasePrefix) {
+		return kindOfDatabaseDump
+	}
+	return holding
+}
+
+// kinds are the kinds of thing, other than mounts, that a backup holds.
+func (p recoveryProof) kinds() map[string]bool {
+	held := map[string]bool{}
+	for holding := range p.holdings {
+		if kind := kindOf(holding); kind != "" {
+			held[kind] = true
+		}
+	}
+	return held
+}
+
+// holdsEveryKindOf reports whether p holds each kind of thing other holds.
+func (p recoveryProof) holdsEveryKindOf(other recoveryProof) bool {
+	held := p.kinds()
+	for kind := range other.kinds() {
+		if !held[kind] {
+			return false
+		}
+	}
+	return true
+}
 
 // proofStrength is how far a backup's verification reaches. The order is the
 // point: a backup can only stand in for one whose proof is no stronger than its own.
@@ -75,10 +116,21 @@ func (p recoveryProof) holdsAllOf(other recoveryProof) bool {
 	return true
 }
 
-// coversScopeOf reports whether p loses nothing other holds: it captured the whole
-// container, or it holds every single thing other does.
+// coversScopeOf reports whether p loses nothing other holds: it holds every single
+// thing other does, or it captured every mount the container has and holds each
+// kind of thing other holds besides.
+//
+// Capturing every mount used to be enough by itself. A newer backup with all the
+// mounts and no database dump then let retention prune the last backup that had
+// a dump, and the same for the last application export, bundled image or copy
+// of the project's files. Those are not mounts, so a capture of the whole
+// container says nothing about them: the newest backup holding one stays until
+// a newer one holds that kind too.
 func (p recoveryProof) coversScopeOf(other recoveryProof) bool {
-	return p.wholeWorkload || p.holdsAllOf(other)
+	if p.holdsAllOf(other) {
+		return true
+	}
+	return p.wholeWorkload && p.holdsEveryKindOf(other)
 }
 
 // canReplace reports whether keeping p makes other safe to prune.
@@ -90,6 +142,10 @@ func (p recoveryProof) canReplace(other recoveryProof) bool {
 type backupEvidence struct {
 	id       string
 	verified bool
+	// recorded is the catalog's verification state as written, which tells a
+	// failed verification from one that has not run.
+	recorded  string
+	createdAt int64
 	// manifest carries recoveryManifestFields only.
 	manifest *Manifest
 	// contentsRead: the stored verification report shows the archive was read
@@ -120,6 +176,8 @@ func (e *Engine) recoveryEvidence(nodeID, target string) ([]backupEvidence, erro
 		evidence = append(evidence, backupEvidence{
 			id:           row.ID,
 			verified:     row.Verified == verifiedOK,
+			recorded:     row.Verified,
+			createdAt:    row.CreatedAt,
 			manifest:     manifest,
 			contentsRead: report.knowsTheContents(),
 		})
@@ -248,7 +306,16 @@ func holdingsOf(manifest *Manifest) map[string]bool {
 	if manifest.AppExport != nil {
 		holdings[holdingAppExport] = true
 	}
+	if holdsProjectFiles(manifest) {
+		holdings[holdingProjectFiles] = true
+	}
 	return holdings
+}
+
+// holdsProjectFiles reports a backup that carries the project's own files: its
+// compose file as the operator wrote it, or files of the project folder.
+func holdsProjectFiles(manifest *Manifest) bool {
+	return manifest.HasOriginalCompose || (manifest.ProjectFolder != nil && manifest.ProjectFolder.Entries > 0)
 }
 
 // databaseHolding names a dump by what it covers. A dump of chosen databases is a

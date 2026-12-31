@@ -3,10 +3,11 @@
 // is provided the form prefills and saves via PUT (blank secret keeps the
 // stored key).
 import { useEffect, useState } from "react";
-import { Copy, Check, AlertTriangle } from "lucide-react";
+import { AlertTriangle } from "lucide-react";
 import { api, Node } from "../api";
 import { Button, Input, Label, Modal, Select } from "./ui";
 import ClusterSelect from "./ClusterSelect";
+import CopyButton from "./CopyButton";
 
 const transports = [
   { v: "local-proxy", label: "Local socket-proxy (tcp)", ph: "tcp://socket-proxy:2375" },
@@ -53,12 +54,6 @@ networks:
 const REMOTE_LINUX_GUIDE = "/docs/nodes/remote-linux";
 
 function ComposeSnippet() {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    navigator.clipboard?.writeText(SOCKET_PROXY_COMPOSE);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
   return (
     <details className="mt-2 rounded border border-outline-variant bg-surface-lowest text-xs">
       <summary className="cursor-pointer px-3 py-2 text-on-surface-variant hover:text-on-surface">
@@ -69,9 +64,7 @@ function ComposeSnippet() {
           <a href="https://github.com/tecnativa/docker-socket-proxy" target="_blank" rel="noreferrer" className="text-docker-blue hover:underline">
             tecnativa/docker-socket-proxy ↗
           </a>
-          <button onClick={copy} className="flex items-center gap-1 rounded border border-outline-variant px-2 py-0.5 text-on-surface-variant hover:text-on-surface">
-            {copied ? <><Check size={12} className="text-success" /> Copied</> : <><Copy size={12} /> Copy</>}
-          </button>
+          <CopyButton text={() => SOCKET_PROXY_COMPOSE} className="flex items-center gap-1 rounded border border-outline-variant px-2 py-0.5 text-on-surface-variant hover:text-on-surface" />
         </div>
         <pre className="max-h-56 overflow-auto rounded bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-on-surface-variant">{SOCKET_PROXY_COMPOSE}</pre>
         <p className="mt-1 text-on-surface-variant">This port is root on that host. Replace <span className="font-mono">&lt;overlay-ip&gt;</span> with its WireGuard or Tailscale address and run <span className="font-mono">docker compose up -d</span>.</p>

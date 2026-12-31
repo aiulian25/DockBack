@@ -38,6 +38,10 @@ type Cluster struct {
 	Color       string `json:"color"`
 	CreatedAt   int64  `json:"created_at"`
 	Nodes       int    `json:"nodes"`
+	// PolicyConflict names the policy scopes found under another spelling of this
+	// cluster's name with different contents (FIX-062). They are not applied;
+	// saving the cluster's policy settles it.
+	PolicyConflict []string `json:"policy_conflict,omitempty"`
 }
 
 // DefaultCluster is the cluster a node lands in when none is chosen. It matches
@@ -97,6 +101,8 @@ func ValidateClusterName(name string) error {
 // no nodes still appears — an empty cluster is exactly the one a user is about
 // to assign nodes to, or delete.
 func (s *Store) ListClusters() ([]*Cluster, error) {
+	// Read before the rows are opened: the catalog serves one query at a time.
+	conflicts := s.ClusterPolicyConflicts()
 	rows, err := s.db.Query(`
 		SELECT c.name, c.description, c.color, c.created_at,
 		       (SELECT COUNT(*) FROM nodes n WHERE n.deleted_at=0 AND n.cluster = c.name COLLATE NOCASE)
@@ -111,23 +117,32 @@ func (s *Store) ListClusters() ([]*Cluster, error) {
 		if err := rows.Scan(&c.Name, &c.Description, &c.Color, &c.CreatedAt, &c.Nodes); err != nil {
 			return nil, err
 		}
+		c.PolicyConflict = conflicts[c.Name]
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-// GetCluster returns one cluster (with its node count). Lookup is case-
-// insensitive, matching the primary key's collation.
+// GetCluster returns one cluster (with its node count). Any spelling of its
+// name finds it (clusterKey).
 func (s *Store) GetCluster(name string) (*Cluster, error) {
+	registered, found, err := registeredCluster(s.db, name)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, sql.ErrNoRows
+	}
 	c := &Cluster{}
-	err := s.db.QueryRow(`
+	err = s.db.QueryRow(`
 		SELECT c.name, c.description, c.color, c.created_at,
 		       (SELECT COUNT(*) FROM nodes n WHERE n.deleted_at=0 AND n.cluster = c.name COLLATE NOCASE)
-		FROM clusters c WHERE c.name = ? COLLATE NOCASE`, name).
+		FROM clusters c WHERE c.name = ?`, registered).
 		Scan(&c.Name, &c.Description, &c.Color, &c.CreatedAt, &c.Nodes)
 	if err != nil {
 		return nil, err
 	}
+	c.PolicyConflict = s.ClusterPolicyConflicts()[c.Name]
 	return c, nil
 }
 
@@ -137,13 +152,12 @@ func (s *Store) CreateCluster(name, description, color string) error {
 	if err := ValidateClusterName(name); err != nil {
 		return err
 	}
-	var existing string
-	err := s.db.QueryRow(`SELECT name FROM clusters WHERE name = ? COLLATE NOCASE`, name).Scan(&existing)
-	if err == nil {
-		return fmt.Errorf("%w: %q", ErrClusterExists, existing)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	existing, taken, err := registeredCluster(s.db, name)
+	if err != nil {
 		return err
+	}
+	if taken {
+		return fmt.Errorf("%w: %q", ErrClusterExists, existing)
 	}
 	_, err = s.db.Exec(`INSERT INTO clusters(name, description, color, created_at) VALUES(?,?,?,?)`,
 		name, description, color, now())
@@ -154,8 +168,12 @@ func (s *Store) CreateCluster(name, description, color string) error {
 // touched here — renaming has to move node membership and the policy scope too,
 // so it is RenameCluster's job.
 func (s *Store) UpdateCluster(name, description, color string) error {
-	res, err := s.db.Exec(`UPDATE clusters SET description=?, color=? WHERE name = ? COLLATE NOCASE`,
-		description, color, name)
+	registered, _, err := registeredCluster(s.db, name)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`UPDATE clusters SET description=?, color=? WHERE name = ?`,
+		description, color, registered)
 	if err != nil {
 		return err
 	}
@@ -180,13 +198,12 @@ func (s *Store) EnsureCluster(name string) (string, error) {
 	if err := ValidateClusterName(name); err != nil {
 		return "", err
 	}
-	var canonical string
-	err := s.db.QueryRow(`SELECT name FROM clusters WHERE name = ? COLLATE NOCASE`, name).Scan(&canonical)
-	if err == nil {
-		return canonical, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	canonical, registered, err := registeredCluster(s.db, name)
+	if err != nil {
 		return "", err
+	}
+	if registered {
+		return canonical, nil
 	}
 	if _, err := s.db.Exec(`INSERT INTO clusters(name, description, color, created_at) VALUES(?,'','',?)`,
 		name, now()); err != nil {
@@ -211,22 +228,24 @@ func (s *Store) RenameCluster(oldName, newName string) error {
 	}
 	defer tx.Rollback()
 
-	var current string
-	if err := tx.QueryRow(`SELECT name FROM clusters WHERE name = ? COLLATE NOCASE`, oldName).Scan(&current); err != nil {
+	current, found, err := registeredCluster(tx, oldName)
+	if err != nil {
 		return err
+	}
+	if !found {
+		return sql.ErrNoRows
 	}
 	if current == newName {
 		return nil // nothing to do
 	}
 	// A different cluster already holding the target name is a real collision;
 	// the same row under another case is just a re-casing of itself.
-	var clash string
-	err = tx.QueryRow(`SELECT name FROM clusters WHERE name = ? COLLATE NOCASE AND name <> ?`, newName, current).Scan(&clash)
-	if err == nil {
-		return fmt.Errorf("%w: %q", ErrClusterExists, clash)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	clash, taken, err := registeredCluster(tx, newName)
+	if err != nil {
 		return err
+	}
+	if taken && clash != current {
+		return fmt.Errorf("%w: %q", ErrClusterExists, clash)
 	}
 
 	if _, err := tx.Exec(`UPDATE clusters SET name=? WHERE name=?`, newName, current); err != nil {
@@ -267,9 +286,12 @@ func (s *Store) DeleteCluster(name, reassignTo string) (moved int, err error) {
 	}
 	defer tx.Rollback()
 
-	var current string
-	if err := tx.QueryRow(`SELECT name FROM clusters WHERE name = ? COLLATE NOCASE`, name).Scan(&current); err != nil {
+	current, found, err := registeredCluster(tx, name)
+	if err != nil {
 		return 0, err
+	}
+	if !found {
+		return 0, sql.ErrNoRows
 	}
 
 	var members int
@@ -281,12 +303,12 @@ func (s *Store) DeleteCluster(name, reassignTo string) (moved int, err error) {
 		if reassignTo == "" {
 			return 0, fmt.Errorf("%w: %d", ErrClusterInUse, members)
 		}
-		var target string
-		if err := tx.QueryRow(`SELECT name FROM clusters WHERE name = ? COLLATE NOCASE`, reassignTo).Scan(&target); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return 0, fmt.Errorf("cluster %q does not exist", reassignTo)
-			}
+		target, known, err := registeredCluster(tx, reassignTo)
+		if err != nil {
 			return 0, err
+		}
+		if !known {
+			return 0, fmt.Errorf("cluster %q does not exist", reassignTo)
 		}
 		if target == current {
 			return 0, errors.New("can't reassign a cluster's nodes to itself")
@@ -324,7 +346,9 @@ func (s *Store) DeleteCluster(name, reassignTo string) (moved int, err error) {
 	// while a soft-deleted node still points at it), which would leave that node
 	// referencing a cluster absent from the picker and the settings list.
 	// Re-seeding is idempotent and adopts whatever is genuinely still in use.
-	s.seedClusters()
+	if err := s.seedClusters(); err != nil {
+		return moved, fmt.Errorf("the cluster was removed, but the clusters still in use could not be re-registered: %w", err)
+	}
 	return moved, nil
 }
 
@@ -346,14 +370,19 @@ func (s *Store) SetNodeCluster(nodeID, cluster string) error {
 	return nil
 }
 
-// NodeCluster returns a node's cluster name, or "" when the node is unknown.
-// Used to resolve the cluster tier of the policy chain.
+// NodeCluster returns a node's cluster, in the registry's spelling, or "" when
+// the node is unknown. Used to resolve the cluster tier of the policy chain: the
+// policy is saved under the registry's spelling, so a node whose own row spells
+// the cluster another way must still be looked up under that one (FIX-062).
 func (s *Store) NodeCluster(nodeID string) string {
-	var c string
-	if err := s.db.QueryRow(`SELECT cluster FROM nodes WHERE id=?`, nodeID).Scan(&c); err != nil {
+	var spelled string
+	if err := s.db.QueryRow(`SELECT cluster FROM nodes WHERE id=?`, nodeID).Scan(&spelled); err != nil {
 		return ""
 	}
-	return c
+	if registered, found, err := registeredCluster(s.db, spelled); err == nil && found {
+		return registered
+	}
+	return spelled
 }
 
 // NodeClusterScope returns the policy scope key for a node's cluster, or "" when
@@ -374,14 +403,21 @@ func (s *Store) NodeClusterScope(nodeID string) string {
 // was stored is adopted as-is, even if ValidateClusterName would now refuse it.
 // Validation applies to what a user creates or renames from here on, not
 // retroactively to data that already exists.
-func (s *Store) seedClusters() {
-	s.db.Exec(`INSERT OR IGNORE INTO clusters(name, description, color, created_at)
-		SELECT DISTINCT cluster, '', '', ? FROM nodes WHERE cluster <> ''`, now())
+func (s *Store) seedClusters() error {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO clusters(name, description, color, created_at)
+		SELECT DISTINCT cluster, '', '', ? FROM nodes WHERE cluster <> ''`, now()); err != nil {
+		return err
+	}
 	// A brand-new install has no nodes yet, so seeding finds nothing. Guarantee
 	// the default exists, because the nodes.cluster column defaults to it.
 	var n int
-	if s.db.QueryRow(`SELECT COUNT(*) FROM clusters`).Scan(&n) == nil && n == 0 {
-		s.db.Exec(`INSERT OR IGNORE INTO clusters(name, description, color, created_at) VALUES(?, '', '', ?)`,
-			DefaultCluster, now())
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM clusters`).Scan(&n); err != nil {
+		return err
 	}
+	if n > 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO clusters(name, description, color, created_at) VALUES(?, '', '', ?)`,
+		DefaultCluster, now())
+	return err
 }

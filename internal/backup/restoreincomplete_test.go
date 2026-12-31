@@ -23,7 +23,15 @@ import (
 // or host recovery path is accessed by the test.
 func hostWriteFailureEngine(t *testing.T, existing ...bool) (*Engine, *store.Backup, func() (bool, []string)) {
 	t.Helper()
+	return hostWriteFailureEngineAfter(t, func(*Engine) {}, existing...)
+}
+
+// hostWriteFailureEngineAfter is hostWriteFailureEngine with the engine prepared
+// before its backup is packed, for a backup made under another setting.
+func hostWriteFailureEngineAfter(t *testing.T, prepare func(*Engine), existing ...bool) (*Engine, *store.Backup, func() (bool, []string)) {
+	t.Helper()
 	e := synthEngine(t)
+	prepare(e)
 	const imageID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const targetID = "recovered-app"
 	var mu sync.Mutex

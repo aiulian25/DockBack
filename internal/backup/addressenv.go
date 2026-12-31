@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"net/netip"
 	"strings"
 )
 
@@ -96,13 +97,24 @@ func addressLikeKey(k string) bool {
 	// The last word of the name, with camelCase treated as word boundaries so
 	// PublishedServerUrl ends in "URL" the same way PUBLISHED_SERVER_URL does.
 	last := lastWord(k)
-	last = strings.TrimSuffix(last, "S") // HOSTS, ORIGINS, DOMAINS
+	// The word as written first, then without its plural ending: HOSTS, ORIGINS,
+	// DOMAINS, ADDRESSES. Taking the "S" off first turned ADDRESS, a listed
+	// ending, into ADDRES, so PUBLIC_ADDRESS was never reported.
+	for _, word := range []string{last, strings.TrimSuffix(last, "S"), strings.TrimSuffix(last, "ES")} {
+		if endsInAnAddressWord(word) {
+			return true
+		}
+	}
+	return false
+}
+
+// endsInAnAddressWord looks at the end of the last word, not of the whole
+// name: that is what separates OVERWRITEHOST and SERVERURL — run-together names
+// an application really does use — from DISK_USAGE_URI_CACHE, where the address
+// word is in the middle and the variable is about something else.
+func endsInAnAddressWord(word string) bool {
 	for _, suffix := range addressKeySuffixes {
-		// A suffix of the last word, not of the whole name: that is what
-		// separates OVERWRITEHOST and SERVERURL — run-together names an
-		// application really does use — from DISK_USAGE_URI_CACHE, where the
-		// address word is in the middle and the variable is about something else.
-		if strings.HasSuffix(last, suffix) {
+		if strings.HasSuffix(word, suffix) {
 			return true
 		}
 	}
@@ -206,21 +218,52 @@ func reportableAddress(v string) (string, bool) {
 // What survives is a dotted name, an IP, or an IPv6 literal: something that
 // points at one machine in particular.
 func namesAMachine(authority string) bool {
-	host := authority
-	if strings.HasPrefix(host, "[") { // [2001:db8::1]:8443
-		if end := strings.Index(host, "]"); end > 0 {
-			return end > 1 // a bracketed literal is an address
-		}
-		return false
+	host := hostOf(authority)
+	if literal, err := netip.ParseAddr(host); err == nil {
+		literal = literal.Unmap()
+		return !literal.IsLoopback() && !literal.IsUnspecified()
 	}
-	if h, _, found := strings.Cut(host, ":"); found {
-		host = h
-	}
-	switch strings.ToLower(strings.TrimSpace(host)) {
-	case "", "0.0.0.0", "::", "*", "localhost", "127.0.0.1", "::1", "host.docker.internal":
+	switch strings.ToLower(host) {
+	case "", "*", "localhost", "host.docker.internal":
 		return false
 	}
 	return strings.Contains(host, ".")
+}
+
+const (
+	ipv6Open           = "["
+	ipv6Close          = "]"
+	hostPortSeparator  = ":"
+	colonsInAHostPort  = 1
+	ipv6ZoneSeparator  = "%"
+	firstAfterTheOpen  = 1
+	nothingBetweenThem = ""
+)
+
+// hostOf is the host of an authority, without its port. An IPv6 literal is
+// read whole, in brackets or bare: taking a bracketed one for an address
+// without looking inside reported [::1], which is this machine everywhere, and
+// cutting a bare one at its first colon left "2001", which names nothing.
+func hostOf(authority string) string {
+	authority = strings.TrimSpace(authority)
+	if strings.HasPrefix(authority, ipv6Open) {
+		end := strings.Index(authority, ipv6Close)
+		if end < 0 {
+			return nothingBetweenThem
+		}
+		return withoutZone(authority[firstAfterTheOpen:end])
+	}
+	if strings.Count(authority, hostPortSeparator) > colonsInAHostPort {
+		return withoutZone(authority)
+	}
+	host, _, _ := strings.Cut(authority, hostPortSeparator)
+	return host
+}
+
+// withoutZone drops the interface an IPv6 literal may name (fe80::1%eth0).
+func withoutZone(literal string) string {
+	address, _, _ := strings.Cut(literal, ipv6ZoneSeparator)
+	return address
 }
 
 // declaredAddressKeys is the set of env keys a profile already rewrites, so the

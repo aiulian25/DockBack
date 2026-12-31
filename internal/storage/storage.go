@@ -120,6 +120,15 @@ type MountBacked interface {
 	HoldsNothing(ctx context.Context) (bool, error)
 }
 
+// FolderBacked is implemented by a backend that stores in a folder of this
+// machine: the local folder. Its free space is a real measurement, zero
+// included, and it can say whether another path draws on the same disk.
+type FolderBacked interface {
+	// OnSameFilesystem reports whether path is on the filesystem the folder is
+	// on. known is false when either could not be examined.
+	OnSameFilesystem(path string) (same, known bool)
+}
+
 // RetentionLocker is implemented by filesystem-like backends that can make an
 // object read-only AFTER it is written (F97): local disk, SMB and SFTP.
 //

@@ -422,6 +422,30 @@ func VerifyFile(dir, name string, key []byte, tmpDir string) error {
 }
 
 func verifyArchive(path string, key []byte, tmpDir string) error {
+	return withSnapshot(path, key, tmpDir, func(dbPath string, _ Manifest) error {
+		return usableSnapshot(dbPath)
+	})
+}
+
+// usableSnapshot proves the database from an archive is intact and is one this
+// version can run on (FIX-020). The second half matters as much as the first: a
+// file can pass SQLite's integrity check, hold the tables by name, and still
+// stop DockBack from starting once it is restored.
+func usableSnapshot(dbPath string) error {
+	if err := store.CheckSnapshot(dbPath); err != nil {
+		return err
+	}
+	if err := store.CheckCompatible(dbPath); err != nil {
+		return fmt.Errorf("this version of DockBack cannot run on the database in this backup: %w", err)
+	}
+	return nil
+}
+
+// withSnapshot decrypts the archive at path, extracts the database it holds into
+// a temporary file in tmpDir, and hands that file and the archive's manifest to
+// use. The file is a private copy: use may read or change it, and it is removed
+// with its side files when use returns. Nothing in the data directory is touched.
+func withSnapshot(path string, key []byte, tmpDir string, use func(dbPath string, m Manifest) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -488,7 +512,85 @@ func verifyArchive(path string, key []byte, tmpDir string) error {
 	if !sawDB {
 		return fmt.Errorf("archive is missing %s", dbName)
 	}
-	return store.CheckSnapshot(dbPath)
+	return use(dbPath, m)
+}
+
+// InspectFile lets a caller look inside a stored backup's database without
+// staging it (FIX-019): inspect is given a private copy of the snapshot, after
+// the structural check has passed. A snapshot can be sound as a database and
+// still hold settings this instance cannot use, such as credentials sealed with
+// a key it no longer has; only the application knows how to tell.
+func InspectFile(dir, name string, key []byte, tmpDir string, inspect func(dbPath string) error) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid backup name")
+	}
+	return withSnapshot(filepath.Join(dir, name), key, tmpDir, func(dbPath string, _ Manifest) error {
+		if err := usableSnapshot(dbPath); err != nil {
+			return err
+		}
+		return inspect(dbPath)
+	})
+}
+
+// RewriteSnapshot replaces the database a stored backup holds with the one
+// transform makes from it, keeping the backup's name, date and key (FIX-019).
+// transform is given a private copy of the snapshot and returns the path of the
+// database to store instead. fingerprint is the fingerprint of key, recorded in
+// the rewritten backup's header.
+//
+// The original stays until its replacement has been written, synced and proven
+// to restore, and is then replaced in one rename. Any failure, in transform or
+// after it, leaves the original exactly as it was.
+func RewriteSnapshot(dir, name, fingerprint string, key []byte, tmpDir string, transform func(dbPath string) (string, error)) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid backup name")
+	}
+	path := filepath.Join(dir, name)
+	return withSnapshot(path, key, tmpDir, func(dbPath string, m Manifest) error {
+		replacement, err := transform(dbPath)
+		if err != nil {
+			return err
+		}
+		header := Manifest{Format: Format, Version: Version, CreatedAt: m.CreatedAt, AppVersion: m.AppVersion, KeyFingerprint: fingerprint}
+		partial, err := writePartial(dir, func(w io.Writer) error { return Create(w, replacement, key, header) })
+		if err != nil {
+			return err
+		}
+		if err := verifyArchive(partial, key, tmpDir); err != nil {
+			os.Remove(partial)
+			return fmt.Errorf("the rewritten backup does not restore: %w", err)
+		}
+		_ = os.Chmod(partial, 0o600)
+		if err := os.Rename(partial, path); err != nil {
+			os.Remove(partial)
+			return err
+		}
+		syncDir(dir)
+		updateMetaSize(dir, name)
+		return nil
+	})
+}
+
+// updateMetaSize records a rewritten backup's size in its sidecar (best-effort;
+// the sidecar holds only non-sensitive metadata).
+func updateMetaSize(dir, name string) {
+	info, err := os.Stat(filepath.Join(dir, name))
+	if err != nil {
+		return
+	}
+	metaPath := filepath.Join(dir, name+metaSuffix)
+	mb, err := os.ReadFile(metaPath)
+	if err != nil {
+		return
+	}
+	var e Entry
+	if json.Unmarshal(mb, &e) != nil {
+		return
+	}
+	e.SizeBytes = info.Size()
+	if nb, err := json.MarshalIndent(e, "", "  "); err == nil {
+		_ = os.WriteFile(metaPath, nb, 0o600)
+	}
 }
 
 // DeleteFile removes a stored backup and its sidecar. name must be a basename.
@@ -651,8 +753,15 @@ func Restore(src io.Reader, key []byte, dataDir, tmpDir string) (Manifest, error
 		return m, err
 	}
 
-	staged := filepath.Join(dataDir, "restore.db.tmp")
-	_ = os.Remove(staged)
+	// Built in a file of this request's own, then claimed as the one pending
+	// restore: two requests cannot write over each other (FIX-064).
+	stagingFile, err := store.NewRestoreStagingFile(dataDir)
+	if err != nil {
+		return m, err
+	}
+	staged := stagingFile.Name()
+	stagingFile.Close()
+	defer store.DiscardRestoreStagingFile(staged)
 	var sawDB bool
 	tr := tar.NewReader(tmpTar)
 	for {
@@ -661,13 +770,11 @@ func Restore(src io.Reader, key []byte, dataDir, tmpDir string) (Manifest, error
 			break
 		}
 		if err != nil {
-			os.Remove(staged)
 			return m, fmt.Errorf("archive read: %w", err)
 		}
 		switch filepath.Base(h.Name) {
 		case manifestName:
 			if err := json.NewDecoder(tr).Decode(&m); err != nil {
-				os.Remove(staged)
 				return m, fmt.Errorf("manifest: %w", err)
 			}
 		case dbName:
@@ -677,7 +784,6 @@ func Restore(src io.Reader, key []byte, dataDir, tmpDir string) (Manifest, error
 			}
 			if _, err := io.Copy(out, tr); err != nil {
 				out.Close()
-				os.Remove(staged)
 				return m, err
 			}
 			out.Close()
@@ -686,19 +792,21 @@ func Restore(src io.Reader, key []byte, dataDir, tmpDir string) (Manifest, error
 	}
 
 	if m.Format != Format {
-		os.Remove(staged)
 		return m, fmt.Errorf("not a DockBack application backup")
 	}
 	if !sawDB {
-		os.Remove(staged)
 		return m, fmt.Errorf("archive is missing %s", dbName)
 	}
 	if err := store.ValidateDBFile(staged); err != nil {
-		os.Remove(staged)
 		return m, err
 	}
-	if err := os.Rename(staged, filepath.Join(dataDir, "restore.db")); err != nil {
-		os.Remove(staged)
+	// FIX-020: refused here, while the operator is still looking at the page,
+	// not at the next start. Nothing is staged for a database this version
+	// cannot run on.
+	if err := store.CheckCompatible(staged); err != nil {
+		return m, fmt.Errorf("this version of DockBack cannot run on the database in this backup, so nothing was staged: %w", err)
+	}
+	if err := store.ClaimPendingRestore(dataDir, staged); err != nil {
 		return m, err
 	}
 	if hdr != nil {

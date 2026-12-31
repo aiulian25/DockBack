@@ -33,19 +33,23 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 	verified := b.Verified == "verified"
 
 	hasHealthyOffsite, offsiteFailed := false, false
+	var failedCheckAt []string
 	for _, l := range locs {
 		if l.Kind != "dest" {
 			continue
 		}
-		switch l.Status {
-		case "failed", backup.LocationIncomplete:
-			offsiteFailed = true
-		case "deferred":
-			// queued for its upload window — no data there yet, neither healthy nor failed
-		default:
+		switch standingOf(l) {
+		case copyGood:
 			hasHealthyOffsite = true
+		case copyNotSent:
+			offsiteFailed = true
+		case copyFailedCheck:
+			failedCheckAt = append(failedCheckAt, l.Name)
+		case copyAwaited:
+			// queued for its upload window — no data there yet, neither healthy nor failed
 		}
 	}
+	offsiteFailedCheck := len(failedCheckAt) > 0
 	// F83: a skip covered by another container's backups (a shared bind captured
 	// once by its owner) is intentional, not data loss — only UNCOVERED skips
 	// make a backup PARTIAL.
@@ -99,9 +103,7 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 	// earns a line and never a grade.
 	stagingFindings := backup.StaleStagingFindings(man)
 	// A pass recorded for a backup the drill had nothing to restore from proved nothing.
-	if drill != nil && drill.OK && drill.Detail == backup.LegacyUntestedDrillDetail {
-		drill = nil
-	}
+	drill = testedDrill(drill)
 	drillFailed := drill != nil && !drill.OK
 	neverDrilled := drill == nil // A requires a PASSED drill, reached as the default band
 
@@ -123,6 +125,9 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 	if offsiteFailed {
 		reasons = append(reasons, "an offsite copy failed to upload — send it offsite again")
 	}
+	if offsiteFailedCheck {
+		reasons = append(reasons, "the copy on "+strings.Join(failedCheckAt, ", ")+" failed its last check — it is not counted as an offsite copy; send it offsite again to replace it")
+	}
 	if drillFailed {
 		reasons = append(reasons, "the last restore drill failed")
 	}
@@ -137,7 +142,9 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 		reasons = append(reasons, "configuration incomplete — "+issue.Path+": "+issue.Reason)
 	}
 	if dbFallback {
-		reasons = append(reasons, "this database was captured as raw files (its dump tools were missing) — the copy may be torn")
+		// The recorded reason, not an assumed one: the tools were missing, or they
+		// could not be checked, or Redis could not be authenticated to (FIX-028).
+		reasons = append(reasons, "this database was captured as raw files, not as a dump ("+strings.TrimSpace(man.DBFallback)+") — the copy may be torn")
 	}
 	if sqliteFallback {
 		n := man.SQLiteFallbackCount
@@ -187,7 +194,7 @@ func gradeBackup(b *store.Backup, man *backup.Manifest, locs []backup.Location, 
 	// will not come back, whatever else is right about it.
 	case b.KeyMismatch || !verified || atomicIncomplete || atomicSolo:
 		return "F", reasons
-	case offsiteFailed || drillFailed:
+	case offsiteFailed || offsiteFailedCheck || drillFailed:
 		return "D", reasons
 	// PARTIAL, a raw-file DB capture, local-only, or a fleet-credential archive
 	// this server can open (F122) — all cap at C.
@@ -243,7 +250,8 @@ const maxNamedSkips = 3
 // as merely imperfect rather than as the wrong backup entirely.
 //
 // Only UNCOVERED skips count: a shared folder captured by a sibling container
-// (F83) is intentional, not missing.
+// (F83) is intentional, not missing. One whose recorded owner no longer has a
+// usable backup of it is uncovered, and says who was named and why.
 func partialReason(man *backup.Manifest) string {
 	var total int64
 	var paths []string
@@ -255,7 +263,7 @@ func partialReason(man *backup.Manifest) string {
 		total += sk.Bytes
 		switch {
 		case len(paths) < maxNamedSkips:
-			paths = append(paths, sk.Destination)
+			paths = append(paths, skippedPathWithItsLapse(sk))
 		default:
 			hidden++
 		}
@@ -275,13 +283,25 @@ func partialReason(man *backup.Manifest) string {
 		humanBytes(total), where)
 }
 
+// skippedPathWithItsLapse names a skipped mount, with why its recorded owner no
+// longer covers it when that is the case.
+func skippedPathWithItsLapse(skip backup.SkippedMount) string {
+	if skip.CoverLapsed == "" {
+		return skip.Destination
+	}
+	return skip.Destination + " (" + skip.CoverLapsed + ")"
+}
+
 // annotateConfidence attaches the computed grade to a SUCCESSFUL backup row (F50).
 // Non-success rows (running/failed) carry no grade — there's nothing to restore.
 // `drills` is the request-scoped backup-id → latest-drill map, so the whole list is
 // graded from data already in hand. Must run AFTER annotateKeyMismatch.
 // It returns the parsed manifest + locations so list handlers can build the slim
 // summary from the SAME parse (perf Fix 8) — nil for non-success rows.
-func (s *Server) annotateConfidence(b *store.Backup, drills map[string]*store.Drill, standbys map[string]*store.Standby) (*backup.Manifest, []backup.Location) {
+//
+// cover judges the shared folders this backup left to another container: one
+// whose owner no longer has a usable backup of it is graded as missing data.
+func (s *Server) annotateConfidence(b *store.Backup, drills map[string]*store.Drill, standbys map[string]*store.Standby, cover *backup.CoverReview) (*backup.Manifest, []backup.Location) {
 	if b == nil || b.Status != "success" {
 		return nil, nil
 	}
@@ -289,6 +309,7 @@ func (s *Server) annotateConfidence(b *store.Backup, drills map[string]*store.Dr
 	if b.ManifestJSON != "" {
 		_ = json.Unmarshal([]byte(b.ManifestJSON), &man)
 	}
+	cover.Settle(b.NodeID, &man)
 	var locs []backup.Location
 	if b.LocationsJSON != "" {
 		_ = json.Unmarshal([]byte(b.LocationsJSON), &locs)
@@ -354,7 +375,8 @@ func summarizeListRow(b *store.Backup, man *backup.Manifest, locs []backup.Locat
 func (s *Server) drillMap() map[string]*store.Drill {
 	m := map[string]*store.Drill{}
 	if ds, err := s.store.ListDrills(); err == nil {
-		for _, d := range ds {
+		tested, _ := testedDrills(ds)
+		for _, d := range tested {
 			m[d.BackupID] = d
 		}
 	}

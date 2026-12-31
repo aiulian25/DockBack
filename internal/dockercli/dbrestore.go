@@ -472,10 +472,9 @@ func WriteFileToVolume(ctx context.Context, c *client.Client, targetID, destPath
 	if err != nil {
 		return err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "300"}, Labels: sidecarLabels()},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return fmt.Errorf("write sidecar create: %w", err)
 	}

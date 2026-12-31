@@ -7,6 +7,18 @@ import (
 
 // ExportProfile defines how to produce and re-import an application-native,
 // version-independent export (PLAN §9.4 / Phase 4).
+// exportRecordOf is what a backup's manifest keeps of the recipe that made its
+// export: everything a restore needs to import it again without the settings
+// the recipe came from, which may have changed since or be gone. Pure.
+func exportRecordOf(profile ExportProfile, capturedBytes int64) *AppExportRef {
+	return &AppExportRef{
+		Tool: profile.Tool, Dir: profile.Dir, ImportCmd: profile.ImportCmd, Bytes: capturedBytes,
+		// F152: the application's own check, known without consulting settings.
+		VerifyCmd: profile.VerifyCmd,
+		User:      profile.User,
+	}
+}
+
 type ExportProfile struct {
 	Tool      string   `json:"tool"`
 	Dir       string   `json:"dir"`        // export directory inside the container

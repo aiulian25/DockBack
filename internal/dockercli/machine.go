@@ -11,7 +11,6 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
 )
 
 // Host machine probe (F105).
@@ -297,13 +296,18 @@ done 2>/dev/null
 # (drive), amdgpu/nvidia (GPU), plus board sensors. thermal_zone alone misses
 # almost all of these, which is why a laptop could show ACPI zones and no CPU
 # temperature at all.
+#
+# The last field is the device the node belongs to: for a graphics card the same
+# bus address its "gpu" line carries. Two cards on one driver publish the same
+# name and label, and the address is what says whose reading a line is.
 for h in $S/class/hwmon/hwmon*; do
   nm=$(r $h/name)
   [ -n "$nm" ] || continue
+  dv=$(readlink "$h/device" 2>/dev/null | sed 's#.*/##')
   for tf in $h/temp*_input; do
     [ -f "$tf" ] || continue
     lbl=$(r "$(echo "$tf" | sed 's/_input$/_label/')")
-    printf 'hwmon\t%s|%s|%s\n' "$nm" "$lbl" "$(r $tf)"
+    printf 'hwmon\t%s|%s|%s|%s\n' "$nm" "$lbl" "$(r $tf)" "$dv"
   done
 done 2>/dev/null
 
@@ -478,7 +482,7 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 
 	var created container.CreateResponse
 	for _, mounts := range attempts {
-		created, err = c.ContainerCreate(ctx,
+		created, err = createHelper(ctx, c,
 			&container.Config{
 				Image:        sidecarRef(),
 				Cmd:          []string{"/bin/sh", "-c", buildProbeScript()},
@@ -489,8 +493,7 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 			// DIMM-level detail (dmidecode) is deliberately out of scope. It sees more
 			// of the host than any other helper, so it is confined like the rest: it
 			// reads files and prints, and needs no network to do that (ADV-06).
-			confineHelper(&container.HostConfig{AutoRemove: false, Mounts: mounts}),
-			nil, nil, "")
+			confineHelper(&container.HostConfig{AutoRemove: false, Mounts: mounts}))
 		if err == nil {
 			break
 		}
@@ -513,10 +516,17 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 	var stdout, stderr bytes.Buffer
 	timedOut := false
 	lw := &limitedWriter{w: &stdout, n: maxProbeBytes}
-	_, copyErr := stdcopy.StdCopy(lw, &stderr, att.Reader)
+	// The deadline closes the attachment, so a helper that stops answering cannot
+	// hold this past its budget; the copy is over, and the buffers settled, by the
+	// time readAttached returns.
+	copyErr := readAttached(ctx, att.Close, att.Reader, lw, &stderr)
 	att.Close()
 
-	waitCh, errCh := c.ContainerWait(context.Background(), sidecarID, container.WaitConditionNotRunning)
+	// The wait has its own context, ended when this returns, so no request is left
+	// waiting on a helper that removeContainer is about to take away.
+	waitCtx, stopWaiting := context.WithCancel(context.Background())
+	defer stopWaiting()
+	waitCh, errCh := c.ContainerWait(waitCtx, sidecarID, container.WaitConditionNotRunning)
 	select {
 	case <-waitCh:
 	case e := <-errCh:
@@ -524,13 +534,13 @@ func ProbeMachine(ctx context.Context, c *client.Client) (*MachineInfo, error) {
 			copyErr = e
 		}
 	case <-ctx.Done():
-		// DO NOT discard what arrived. The script writes cheapest-first, so by the
-		// time something late hangs (a NAS waking spun-down disks, typically) the
-		// identity, CPU and memory sections are already on the wire. Throwing that
-		// away turned a slow host into a blank page saying nothing could be read.
-		timedOut = true
 	}
-	if copyErr != nil && stdout.Len() == 0 {
+	// DO NOT discard what arrived. The script writes cheapest-first, so by the
+	// time something late hangs (a NAS waking spun-down disks, typically) the
+	// identity, CPU and memory sections are already on the wire. Throwing that
+	// away turned a slow host into a blank page saying nothing could be read.
+	timedOut = ctx.Err() != nil
+	if copyErr != nil && stdout.Len() == 0 && !timedOut {
 		return nil, copyErr
 	}
 	if stdout.Len() == 0 {

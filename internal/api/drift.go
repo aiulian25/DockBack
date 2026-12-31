@@ -1,9 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -44,14 +44,25 @@ func (s *Server) handleContainerDrift(w http.ResponseWriter, r *http.Request) {
 			// Legacy backup without a fingerprint — never claim drift.
 			break
 		}
-		var stored bytes.Buffer
-		if err := s.engine.ExtractOne(ctx, b, "", "config/inspect.json", &stored); err != nil {
-			errJSON(w, http.StatusInternalServerError, "could not read the backup's stored config: "+err.Error())
+		stored, err := s.engine.StoredInspect(ctx, b, "")
+		if err != nil {
+			// Said as what it is. An error status made the page show an empty
+			// breakdown, which reads as "nothing in particular changed".
+			writeJSON(w, http.StatusOK, backup.DriftReport{Unavailable: driftUnavailableReason(err)})
 			return
 		}
-		writeJSON(w, http.StatusOK, backup.ConfigDrift(stored.Bytes(), d.Raw))
+		writeJSON(w, http.StatusOK, backup.ConfigDrift(stored, d.Raw))
 		return
 	}
 	// No comparable backup — no drift claim.
 	writeJSON(w, http.StatusOK, backup.DriftReport{})
+}
+
+// driftUnavailableReason words why a backup's stored configuration could not be
+// compared with the running container's.
+func driftUnavailableReason(err error) string {
+	if errors.Is(err, backup.ErrNoStoredInspect) {
+		return "the newest backup holds no stored container configuration to compare with"
+	}
+	return "the newest backup's stored configuration could not be read: " + err.Error()
 }

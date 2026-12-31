@@ -232,3 +232,81 @@ func TestAddressEnvKeys(t *testing.T) {
 		t.Errorf("a nil manifest must report nothing, got %v", got)
 	}
 }
+
+// RST-I: the plural "S" was taken off before the listed endings were tried, so
+// a name ending in ADDRESS became ADDRES and matched none of them.
+func TestANameEndingInAddressIsAnAddressName(t *testing.T) {
+	for _, name := range []string{"PUBLIC_ADDRESS", "SERVER_ADDRESS", "LISTEN_ADDRESSES", "advertiseAddress", "ALLOWED_HOSTS", "CORS_ORIGINS", "APP_URL"} {
+		if !addressLikeKey(name) {
+			t.Errorf("%s names an address and was not taken for one", name)
+		}
+	}
+	for _, name := range []string{"ADDRESS_BOOK_SIZE", "PROCESS", "ACCESS", "DISK_USAGE_URI_CACHE", "PUBLIC_ADDRESS_SECRET"} {
+		if addressLikeKey(name) {
+			t.Errorf("%s was taken for an address name", name)
+		}
+	}
+
+	previewed := AddressEnvKeys(&Manifest{ContainerEnvKeys: []string{"PUBLIC_ADDRESS", "TZ", "LISTEN_ADDRESSES"}})
+	if strings.Join(previewed, ",") != "PUBLIC_ADDRESS,LISTEN_ADDRESSES" {
+		t.Errorf("the preview names %v", previewed)
+	}
+}
+
+// RST-I: a bracketed IPv6 literal was reported without being read, so the
+// loopback and "listen on everything" literals were listed as stale addresses,
+// and a bare IPv6 literal was cut at its first colon and dropped.
+func TestAnIPv6LiteralIsReadBeforeItIsReported(t *testing.T) {
+	reported := map[string]string{
+		"http://[2001:db8::1]:8443": "http://[2001:db8::1]:8443",
+		"[2001:db8::1]:8443":        "[2001:db8::1]:8443",
+		"[2001:db8::1]":             "[2001:db8::1]",
+		"2001:db8::5":               "2001:db8::5",
+		"fd00::10":                  "fd00::10",
+		"http://[fe80::1%25eth0]/":  "http://[fe80::1%25eth0]/",
+		"10.168.1.50:8080":          "10.168.1.50:8080",
+		"nas.local:8443":            "nas.local:8443",
+	}
+	for value, want := range reported {
+		if got, ok := reportableAddress(value); !ok || got != want {
+			t.Errorf("reportableAddress(%q) = %q, %v: want %q", value, got, ok, want)
+		}
+	}
+	notReported := []string{
+		"http://[::1]:8080", "[::1]:8080", "[::1]", "::1",
+		"http://[::]:8080", "[::]", "::",
+		"http://127.0.0.1:8080", "127.0.0.2", "0.0.0.0:80",
+		"[::ffff:127.0.0.1]:80",
+		"[]:80", "[2001:db8::1", "localhost:3000", "redis:6379", "*:80",
+	}
+	for _, value := range notReported {
+		if got, ok := reportableAddress(value); ok {
+			t.Errorf("reportableAddress(%q) was reported as %q", value, got)
+		}
+	}
+}
+
+func TestTheReportAfterARestoreFollowsTheSameRules(t *testing.T) {
+	env := []string{
+		"PUBLIC_ADDRESS=10.168.1.50",
+		"APP_URL=http://[::1]:8080",
+		"SITE_URL=http://[2001:db8::7]:8080/admin",
+		"UPSTREAM_ADDR=2001:db8::5",
+		"BIND_ADDRESS=::",
+		"ALLOWED_HOSTS=localhost,127.0.0.1,[::1]",
+		"TRUSTED_ORIGINS=https://app.old-machine.uk,http://[::1]:3000",
+		"PAPERLESS_URL=https://docs.old-machine.uk",
+	}
+	got := strings.Join(addressLikeEnv(env, map[string]bool{"PAPERLESS_URL": true}), "\n")
+
+	for _, want := range []string{"PUBLIC_ADDRESS=10.168.1.50", "SITE_URL=http://[2001:db8::7]:8080/…", "UPSTREAM_ADDR=2001:db8::5", "TRUSTED_ORIGINS=https://app.old-machine.uk"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s should be reported:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"APP_URL", "BIND_ADDRESS", "ALLOWED_HOSTS", "[::1]", "PAPERLESS_URL"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("%s should not be in the report:\n%s", unwanted, got)
+		}
+	}
+}

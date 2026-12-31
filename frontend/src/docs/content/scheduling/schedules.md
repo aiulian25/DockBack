@@ -70,12 +70,19 @@ Use **Backup Now** (manual multi-select, or a container's detail page) to get an
 
 ## Back up before changes (event-triggered)
 
-Separately from any schedule, you can have a container snapshot itself **right before it changes**. On a container's detail page, tick **Back up before changes**. DockBack already watches each node's Docker event stream; with this on, when that container is about to be **recreated, updated, or removed** — a `docker compose up -d` that replaces it, a `docker rm -f`, or an image **pull** by an auto-updater like Watchtower — DockBack first enqueues an immediate, high-priority snapshot **labeled `auto: pre-change`**, so a bad update always leaves a fresh, verified rollback point from the state *just before* the change.
+Separately from any schedule, you can have DockBack try to snapshot a container **when Docker reports it changing**. On a container's detail page, tick **Back up before changes**. DockBack already watches each node's Docker event stream; with this on, when that container stops or is removed — a `docker compose up -d` that replaces it, a `docker rm -f` — or its image is **pulled** by an auto-updater like Watchtower, DockBack enqueues an immediate, high-priority snapshot **labeled `auto: pre-change`**.
 
-- It fires at the **stop / pull** moment, while the container and its named volumes still exist — not after it's already gone.
-- A burst of events from a single recreate (kill → die → destroy) is **coalesced into one** snapshot by a short cooldown, so you get one pre-change backup, not a pile.
-- The snapshot uses the container's normal policy destinations and is fully verified like any other backup. Find it on the **Backups** page by its `auto: pre-change` label (the search box matches labels).
+**This is best effort, not a guarantee.** Docker tells DockBack about a change after it has started, the snapshot waits its turn in the queue, and nothing holds the change back in the meantime. So:
+
+- The snapshot goes after the **exact container the event was about**. If that container is still there (stopped, with its volumes), the snapshot captures it and is a rollback point for the version that was running.
+- If Docker has **already removed** it, the snapshot **fails** and says so. It does not quietly capture something else under the same label.
+- If the container had **already been replaced** when the event arrived, DockBack snapshots the replacement and labels it **`auto: after change`**, with a warning in the log. That is a backup of the new version, not a way back to the old one.
+- An image **pull** usually arrives before the container is replaced, so it is the most reliable trigger. A `docker rm -f` gives the least time.
+- A burst of events from a single recreate (kill → die → destroy) is **coalesced into one** snapshot by a short cooldown.
+- The snapshot uses the container's normal policy destinations and is verified like any other backup. Find it on the **Backups** page by its label (the search box matches labels). Snapshots labeled `auto: pre-change` before this version were taken under the older rule and may be of a replacement.
 - It's **opt-in per container** and off by default; untick it to stop.
+
+**When you need a guaranteed rollback point**, take it yourself first: run **Backup Now** on the container, wait for it to show as verified, then start the update.
 
 ## Define protection in your compose file (labels)
 

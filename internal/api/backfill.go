@@ -161,6 +161,23 @@ func hasHealthyDestCopy(b *store.Backup, destID string) bool {
 // includes destID (so a node that excludes this destination is skipped), ordered
 // OLDEST-FIRST. Pure — the effective-destinations lookup is injected so it's
 // testable without a Server, and it never touches Docker or the network.
+// backfillCandidatesFor finds every backup a destination lacks, in the whole
+// catalog a page at a time (FIX-022): they are sent oldest first, and the oldest
+// are the ones a window of the newest rows left out.
+func (s *Server) backfillCandidatesFor(destID string) ([]*store.Backup, error) {
+	cands, err := collectFromCatalog(s.store, store.FullBackups, "", func(page []*store.Backup) []*store.Backup {
+		return backfillCandidates(page, destID, func(nodeID string) []string { return s.effectivePolicy(nodeID).Destinations })
+	})
+	sortOldestFirst(cands)
+	return cands, err
+}
+
+// sortOldestFirst orders backups by age, oldest first, keeping the order of
+// those created in the same second.
+func sortOldestFirst(backups []*store.Backup) {
+	sort.SliceStable(backups, func(i, j int) bool { return backups[i].CreatedAt < backups[j].CreatedAt })
+}
+
 func backfillCandidates(all []*store.Backup, destID string, effectiveDests func(nodeID string) []string) []*store.Backup {
 	includes := map[string]bool{} // nodeID -> policy includes destID (memoized)
 	includesDest := func(nodeID string) bool {
@@ -191,7 +208,7 @@ func backfillCandidates(all []*store.Backup, destID string, effectiveDests func(
 		}
 		out = append(out, b)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
+	sortOldestFirst(out)
 	return out
 }
 
@@ -249,12 +266,11 @@ func (s *Server) handleBackfillDestination(w http.ResponseWriter, r *http.Reques
 		errJSON(w, http.StatusNotFound, "destination not found")
 		return
 	}
-	all, err := s.store.ListBackups("", 100000)
+	cands, err := s.backfillCandidatesFor(destID)
 	if err != nil {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cands := backfillCandidates(all, destID, func(nodeID string) []string { return s.effectivePolicy(nodeID).Destinations })
 
 	// Owned work, admitted before the request is answered (DBC-009): shutdown
 	// stops the sweep and waits for it, and no sweep starts once it has begun.

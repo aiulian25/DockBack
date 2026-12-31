@@ -1,7 +1,7 @@
 // RunLogPanel shows a finished run's persisted log (F8), fetched on demand, with
 // a "Download log" link. Used in the Backups detail drawer (collapsible) and on
 // the container page per backup row (always-open in an expanded table row).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ScrollText, ChevronDown, Download, Loader2 } from "lucide-react";
 import { api, RunLogLine } from "../api";
 
@@ -12,25 +12,44 @@ export function levelClass(level: string) {
   return "text-secondary";
 }
 
+const MILLISECONDS_PER_SECOND = 1000;
+
+// What the panel knows about one run's log. It belongs to that run: a panel that is
+// handed another run starts over, and an answer for an earlier run is dropped.
+type LogReading =
+  | { state: "unasked" }
+  | { state: "loading" }
+  | { state: "failed" }
+  | { state: "read"; lines: RunLogLine[] };
+
 export function RunLogPanel({ backupId, collapsible = true }: { backupId: string; collapsible?: boolean }) {
   const [open, setOpen] = useState(!collapsible);
-  const [lines, setLines] = useState<RunLogLine[] | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [reading, setReading] = useState<LogReading>({ state: "unasked" });
+  const shownRun = useRef(backupId);
+  shownRun.current = backupId;
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { const r = await api.runLog(backupId); setLines(r.lines); }
-    catch { setLines([]); }
-    finally { setLoading(false); }
+    const stillShown = () => shownRun.current === backupId;
+    setReading({ state: "loading" });
+    try {
+      const answer = await api.runLog(backupId);
+      if (stillShown()) setReading({ state: "read", lines: answer.lines || [] });
+    } catch {
+      if (stillShown()) setReading({ state: "failed" });
+    }
   }, [backupId]);
 
   // Non-collapsible (table) use fetches immediately; collapsible fetches on open.
-  useEffect(() => { if (!collapsible) load(); }, [collapsible, load]);
+  useEffect(() => {
+    setReading({ state: "unasked" });
+    if (!collapsible || open) load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapsible, load]);
 
   const toggle = () => {
     const next = !open;
     setOpen(next);
-    if (next && lines === null) load();
+    if (next && reading.state === "unasked") load();
   };
 
   return (
@@ -58,25 +77,38 @@ export function RunLogPanel({ backupId, collapsible = true }: { backupId: string
 
       {open && (
         <div className="border-t border-outline-variant/50">
-          {loading ? (
-            <div className="flex items-center gap-2 px-3 py-4 text-sm text-on-surface-variant">
-              <Loader2 size={14} className="animate-spin" /> Loading log…
-            </div>
-          ) : lines && lines.length > 0 ? (
-            <div className="max-h-72 overflow-y-auto bg-surface-lowest p-3 font-mono text-xs leading-relaxed">
-              {lines.map((l, i) => (
-                <div key={i} className="flex gap-2 py-0.5">
-                  <span className="shrink-0 text-on-surface-variant">{new Date(l.ts * 1000).toLocaleTimeString()}</span>
-                  <span className={`shrink-0 font-semibold ${levelClass(l.level)}`}>{l.level}</span>
-                  <span className="break-all text-on-surface">{l.msg}</span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="px-3 py-4 text-sm text-on-surface-variant">No stored log for this run.</div>
-          )}
+          <RunLogBody reading={reading} onRetry={load} />
         </div>
       )}
+    </div>
+  );
+}
+
+function RunLogBody({ reading, onRetry }: { reading: LogReading; onRetry: () => void }) {
+  if (reading.state === "failed") {
+    return (
+      <div role="alert" className="px-3 py-4 text-sm text-error">
+        Couldn't load this run's log. <button className="underline" onClick={onRetry}>Try again</button>
+      </div>
+    );
+  }
+  if (reading.state !== "read") {
+    return (
+      <div className="flex items-center gap-2 px-3 py-4 text-sm text-on-surface-variant">
+        <Loader2 size={14} className="animate-spin" /> Loading log…
+      </div>
+    );
+  }
+  if (reading.lines.length === 0) return <div className="px-3 py-4 text-sm text-on-surface-variant">No stored log for this run.</div>;
+  return (
+    <div className="max-h-72 overflow-y-auto bg-surface-lowest p-3 font-mono text-xs leading-relaxed">
+      {reading.lines.map((line, index) => (
+        <div key={index} className="flex gap-2 py-0.5">
+          <span className="shrink-0 text-on-surface-variant">{new Date(line.ts * MILLISECONDS_PER_SECOND).toLocaleTimeString()}</span>
+          <span className={`shrink-0 font-semibold ${levelClass(line.level)}`}>{line.level}</span>
+          <span className="break-all text-on-surface">{line.msg}</span>
+        </div>
+      ))}
     </div>
   );
 }

@@ -61,10 +61,9 @@ func OpenProjectFolder(ctx context.Context, c *client.Client, dir string) (*Proj
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", projectSidecarLifetime}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Mounts: []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: projectFolderMount, ReadOnly: true}}}),
-		nil, nil, "")
+		confineHelper(&container.HostConfig{Mounts: []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: projectFolderMount, ReadOnly: true}}}))
 	if err != nil {
 		return nil, fmt.Errorf("project folder sidecar: %w", err)
 	}
@@ -228,30 +227,49 @@ func (a *abortingWriter) Write(p []byte) (int, error) {
 }
 
 // projectRestoreScript extracts into a staging folder of the sidecar's own, then
-// copies across only what the target lacks: cp -n never overwrites, and -a
-// keeps each entry's owner and mode. BusyBox tar's own -k gives up at the first
-// file that exists, so it cannot do this. It prints how many files were already
-// there and kept.
+// adds to the target only the entries it lacks, one at a time, parents first
+// (FIX-057). An entry the target already has is the operator's and is left
+// exactly as it is, contents, owner and mode: a folder that is already there is
+// not replaced or re-moded, and what it lacks inside is still added. BusyBox
+// tar's own -k gives up at the first file that exists, so it cannot do this.
+//
+// It used to hand each top-level entry to cp -an. For a folder the target
+// already had, BusyBox copied nothing below it, so a file missing from a
+// half-restored folder stayed missing and the restore failed; GNU cp added the
+// file and changed the existing folder's mode on the way. Doing the walk here
+// makes both behave the same.
+//
+// Nothing is written through a link: an entry whose place in the target is
+// reached through a symlink, or lies under something that is not a folder, is
+// skipped, because that place is the operator's to decide. Each entry it adds
+// is checked afterwards to carry the owner and mode it was given. It prints how
+// many files were already there and kept.
 const projectRestoreScript = `target="$1"; staging="$2"; owner="$3"
 rm -rf "$staging" && mkdir -p "$staging" || exit 1
 checks=$(mktemp) || exit 1
 trap 'rm -rf "$staging"; rm -f "$checks"' EXIT INT TERM
-tar -xf - -C "$staging" || { rm -rf "$staging"; exit 1; }
-[ -z "$owner" ] || chown -R "$owner" "$staging" || { rm -rf "$staging"; exit 1; }
+tar -xf - -C "$staging" || exit 1
+[ -z "$owner" ] || chown -R "$owner" "$staging" || exit 1
+root=$(cd "$target" && pwd -P) || exit 1
+kept=$(cd "$staging" && find . ! -type d | while IFS= read -r f; do [ -e "$target/$f" ] && echo x; done | wc -l)
 (cd "$staging" && find . | while IFS= read -r rel; do
   [ "$rel" = . ] && continue
-  [ -e "$target/$rel" ] || [ -L "$target/$rel" ] || printf '%s|%s\n' "$(stat -c '%u:%g|%a' "$rel")" "$rel"
+  if [ -e "$target/$rel" ] || [ -L "$target/$rel" ]; then continue; fi
+  parent=$(dirname "$rel")
+  [ -d "$target/$parent" ] || continue
+  [ "$parent" = . ] || [ "$(cd "$target/$parent" && pwd -P)" = "$root/${parent#./}" ] || continue
+  meta=$(stat -c '%u:%g|%a' "$rel") || exit 1
+  if [ -d "$rel" ] && [ ! -L "$rel" ]; then
+    mkdir "$target/$rel" && chown "${meta%%|*}" "$target/$rel" && chmod "${meta##*|}" "$target/$rel" || exit 1
+  else
+    cp -a "$rel" "$target/$rel" || exit 1
+  fi
+  printf '%s|%s\n' "$meta" "$rel"
 done) > "$checks" || exit 1
-kept=$(cd "$staging" && find . ! -type d | while IFS= read -r f; do [ -e "$target/$f" ] && echo x; done | wc -l)
-for e in "$staging"/* "$staging"/.[!.]* "$staging"/..?*; do
-  [ -e "$e" ] || [ -L "$e" ] || continue
-  cp -an "$e" "$target/" || { rm -rf "$staging"; exit 1; }
-done
 while IFS='|' read -r expected_owner expected_mode rel; do
   actual=$(stat -c '%u:%g|%a' "$target/$rel") || exit 1
   [ "$actual" = "$expected_owner|$expected_mode" ] || { echo "restored project metadata differs: $rel"; exit 1; }
 done < "$checks"
-rm -rf "$staging"
 echo "kept=$kept"`
 
 // RestoreProjectFolder extracts a captured project folder into dir, writing only
@@ -280,10 +298,9 @@ func RestoreProjectFolder(ctx context.Context, c *client.Client, dir, owner stri
 		return 0, err
 	}
 	// The folder itself, which Docker creates (mkdir -p) if missing.
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", projectSidecarLifetime}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{path.Join(parent, base) + ":" + hostReconstructMount}}),
-		nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: []string{path.Join(parent, base) + ":" + hostReconstructMount}}))
 	if err != nil {
 		return 0, fmt.Errorf("project restore sidecar: %w", err)
 	}

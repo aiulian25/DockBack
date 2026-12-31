@@ -43,15 +43,19 @@ type ScheduleOccurrence struct {
 // transaction: the schedule's last_run moves on from the baseline, and the
 // occurrence and an intent for each of its targets are written with it. fired is
 // false, and nothing is written, when the schedule no longer holds the baseline —
-// another start has accounted for the window, or the schedule has gone.
+// another start has accounted for the window, or the schedule has gone — or is
+// no longer the plan the decision was made on: switched off, or saved with other
+// targets or another time since the tick read it (FIX-024). The tick reads it
+// again next time and decides on what is saved then.
 func (s *Store) FireSchedule(firing ScheduleFiring) (fired bool, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	moved, err := tx.Exec(`UPDATE schedules SET last_run=?, next_run=? WHERE id=? AND last_run=?`,
-		firing.FiredAt, firing.NextRun, firing.ScheduleID, firing.Baseline)
+	moved, err := tx.Exec(`UPDATE schedules SET last_run=?, next_run=?
+		WHERE id=? AND last_run=? AND enabled=1 AND options_json=?`,
+		firing.FiredAt, firing.NextRun, firing.ScheduleID, firing.Baseline, firing.PlanJSON)
 	if err != nil {
 		return false, err
 	}
@@ -76,6 +80,23 @@ func (s *Store) FireSchedule(firing ScheduleFiring) (fired bool, err error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// BaselineSchedule gives a schedule that has never been evaluated its starting
+// point, so that it fires at its next time and not at once. Only the two timing
+// columns are written, and only on the schedule the tick read: one that has been
+// deleted since is not brought back, and one that has been switched off or
+// changed is left for the next tick (FIX-024). set is false when nothing was
+// written.
+func (s *Store) BaselineSchedule(read *Schedule, lastRun, nextRun int64) (set bool, err error) {
+	written, err := s.db.Exec(`UPDATE schedules SET last_run=?, next_run=?
+		WHERE id=? AND last_run=0 AND enabled=? AND options_json=?`,
+		lastRun, nextRun, read.ID, enabledColumn(read.Enabled), read.OptionsJSON)
+	if err != nil {
+		return false, err
+	}
+	rows, err := written.RowsAffected()
+	return rows == 1, err
 }
 
 // OwedScheduleOccurrences returns every fired window that still owes a target,

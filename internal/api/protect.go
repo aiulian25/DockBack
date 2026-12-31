@@ -10,6 +10,8 @@ import (
 
 	"dockback/internal/backup"
 	"dockback/internal/dockercli"
+
+	"github.com/docker/docker/api/types"
 )
 
 // One-click "Protect this container" (Fable-UI-UX B5). Instead of the full manual
@@ -52,8 +54,9 @@ func (s *Server) handleProtectContainer(w http.ResponseWriter, r *http.Request) 
 
 	// Resolve name + image (cached first, no Docker call; live fallback).
 	name, image := "", ""
-	if c := s.cachedContainer(id, cid); c != nil {
-		name, image = c.Name, c.Image
+	target := s.cachedContainer(id, cid)
+	if target != nil {
+		name, image = target.Name, target.Image
 	}
 	if name == "" {
 		if n, e := s.resolveContainerName(id, cid); e == nil {
@@ -68,6 +71,7 @@ func (s *Server) handleProtectContainer(w http.ResponseWriter, r *http.Request) 
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			if insp, ie := cli.ContainerInspect(ctx, cid); ie == nil && insp.Config != nil {
 				image = insp.Config.Image
+				target = inspectedTarget(cid, name, insp)
 			}
 			cancel()
 		}
@@ -97,7 +101,16 @@ func (s *Server) handleProtectContainer(w http.ResponseWriter, r *http.Request) 
 	// container isn't already covered (a whole-node target or an existing name
 	// match across any schedule). Creates an enabled schedule if none exists, so
 	// protection actually automates. The scheduler re-reads schedules each tick.
-	covered, scheduleAdded, scheduleEnabled, scheduleID := s.scheduleProtect(id, name)
+	if target == nil {
+		target = &dockercli.Container{ID: cid, Name: name}
+	}
+	covered, scheduleAdded, scheduleEnabled, scheduleID, serr := s.scheduleProtect(id, target)
+	if serr != nil {
+		// Before the first backup is started: an answer that said "backing up"
+		// would read as protected, and no schedule holds this container.
+		errJSON(w, http.StatusInternalServerError, name+" was not added to a schedule, so it is not protected: "+serr.Error())
+		return
+	}
 
 	// Kick an immediate first backup so protection is instant (defaults: policy
 	// destinations, all eligible mounts, balanced compression, inherited pause).
@@ -118,6 +131,19 @@ func (s *Server) handleProtectContainer(w http.ResponseWriter, r *http.Request) 
 	resp.Summary = protectSummary(resp)
 	writeJSON(w, http.StatusOK, resp)
 }
+
+// inspectedTarget is a container the inventory has not listed yet, as an inspect
+// describes it: enough for the scheduler's matching, which looks at its compose
+// project and whether it is running.
+func inspectedTarget(containerID, name string, inspected types.ContainerJSON) *dockercli.Container {
+	target := &dockercli.Container{ID: containerID, Name: name, Stack: inspected.Config.Labels[labelComposeProject]}
+	if inspected.ContainerJSONBase != nil && inspected.State != nil {
+		target.State = inspected.State.Status
+	}
+	return target
+}
+
+const labelComposeProject = "com.docker.compose.project"
 
 // protectStackResp is the stack counterpart of protectResp (F220).
 //
@@ -220,6 +246,10 @@ func (s *Server) handleProtectStack(w http.ResponseWriter, r *http.Request) {
 	}
 
 	covered, scheduleAdded, scheduleEnabled, scheduleID, replaced := s.scheduleProtectStack(id, project, consistent, names)
+	if !covered {
+		errJSON(w, http.StatusInternalServerError, "stack "+project+" was not added to a schedule, so it is not protected: the schedule could not be saved")
+		return
+	}
 
 	backupStarted := false
 	if backupNow {

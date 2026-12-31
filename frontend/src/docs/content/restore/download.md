@@ -24,7 +24,7 @@ On a stack's restore page, **Download stack** gives you one zip holding every se
 You don't need the whole archive to get back one config file or one photo. Open a backup's drawer and expand **Browse files**: DockBack lists every file in the backup's volume data (path + size) — read straight from the archive, nothing is downloaded yet. Filter to find what you want, then click the **download** icon on a row to pull **just that file**, decrypted and streamed on its own. It's the fast path for "I deleted one file and need it back" — no multi-gigabyte download, no destructive restore.
 
 - The list covers the captured **volume/bind data**; database dumps and app-native exports are restored through their own flows, not browsed here.
-- **Indexed backups list instantly and completely** — every backup now stores a compressed file index, so the listing is one small read with **no file-count cap**. Only backups made before indexing existed fall back to streaming through the archive server-side, capped at 20,000 files (use a full download or restore beyond that).
+- **Indexed backups list instantly and completely** — a backup that stores a compressed file index is listed in one small read with **no file-count cap**. Storing the index is on by default (*Settings → Encryption*, **Store a file index in every backup**) and is best effort: a backup has none if that setting was off when it was made, if the index could not be built or written (the backup's log says so and the backup itself is unaffected), or if it was made before indexing existed. A backup without an index, new or old, is listed by streaming through the archive server-side, **capped at 20,000 files**; beyond that use a full download or a restore.
 
 ## Find a file across backups
 

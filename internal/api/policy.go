@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -569,10 +570,52 @@ func (s *Server) handleSetPolicy(w http.ResponseWriter, r *http.Request) {
 	s.handleGetPolicy(w, r)
 }
 
+// retentionCounts is the global retention policy as the preview and the prune
+// exchange it: the counts a preview was computed for, sent back with the prune
+// so it runs only on the policy the operator saw (FIX-087).
+type retentionCounts struct {
+	Generations int `json:"generations"`
+	KeepDaily   int `json:"keep_daily"`
+	KeepWeekly  int `json:"keep_weekly"`
+	KeepMonthly int `json:"keep_monthly"`
+	KeepYearly  int `json:"keep_yearly"`
+}
+
+func retentionCountsOf(cfg backup.RetentionConfig) retentionCounts {
+	return retentionCounts{Generations: cfg.Generations, KeepDaily: cfg.Daily, KeepWeekly: cfg.Weekly, KeepMonthly: cfg.Monthly, KeepYearly: cfg.Yearly}
+}
+
+// over is these counts as a global policy, on top of the saved one for what the
+// counts do not carry (the automatic-snapshot budget). A negative count is none.
+func (c retentionCounts) over(saved backup.RetentionConfig) backup.RetentionConfig {
+	saved.Generations, saved.Daily, saved.Weekly = max(c.Generations, 0), max(c.KeepDaily, 0), max(c.KeepWeekly, 0)
+	saved.Monthly, saved.Yearly = max(c.KeepMonthly, 0), max(c.KeepYearly, 0)
+	return saved
+}
+
 // handleRetentionPreview is a DRY RUN of the saved retention policy: it reports,
 // per container, which backups would be kept vs pruned — without deleting
 // anything (PLAN §4.6 "dry-run preview before pruning ever deletes").
 func (s *Server) handleRetentionPreview(w http.ResponseWriter, r *http.Request) {
+	s.writeRetentionPreview(w, backup.RetentionFromSettings(s.store.GetSetting))
+}
+
+// handleRetentionPreviewDraft is the same dry run for a policy that has not been
+// saved (FIX-087): the counts in the request stand in for the saved global ones.
+// Nothing is written, so trying out a stricter policy cannot make the next
+// scheduled prune use it.
+func (s *Server) handleRetentionPreviewDraft(w http.ResponseWriter, r *http.Request) {
+	var draft retentionCounts
+	if err := readJSON(r, &draft); err != nil {
+		errJSON(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	s.writeRetentionPreview(w, draft.over(backup.RetentionFromSettings(s.store.GetSetting)))
+}
+
+// writeRetentionPreview reports what retention would prune if global were the
+// saved global policy. Read-only.
+func (s *Server) writeRetentionPreview(w http.ResponseWriter, global backup.RetentionConfig) {
 	// Slim projection (perf Fix 7): the preview reads only scalars — grouping
 	// keys, GFS inputs (created/pinned/label), and the item view fields.
 	all, err := s.store.ListBackupSummaries("", 100000)
@@ -623,7 +666,7 @@ func (s *Server) handleRetentionPreview(w http.ResponseWriter, r *http.Request) 
 	var anyActive bool
 	for _, k := range order {
 		list := groups[k]
-		cfg, _ := backup.EffectiveRetentionFor(s.store, k.node, k.target) // container → node → global
+		cfg := backup.ProposedRetentionFor(s.store, global, k.node, k.target) // container → node → global
 		if cfg.Active() {
 			anyActive = true
 		}
@@ -661,13 +704,34 @@ func (s *Server) handleRetentionPreview(w http.ResponseWriter, r *http.Request) 
 		"targets":           out,
 		"total_prune":       totalPrune,
 		"total_prune_bytes": totalBytes,
+		"policy":            retentionCountsOf(global),
 	})
 }
 
 // handleRetentionPrune applies the saved retention policy now, deleting pruned
 // backups from every location. Destructive — auth + CSRF + audited.
 func (s *Server) handleRetentionPrune(w http.ResponseWriter, r *http.Request) {
-	if !s.anyRetentionActive() {
+	var req struct {
+		// Previewed is the policy the caller's preview was computed for. The prune
+		// applies the saved policy, so it is refused when the two differ.
+		Previewed *retentionCounts `json:"previewed"`
+	}
+	// A caller with no preview to name sends no body, as every caller once did.
+	if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		errJSON(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	saved := retentionCountsOf(backup.RetentionFromSettings(s.store.GetSetting))
+	if req.Previewed != nil && *req.Previewed != saved {
+		errJSON(w, http.StatusConflict, "the saved retention policy is not the one this preview showed — save the policy, preview again, then prune")
+		return
+	}
+	ruleSet, err := s.anyRetentionActive()
+	if err != nil {
+		errJSON(w, http.StatusInternalServerError, "could not read the catalog to see which retention rules apply: "+err.Error())
+		return
+	}
+	if !ruleSet {
 		errJSON(w, http.StatusBadRequest, "no retention rule set — nothing to prune")
 		return
 	}
@@ -678,19 +742,22 @@ func (s *Server) handleRetentionPrune(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"pruned": pruned, "freed_bytes": freed})
 }
 
-// anyRetentionActive reports whether the global policy OR any node override has
-// an active retention rule (so "prune now" isn't refused when only a node sets one).
-func (s *Server) anyRetentionActive() bool {
+// anyRetentionActive reports whether any retention rule applies to anything the
+// sweep would look at: the global policy, a node's override, or a rule set on a
+// single container. The preview and the sweep both resolve a rule per container,
+// so this has to as well, or a prune the preview offers is refused here and a
+// scheduled one is skipped (API-Q).
+func (s *Server) anyRetentionActive() (bool, error) {
 	if s.loadPolicy().retention().Active() {
-		return true
+		return true, nil
 	}
 	nodes, _ := s.store.ListNodes()
 	for _, n := range nodes {
 		if cfg, _ := backup.EffectiveRetention(s.store, n.ID); cfg.Active() {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return s.engine.AnyRetentionRule()
 }
 
 // handleRunSchedule backs up the currently-saved schedule targets immediately
@@ -769,7 +836,12 @@ func (s *Server) retentionPruneTick() {
 	if !fire {
 		return
 	}
-	if !s.anyRetentionActive() {
+	ruleSet, err := s.anyRetentionActive()
+	if err != nil {
+		s.logSink("retention", "ERR", "Scheduled prune skipped — the catalog could not be read to see which retention rules apply: "+err.Error())
+		return
+	}
+	if !ruleSet {
 		s.logSink("retention", "INFO", "Scheduled prune skipped — no active retention rule set")
 		return
 	}
@@ -849,9 +921,9 @@ func (s *Server) fireIfDue(row *store.Schedule, now time.Time) {
 	if row.LastRun == 0 {
 		// First evaluation: establish a baseline so we fire at the NEXT
 		// scheduled time, not immediately.
-		row.LastRun = now.Unix()
-		row.NextRun = unixOrZero(schedule.nextRun(now))
-		_ = s.store.UpsertSchedule(row)
+		if _, err := s.store.BaselineSchedule(row, now.Unix(), unixOrZero(schedule.nextRun(now))); err != nil {
+			s.logSink("schedule", "WARN", fmt.Sprintf("The starting point of %q could not be saved (%v) — tried again shortly", schedule.Name, err))
+		}
 		return
 	}
 	fire, scheduledAt, missed := scheduleDue(schedule, time.Unix(row.LastRun, 0), now, scheduleMissThreshold)

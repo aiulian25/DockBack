@@ -59,24 +59,49 @@ type DrillImage struct {
 // The presence check happens first and its answer is the whole safety property:
 // an image already on the host is recorded as not-ours and can never be removed
 // later, no matter what the reference count says at teardown.
+//
+// "Ours" needs positive evidence (FIX-059): the daemon said the reference was
+// not there, the image it resolved to after the pull was not on the host under
+// any other name either, and both of those were actually answered. An inspect
+// that failed for another reason used to count as "not there", so an image that
+// had been cached all along was pulled over, marked as acquired, and removed at
+// teardown. Anything short of that evidence is borrowed.
 func EnsureDrillImage(ctx context.Context, c *client.Client, ref string) (DrillImage, error) {
 	if strings.TrimSpace(ref) == "" {
 		return DrillImage{}, nil
 	}
-	if insp, _, err := c.ImageInspectWithRaw(ctx, ref); err == nil {
+	insp, _, err := c.ImageInspectWithRaw(ctx, ref)
+	if err == nil {
 		// Already here before this drill. Borrowed, not acquired.
 		return DrillImage{ID: insp.ID, Ref: ref}, nil
 	}
+	knownAbsent := client.IsErrNotFound(err)
+	alreadyHere, listed := imagesOnHost(ctx, c)
 	if err := pullImage(ctx, c, ref); err != nil {
 		return DrillImage{}, err
 	}
-	insp, _, err := c.ImageInspectWithRaw(ctx, ref)
+	insp, _, err = c.ImageInspectWithRaw(ctx, ref)
 	if err != nil {
 		// Pulled, but the id could not be read. Without an id there is nothing
 		// safe to remove — by-tag removal is the defect this exists to avoid.
 		return DrillImage{Ref: ref}, nil
 	}
-	return DrillImage{ID: insp.ID, Ref: ref, PulledHere: true}, nil
+	acquired := knownAbsent && listed && !alreadyHere[insp.ID]
+	return DrillImage{ID: insp.ID, Ref: ref, PulledHere: acquired}, nil
+}
+
+// imagesOnHost is the ids of every image the host holds, and whether the daemon
+// answered. An image pulled under one name may already be there under another.
+func imagesOnHost(ctx context.Context, c *client.Client) (ids map[string]bool, answered bool) {
+	list, err := c.ImageList(ctx, image.ListOptions{All: true})
+	if err != nil {
+		return nil, false
+	}
+	ids = make(map[string]bool, len(list))
+	for _, held := range list {
+		ids[held.ID] = true
+	}
+	return ids, true
 }
 
 // ImageReclaimable decides whether a throwaway's image may be removed.

@@ -42,8 +42,33 @@ var configChangePrefixes = []string{
 	"stack.protect", "standby.delete", "standby.set", "token.create", "token.delete", "writeonly.",
 }
 
+// configChangeActions are audited actions that change what an app backup holds
+// and that no prefix above covers, named exactly (FIX-038). Exactly, because
+// their neighbours do not: runbook.share.viewed is a read and node.restore.all
+// is a restore run. A saved folder owner, a passkey, two-factor being switched
+// on or off, an ignored container and a stack's schedule were all saved and
+// then missing from the next application backup until some unrelated change
+// happened to trigger one.
+var configChangeActions = []string{
+	"2fa.disabled", "2fa.enabled",
+	"account.passkey.add", "account.passkey.remove", "account.passkey.rename",
+	"ignore.add", "ignore.remove",
+	"node.purge", "node.restore",
+	"recovery_key.verified",
+	"restore.folder_owner.set",
+	"runbook.share", "runbook.share.revoke",
+	"schedule.target.autoremoved",
+	"stack.schedule.remove", "stack.schedule.update",
+}
+
 // isConfigChange reports whether an audited action changed the configuration.
+// It is the one classifier: an action that saves configuration is listed here,
+// by prefix or by name, and a test reads every audited action in the source
+// and fails for one that is in neither list nor named as not a change.
 func isConfigChange(action string) bool {
+	if slices.Contains(configChangeActions, action) {
+		return true
+	}
 	return slices.ContainsFunc(configChangePrefixes, func(prefix string) bool { return strings.HasPrefix(action, prefix) })
 }
 

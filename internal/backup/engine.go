@@ -315,6 +315,13 @@ func KeyFingerprint(key []byte) string {
 
 // Options controls a single backup run.
 type Options struct {
+	// spaceClaims is the room already promised to the services of the same stack
+	// snapshot that were prepared before this one, so each is checked against
+	// what the others will leave. nil for a capture on its own.
+	//
+	// Unexported: set by the snapshot, never supplied by a caller.
+	spaceClaims *spaceClaims
+
 	// embeddedDataDir is the data directory of a database server bundled INSIDE
 	// this application's container (F126), set by Run from the app's profile.
 	//
@@ -648,6 +655,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 	useExport := opts.AppExport && profile.Available
 
 	// 1) Data capture.
+	var exportToEmpty *capturedExport
 	if useExport {
 		e.logf(id, "INFO", "App-native export via %s (%s)", profile.Tool, strings.Join(profile.ExportCmd, " "))
 		if _, eerr := dockercli.ExecHook(ctx, cli, opts.ContainerID, profile.ExportCmd, profile.User, ""); eerr != nil {
@@ -659,27 +667,27 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 			return id, e.fail(b, ferr)
 		}
 		terr := dockercli.ExecStream(ctx, cli, opts.ContainerID, []string{"tar", "-cf", "-", "-C", profile.Dir, "."}, f)
-		f.Close()
+		// The close is where a full disk is reported for what was buffered: an
+		// export that did not reach the spool whole is not a captured export.
+		if cerr := f.Close(); terr == nil {
+			terr = cerr
+		}
 		if terr != nil {
 			return id, e.fail(b, fmt.Errorf("capturing export: %w", terr))
 		}
 		fi, _ := os.Stat(out)
-		man.AppExport = &AppExportRef{
-			Tool: profile.Tool, Dir: profile.Dir, ImportCmd: profile.ImportCmd, Bytes: fi.Size(),
-			// F152: recorded so a restore knows the application's own check
-			// without consulting settings that may have changed since.
-			VerifyCmd: profile.VerifyCmd,
-		}
+		man.AppExport = exportRecordOf(profile, fi.Size())
 		man.Format.Layout = "manifest.json, config/inspect.json, config/docker-compose.yml, appexport.tar (portable " + profile.Tool + " export)"
 		e.logf(id, "INFO", "Portable export captured (%s)", humanBytes(fi.Size()))
 		// F151: the export directory still holds a PLAINTEXT copy of everything
-		// the application knows. Emptying it is opt-in and happens only here, on
-		// the success path — a half-made backup is never a reason to delete the
-		// thing it was made from.
+		// the application knows. Emptying it is opt-in, and it is not done here
+		// (FIX-090): at this point the export exists only in the spool, and the
+		// directory is the one other copy. It is emptied at the end of the run,
+		// once the archive is stored, verified and on record.
 		if e.CleanupExport(opts.NodeID, name) {
-			man.AppExport.Cleaned = e.cleanupExportDir(ctx, cli, opts.ContainerID, profile.Dir, profile.User, id)
+			exportToEmpty = &capturedExport{cli: cli, containerID: opts.ContainerID, dir: profile.Dir, user: profile.User}
 		} else {
-			e.logf(id, "INFO", "A plaintext copy of this export remains in %s inside the container. DockBack's archive is encrypted; that directory is not — turn on \"Empty the export directory after each backup\" on this container if it should not linger", profile.Dir)
+			e.logf(id, "INFO", "A plaintext copy of this export remains in %s inside the container. DockBack's archive is encrypted; that directory is not — turn on \"Empty the export directory after a successful backup\" for this container to remove it each run", profile.Dir)
 		}
 	} else if engineKind != "" {
 		// Database dump (live, never pause the DB — PLAN §4.1/§4.2).
@@ -697,6 +705,9 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 			// not only to the schema.
 			e.recordAppTableCounts(ctx, cli, opts.ContainerID, embedded, &dump, id)
 			man.Databases = append(man.Databases, dump)
+			// The dump was taken, so nothing fell back to files, whatever the
+			// look for its tools in pre-flight came to (FIX-028).
+			man.DBFallback = ""
 			e.logf(id, "INFO", "Database dump complete: %s (%s)", dump.Path, humanBytes(dump.Bytes))
 			// F126: the dump exists, so the raw data directory it supersedes can
 			// now be left out of the file capture. Armed HERE and nowhere else —
@@ -866,6 +877,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 	// (F57/F231) — from every transport, not only over SSH.
 	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, opts.NodeID, insp, work, man); anyFile {
 		man.HasOriginalCompose = hasCompose
+		man.ComposeDependsOn = composeDependenciesIn(work)
 		appendConfigInputLayout(man)
 	}
 	if man.ProjectFolder = e.captureProjectFolder(ctx, cli, id, insp, work); man.ProjectFolder != nil && man.ProjectFolder.Entries > 0 {
@@ -887,19 +899,19 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 		// When a consistent DB dump was actually taken (engineKind survives the
 		// no-tools fallback), exclude that engine's raw data dir from the volume
 		// capture (PLAN §4.1).
-		dumpedDataDir := ""
+		dumped := dumpedData{}
 		if engineKind != "" {
-			dumpedDataDir = databaseDataDir(ctx, cli, opts.ContainerID, engineKind, "", insp.Config.Env, insp.Mounts)
+			dumped = dumpOfEngine(databaseDataDir(ctx, cli, opts.ContainerID, engineKind, "", insp.Config.Env, insp.Mounts))
 			// F126: an embedded server keeps its data wherever the APP puts it
 			// (Guacamole: /config/postgres), not at the engine image's default —
 			// so exclude the declared path, or the raw datadir ships alongside
 			// the dump that supersedes it.
 			if embedded != nil && embedded.DataDir != "" {
-				dumpedDataDir = embedded.DataDir
+				dumped = dumpInsideApplication(embedded.DataDir)
 			}
 		}
 		var skipped []SkippedMount
-		volDests, refs, skipped = e.selectMounts(ctx, cli, insp, opts, id, dumpedDataDir)
+		volDests, refs, skipped = e.selectMounts(ctx, cli, insp, opts, id, dumped)
 		// F81: what every host bind of this container IS — kind, owner, mode —
 		// captured or not, so a restore onto a machine that has none of these paths
 		// can create each one as the right kind of thing instead of letting Docker
@@ -927,7 +939,7 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 		}
 		// Pre-flight: make sure the selection plausibly fits before we stop the
 		// container and start streaming (avoids filling the disk / long downtime).
-		unreadableBinds, uncompressed, err := e.guardFreeSpace(ctx, cli, opts.NodeID, name, opts.ContainerID, volDests, bindDests, id, opts.Compression)
+		unreadableBinds, uncompressed, err := e.guardFreeSpace(ctx, cli, opts.NodeID, name, opts.ContainerID, volDests, bindDests, id, opts.Compression, opts.spaceClaims)
 		if err != nil {
 			return id, e.fail(b, err)
 		}
@@ -1064,7 +1076,14 @@ func (e *Engine) Run(ctx context.Context, nodeName string, opts Options) (string
 	// The capture is complete whichever path it took, so the window ends here at the
 	// latest: nothing below needs the application held.
 	hooks.release()
-	return e.storeAndVerify(ctx, id, nodeName, stack, name, b, &man, opts, work, algo, zlevel, zwindow, uncompressedSel, start)
+	stored, err := e.storeAndVerify(ctx, id, nodeName, stack, name, b, &man, opts, work, algo, zlevel, zwindow, uncompressedSel, start)
+	if err != nil {
+		return stored, err
+	}
+	// FIX-090: only now, with the archive stored and its verification on record,
+	// may the export it was made from be emptied.
+	e.concludeExportCleanup(ctx, b, exportToEmpty)
+	return stored, nil
 }
 
 // volumeTargetPrefix marks a backup whose target is a standalone named volume
@@ -1223,10 +1242,11 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 
 	e.alertOnRepeatedFailures(name, stampOffsiteAttempts(locs, nil, time.Now()))
 
-	// Surface a degraded result: the backup is a verified-good local copy, but one
-	// or more intended offsite copies didn't make it (3-2-1 not satisfied). These
-	// failed destinations are recorded on the backup so the UI can flag it; they
-	// are retried by the offsite drain (PLAN §6.5/§9.1).
+	// Surface a degraded result: one or more intended offsite copies didn't make
+	// it (3-2-1 not satisfied). These failed destinations are recorded on the
+	// backup so the UI can flag it; they are retried by the offsite drain (PLAN
+	// §6.5/§9.1). Nothing has been verified yet at this point, so what is said
+	// here is about the uploads only; the alert waits for the verdict (CAP-C).
 	var okExternal, failedExternal, deferredExternal int
 	for _, l := range locs {
 		if l.Kind != "dest" {
@@ -1242,16 +1262,11 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 		}
 	}
 	if deferredExternal > 0 {
-		e.logf(id, "INFO", "%d offsite destination(s) deferred to their upload window — this backup is verified locally and will be mirrored when the window opens (or via Send offsite now).", deferredExternal)
+		e.logf(id, "INFO", "%d offsite destination(s) deferred to their upload window — this backup is stored locally and will be mirrored when the window opens (or via Send offsite now). It is verified next.", deferredExternal)
 	}
 	if failedExternal > 0 {
-		e.logf(id, "WARN", "DEGRADED offsite copies: %d destination(s) failed — this backup has %d good copy/copies (local + %d offsite). Not fully protected (3-2-1); DockBack keeps retrying automatically.",
+		e.logf(id, "WARN", "DEGRADED offsite copies: %d destination(s) failed — this backup is stored in %d place(s) (local + %d offsite). Not fully protected (3-2-1); DockBack keeps retrying automatically. It is verified next.",
 			failedExternal, 1+okExternal, okExternal)
-		// Operational alert (PLAN §9.15): the local copy is good but 3-2-1 isn't
-		// satisfied — surface it instead of leaving it in the log only. Throttled
-		// server-side so a persistent outage doesn't alert on every backup.
-		e.notify(notify.KindNoOffsite, "Offsite copy incomplete: "+name,
-			fmt.Sprintf("%s on %s backed up and verified locally, but %d offsite destination(s) failed — not fully protected (3-2-1). DockBack keeps retrying automatically.", name, nodeName, failedExternal))
 	}
 
 	// If the run was canceled (e.g. during a slow mirror), stop here so the
@@ -1275,6 +1290,7 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 	b.ManifestJSON = string(manBytes)
 	b.CompletedAt = time.Now().Unix()
 	b.DurationMs = time.Since(start).Milliseconds() // F28: wall-clock run time
+	b.Suspect = man.Suspect
 	if err := e.Store.PublishBackupCapture(id, captureOf(b)); err != nil {
 		return id, err
 	}
@@ -1286,14 +1302,12 @@ func (e *Engine) storeAndVerify(ctx context.Context, id, nodeName, stack, name s
 	// the critical alert off the stored flag; the operator clears the hold in
 	// the UI after review.
 	if man.Suspect != "" {
-		_ = e.Store.SetBackupSuspect(id, man.Suspect)
-		_ = e.Store.SetSetting(RetentionHoldKey(opts.NodeID, name),
-			man.Suspect+"|"+strconv.FormatInt(time.Now().Unix(), 10))
-		e.logf(id, "WARN", "Retention for %s is ON HOLD after a possible mass-change event — review its backups, then clear the hold on the container page", name)
+		e.noteRetentionHold(id, opts.NodeID, name, man.Suspect)
 	}
 
 	// 6) Always-on verification (PLAN §4.3 — non-negotiable).
-	e.verifyCapture(ctx, b, man, name, nodeName)
+	verdict := e.verifyCapture(ctx, b, man, name, nodeName)
+	e.alertOffsiteShortfall(name, nodeName, failedExternal, verdict)
 
 	// 7) Enforce the user's retention policy across ALL locations (PLAN §4.6):
 	//    keep only the newest N successful backups of this target.
@@ -1416,13 +1430,14 @@ func captureOf(b *store.Backup) store.BackupCapture {
 		LocationsJSON: b.LocationsJSON,
 		CompletedAt:   b.CompletedAt,
 		DurationMs:    b.DurationMs,
+		Suspect:       b.Suspect,
 	}
 }
 
 // verifyCapture reads back the archive a run has just stored and leaves a
 // verification sidecar beside it. The signed sidecar (§3.5) stays as written at
 // capture.
-func (e *Engine) verifyCapture(ctx context.Context, b *store.Backup, man *Manifest, name, nodeName string) {
+func (e *Engine) verifyCapture(ctx context.Context, b *store.Backup, man *Manifest, name, nodeName string) localVerdict {
 	e.logf(b.ID, "INFO", "Verifying backup (always-on)")
 	read := copyRead(b, sourceLocal)
 	rep := e.Verify(ctx, b, man, sourceLocal)
@@ -1430,25 +1445,65 @@ func (e *Engine) verifyCapture(ctx context.Context, b *store.Backup, man *Manife
 	if _, err := e.Storage.Put(ctx, b.StorageKey+".verification.json", strings.NewReader(mustJSON(rep))); err != nil {
 		e.logf(b.ID, "WARN", "Could not write verification sidecar: %v", err)
 	}
-	e.concludeFirstVerification(b, read, rep, name, nodeName)
+	return e.concludeFirstVerification(b, read, rep, name, nodeName)
+}
+
+// localVerdict is how a new backup's first verification ended, as the catalog
+// knows it.
+type localVerdict int
+
+const (
+	// localVerified: it passed and the catalog holds that.
+	localVerified localVerdict = iota
+	// localRejected: it did not pass.
+	localRejected
+	// localUnrecorded: it passed, but the result could not be saved, so the
+	// backup is listed as unverified.
+	localUnrecorded
+)
+
+// alertOffsiteShortfall is the operational alert (PLAN §9.15) for a backup whose
+// offsite copies did not all arrive. It is sent once the local verdict is known
+// and saved, and says no more about the local copy than that verdict supports. A
+// run that was cancelled before it was published never gets here. Throttled
+// server-side so a persistent outage doesn't alert on every backup.
+func (e *Engine) alertOffsiteShortfall(name, nodeName string, failedExternal int, verdict localVerdict) {
+	if failedExternal == 0 {
+		return
+	}
+	e.notify(notify.KindNoOffsite, "Offsite copy incomplete: "+name, offsiteShortfallMessage(name, nodeName, failedExternal, verdict))
+}
+
+// offsiteShortfallMessage words the alert for each local verdict. Pure.
+func offsiteShortfallMessage(name, nodeName string, failedExternal int, verdict localVerdict) string {
+	shortfall := fmt.Sprintf("%d offsite destination(s) failed — not fully protected (3-2-1). DockBack keeps retrying automatically.", failedExternal)
+	switch verdict {
+	case localRejected:
+		return fmt.Sprintf("%s on %s: the local copy did NOT pass verification, and %s There is no trusted copy of this backup.", name, nodeName, shortfall)
+	case localUnrecorded:
+		return fmt.Sprintf("%s on %s is stored locally, but its verification result could not be saved, so it is listed as unverified, and %s", name, nodeName, shortfall)
+	default:
+		return fmt.Sprintf("%s on %s backed up and verified locally, but %s", name, nodeName, shortfall)
+	}
 }
 
 // concludeFirstVerification saves a new backup's verdict and only then says how it
 // went. A "verified" that reached the operator and not the catalog is one that
 // retention, the offsite drain and the restore page all disagree with.
-func (e *Engine) concludeFirstVerification(b *store.Backup, read copyIdentity, rep *VerificationReport, name, nodeName string) {
+func (e *Engine) concludeFirstVerification(b *store.Backup, read copyIdentity, rep *VerificationReport, name, nodeName string) localVerdict {
 	saved := e.saveFirstVerdict(b, read, rep)
 	if !rep.OK {
 		e.logf(b.ID, "ERR", "Verification FAILED: %s", rep.Summary())
 		// The headline alert (PLAN §4.10): a backup exists but did NOT verify.
 		e.notify(notify.KindVerifyFailed, "VERIFICATION FAILED: "+name, fmt.Sprintf("%s on %s did not pass verification — do NOT trust this backup. %s", name, nodeName, rep.Summary()))
-		return
+		return localRejected
 	}
 	if !saved {
-		return
+		return localUnrecorded
 	}
 	e.logf(b.ID, "INFO", "Verification PASSED")
 	e.notify(notify.KindBackupSuccess, "Backup verified: "+name, fmt.Sprintf("%s on %s — %s, verified OK.", name, nodeName, humanBytes(b.SizeBytes)))
+	return localVerified
 }
 
 // saveFirstVerdict records the first verification and reports whether the catalog
@@ -2194,6 +2249,30 @@ func (e *Engine) dumpDatabase(ctx context.Context, cli *client.Client, owner Con
 // it is — and that makes every downstream path already correct: the restore
 // imports it into the RUNNING engine without wiping a data directory, which is
 // the only sane thing to do when the "engine" is somebody's application.
+// postgresDumpRefusal is why a captured Postgres dump may not be stored, nil when
+// it may. Postgres is the engine whose dumps carry completion markers that can
+// be relied on.
+//
+// A dump that began and did not reach the completion marker of every section it
+// opened was CUT SHORT. Storing it would store a backup that cannot restore, so
+// the backup fails now, while the source database is still right there, rather
+// than at a recovery. A stream cut cleanly between two databases closes every
+// section it opened, so where the databases were named, each must also have a
+// finished section of its own. Pure.
+func postgresDumpRefusal(exp DumpExpect, selected []string) error {
+	if exp.Truncated() {
+		return fmt.Errorf(
+			"the database dump ended before its completion marker — not storing an incomplete dump (got %s, %d complete database(s), %d primary key(s), %d foreign key(s); the dump command may have been killed, hit a disk limit, or lost its connection)",
+			humanBytes(exp.Bytes), exp.DatabaseSections, exp.PrimaryKeys, exp.ForeignKeys)
+	}
+	if len(selected) > 0 && exp.DatabaseSections != len(selected) {
+		return fmt.Errorf(
+			"the database dump holds %d complete database(s) of the %d that were selected (%s) — not storing an incomplete dump",
+			exp.DatabaseSections, len(selected), strings.Join(selected, ", "))
+	}
+	return nil
+}
+
 func (e *Engine) dumpDatabaseWith(ctx context.Context, cli *client.Client, owner ContainerRef, id, engineKind string, embedded *EmbeddedDump, env []string, work, service string, dbs []string) (DBDump, error) {
 	if service == "" {
 		service = engineKind
@@ -2265,20 +2344,18 @@ func (e *Engine) dumpDatabaseWith(ctx context.Context, cli *client.Client, owner
 	// after the hash pass, it says which tables were written to across the window
 	// — and those are exactly the ones whose hash would not describe this dump.
 	activityBefore := e.tableQuiescenceEvidence(ctx, cli, id, engineKind, embedded)
+	// The Redis key counts are read on both sides of the snapshot: only when the
+	// two agree do they describe the snapshot itself.
+	keysBefore := e.redisKeyReading(ctx, cli, id, engineKind)
 	if err := dockercli.ExecStreamEnv(ctx, cli, id, cmd, execEnv, io.MultiWriter(f, tally)); err != nil {
 		return DBDump{}, err
 	}
 	exp := tally.Expect()
 
-	// A dump that began as a pg_dump and never reached its completion marker was
-	// CUT SHORT. Storing it would store a backup that cannot restore, so fail now
-	// — while the source database is still right there — rather than let someone
-	// discover it during a recovery. Only Postgres is gated: it is the engine whose
-	// dumps carry a completion marker we can rely on.
-	if engineKind == "postgres" && exp.Truncated() {
-		return DBDump{}, fmt.Errorf(
-			"the database dump ended before its completion marker — not storing an incomplete dump (got %s, %d primary key(s), %d foreign key(s); the dump command may have been killed, hit a disk limit, or lost its connection)",
-			humanBytes(exp.Bytes), exp.PrimaryKeys, exp.ForeignKeys)
+	if engineKind == "postgres" {
+		if err := postgresDumpRefusal(exp, sel); err != nil {
+			return DBDump{}, err
+		}
 	}
 	if exp.PrimaryKeys > 0 || exp.ForeignKeys > 0 {
 		e.logf(id, "INFO", "Dump captured complete: %d primary key(s), %d foreign key(s), %s",
@@ -2293,8 +2370,10 @@ func (e *Engine) dumpDatabaseWith(ctx context.Context, cli *client.Client, owner
 		if exp.Tables > 0 {
 			e.logf(id, "INFO", "Dump captured: %d table(s), %d insert statement(s), %s", exp.Tables, exp.Rows, humanBytes(exp.Bytes))
 		}
-	case "mongodb", "redis":
+	case "mongodb":
 		e.recordLiveCounts(ctx, cli, id, engineKind, &exp)
+	case "redis":
+		e.recordRedisKeys(id, keysBefore, e.redisKeyReading(ctx, cli, id, engineKind), &exp)
 	}
 
 	fi, _ := f.Stat()
@@ -2307,6 +2386,7 @@ func (e *Engine) dumpDatabaseWith(ctx context.Context, cli *client.Client, owner
 		DumpComplete: exp.Complete, DumpSHA256: exp.SHA256,
 		DumpTables: exp.Tables, DumpRows: exp.Rows,
 		DumpCollections: exp.Collections, DumpKeys: exp.Keys, DumpVolatileKeys: exp.VolatileKeys,
+		DumpVolatileKnown: exp.VolatileKnown, DumpKeysUnsteady: exp.KeysUnsteady,
 	}
 	if embedded == nil {
 		dump.DataDir = engineDataDir(ctx, cli, id, engineKind)
@@ -2324,8 +2404,9 @@ func (e *Engine) dumpDatabaseWith(ctx context.Context, cli *client.Client, owner
 	return dump, nil
 }
 
-// recordLiveCounts asks a MongoDB or Redis container how much it holds, so the
-// restore has something to check its import against (F99).
+// recordLiveCounts asks a MongoDB container how much it holds, so the restore
+// has something to check its import against (F99). Redis has readings of its
+// own, taken on both sides of the snapshot (recordRedisKeys).
 //
 // Entirely best-effort: a count that cannot be taken leaves the expectation at
 // zero, which the restore reads as "nothing to verify" rather than "zero
@@ -2341,26 +2422,80 @@ func (e *Engine) recordLiveCounts(ctx context.Context, cli *client.Client, id, e
 		e.logf(id, "INFO", "Could not record a %s object count for this dump (%v) — the backup is fine; the restore will simply have nothing to cross-check against", engineKind, err)
 		return
 	}
-	switch engineKind {
-	case "mongodb":
-		if n, ok := parseNameCount(string(out), "collections"); ok {
-			exp.Collections = int(n)
-			e.logf(id, "INFO", "Dump captured: %d collection(s), %s", n, humanBytes(exp.Bytes))
-		}
-	case "redis":
-		if n, ok := parseNameCount(string(out), "keys"); ok {
-			exp.Keys = n
-			// F150: how many of them could expire on their own. Recorded in the
-			// same breath, from the same INFO line, because without it a restore
-			// cannot tell a time-to-live from data loss.
-			v, _ := parseNameCount(string(out), "volatile")
-			exp.VolatileKeys = v
-			if v > 0 {
-				e.logf(id, "INFO", "Dump captured: %d key(s) — %d with an expiry, which Redis will drop as it loads this snapshot if their time has passed — %s", n, v, humanBytes(exp.Bytes))
-			} else {
-				e.logf(id, "INFO", "Dump captured: %d key(s), %s", n, humanBytes(exp.Bytes))
-			}
-		}
+	if n, ok := parseNameCount(string(out), "collections"); ok {
+		exp.Collections = int(n)
+		e.logf(id, "INFO", "Dump captured: %d collection(s), %s", n, humanBytes(exp.Bytes))
+	}
+}
+
+// redisKeys is one reading of how many keys a Redis holds and how many of them
+// carry an expiry (F150). volatileRead is whether the second number was read
+// and is consistent with the first.
+type redisKeys struct {
+	read         bool
+	keys         int64
+	volatile     int64
+	volatileRead bool
+}
+
+// parseRedisKeys reads the count command's two lines. Pure.
+func parseRedisKeys(out string) redisKeys {
+	keys, read := parseNameCount(out, "keys")
+	if !read {
+		return redisKeys{}
+	}
+	volatile, volatileRead := parseNameCount(out, "volatile")
+	plausible := volatileRead && volatile >= 0 && volatile <= keys
+	return redisKeys{read: true, keys: keys, volatile: volatile, volatileRead: plausible}
+}
+
+// redisKeyReading asks a Redis how many keys it holds right now. Best-effort, for
+// any other engine and on any failure it is an empty reading.
+func (e *Engine) redisKeyReading(ctx context.Context, cli *client.Client, id, engineKind string) redisKeys {
+	if engineKind != "redis" {
+		return redisKeys{}
+	}
+	out, err := dockercli.ExecCapture(ctx, cli, id, redisCountCmd())
+	if err != nil {
+		e.logf(id, "INFO", "Could not read a redis key count for this dump (%v) — the backup is fine; the restore will simply have less to cross-check against", err)
+		return redisKeys{}
+	}
+	return parseRedisKeys(string(out))
+}
+
+// redisExpectation turns the readings taken before and after a snapshot into
+// what a restore of it is held to. The numbers recorded are the later reading's.
+// How many keys could expire is recorded as a known fact only when it was read
+// and both readings agree: the snapshot was taken somewhere between the two, so
+// counts that moved describe a Redis the snapshot may not match. Pure.
+func redisExpectation(before, after redisKeys) (keys, volatile int64, volatileKnown, unsteady bool) {
+	if !after.read {
+		return 0, 0, false, false
+	}
+	steady := before.read && before.keys == after.keys && before.volatile == after.volatile
+	if !steady {
+		return after.keys, after.volatile, false, before.read
+	}
+	return after.keys, after.volatile, after.volatileRead && before.volatileRead, false
+}
+
+// recordRedisKeys writes the snapshot's key expectation into exp and says what
+// was recorded.
+func (e *Engine) recordRedisKeys(id string, before, after redisKeys, exp *DumpExpect) {
+	exp.Keys, exp.VolatileKeys, exp.VolatileKnown, exp.KeysUnsteady = redisExpectation(before, after)
+	if !after.read {
+		return
+	}
+	switch {
+	case exp.KeysUnsteady:
+		e.logf(id, "INFO", "Dump captured: about %d key(s), %s. The key counts moved while the snapshot was taken (%d key(s), %d with an expiry before; %d and %d after), so a restore will only be checked for not coming back empty",
+			exp.Keys, humanBytes(exp.Bytes), before.keys, before.volatile, after.keys, after.volatile)
+	case exp.VolatileKnown && exp.VolatileKeys > 0:
+		e.logf(id, "INFO", "Dump captured: %d key(s) — %d with an expiry, which Redis will drop as it loads this snapshot if their time has passed — %s", exp.Keys, exp.VolatileKeys, humanBytes(exp.Bytes))
+	case exp.VolatileKnown:
+		e.logf(id, "INFO", "Dump captured: %d key(s), none with an expiry, %s", exp.Keys, humanBytes(exp.Bytes))
+	default:
+		e.logf(id, "INFO", "Dump captured: %d key(s), %s. How many carry an expiry could not be read", exp.Keys, humanBytes(exp.Bytes))
 	}
 }
 
@@ -3772,7 +3907,7 @@ func (e *Engine) stampIndexHashes(idx *VolIndex, hashes map[string]string, logID
 		return
 	}
 	if missing := len(idx.Entries) - stamped; missing > 0 {
-		e.logf(logID, "INFO", "Recorded a content hash for %d of %d indexed files — a restore can prove those came back byte-for-byte; the other %d are checked by size and modification time",
+		e.logf(logID, "INFO", "Recorded a content hash for %d of %d indexed files — a restore can prove those came back byte-for-byte; the other %d have none, and a restore will say it did not check them",
 			stamped, len(idx.Entries), missing)
 		return
 	}

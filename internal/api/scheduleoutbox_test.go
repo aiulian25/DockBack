@@ -50,6 +50,13 @@ func (f *scheduleFleet) fireEarlier(ago time.Duration, planJSON string, targets 
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	// A window fires only on the plan the schedule holds (FIX-024), so a record
+	// with another plan is seeded by holding that plan while it fires.
+	savedPlan := row.OptionsJSON
+	row.OptionsJSON = planJSON
+	if err := f.store.UpsertSchedule(row); err != nil {
+		f.t.Fatal(err)
+	}
 	firedAt := time.Now().Add(-ago).Unix()
 	fired, err := f.store.FireSchedule(store.ScheduleFiring{
 		ScheduleID: scheduleTestID, Baseline: row.LastRun, FiredAt: firedAt,
@@ -57,6 +64,119 @@ func (f *scheduleFleet) fireEarlier(ago time.Duration, planJSON string, targets 
 	})
 	if err != nil || !fired {
 		f.t.Fatalf("seeding a fired window: fired=%v err=%v", fired, err)
+	}
+	row.OptionsJSON, row.LastRun = savedPlan, firedAt
+	if err := f.store.UpsertSchedule(row); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// FIX-024. A tick decides on rows it read a moment earlier. What it then writes
+// must still be true of the schedule as it is saved: these read a row, change the
+// schedule as an operator would, and hand the tick the old copy.
+
+func (f *scheduleFleet) readSchedule() *store.Schedule {
+	f.t.Helper()
+	row, err := f.store.GetSchedule(scheduleTestID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return row
+}
+
+func (f *scheduleFleet) saveOver(read *store.Schedule, change func(*Schedule)) {
+	f.t.Helper()
+	changed := scheduleFromRow(read)
+	change(&changed)
+	row, err := changed.toRow()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if replaced, err := f.store.ReplaceSchedule(row, read); err != nil || !replaced {
+		f.t.Fatalf("saving the changed schedule: replaced=%v err=%v", replaced, err)
+	}
+}
+
+func TestADeletedScheduleIsNotBroughtBackByALateFirstEvaluation(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	stale := f.readSchedule()
+	stale.LastRun = 0 // as a schedule that has never been evaluated
+	if err := f.store.UpsertSchedule(stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.DeleteSchedule(scheduleTestID); err != nil {
+		t.Fatal(err)
+	}
+
+	f.start().fireIfDue(stale, time.Now())
+
+	if rows, _ := f.store.ListSchedules(); len(rows) != 0 {
+		t.Fatalf("the deleted schedule came back: %+v", rows[0])
+	}
+}
+
+func TestAFirstEvaluationWritesOnlyTheTimes(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	never := f.readSchedule()
+	never.LastRun = 0
+	if err := f.store.UpsertSchedule(never); err != nil {
+		t.Fatal(err)
+	}
+	stale := f.readSchedule()
+	f.saveOver(stale, func(sc *Schedule) { sc.Targets = []ScheduleTarget{{NodeID: scheduleNodeOne, ContainerName: "web"}} })
+	retargeted := f.savedPlan()
+
+	f.start().fireIfDue(stale, time.Now())
+
+	after := f.readSchedule()
+	if after.OptionsJSON != retargeted || after.LastRun != 0 {
+		t.Fatalf("a stale first evaluation must leave the saved schedule alone: last_run=%d plan=%s", after.LastRun, after.OptionsJSON)
+	}
+	// The tick that reads the saved row sets its starting point.
+	f.start().fireIfDue(after, time.Now())
+	if again := f.readSchedule(); again.LastRun == 0 || again.OptionsJSON != retargeted {
+		t.Errorf("the current row must get its starting point and keep its plan: %+v", again)
+	}
+}
+
+func TestAStaleTickFiresNothingForAScheduleChangedSinceItWasRead(t *testing.T) {
+	changes := map[string]func(*Schedule){
+		"switched off": func(sc *Schedule) { sc.Enabled = false },
+		"retargeted":   func(sc *Schedule) { sc.Targets = []ScheduleTarget{{NodeID: scheduleNodeOne, ContainerName: "web"}} },
+	}
+	for name, change := range changes {
+		f := newScheduleFleet(t)
+		f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+		f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+		stale := f.readSchedule()
+		f.saveOver(stale, change)
+		saved := f.readSchedule()
+
+		f.start().fireIfDue(stale, time.Now())
+
+		f.mustOweNothing(name + ": the old copy of the schedule must not fire")
+		if after := f.readSchedule(); after.LastRun != saved.LastRun || after.OptionsJSON != saved.OptionsJSON || after.Enabled != saved.Enabled {
+			t.Errorf("%s: the saved schedule changed: %+v", name, after)
+		}
+	}
+}
+
+func TestTheCurrentRowFiresOnceHoweverManyTicksHoldIt(t *testing.T) {
+	f := newScheduleFleet(t)
+	f.addNode(scheduleNodeOne, answersAtOnce, webContainer)
+	f.saveDueSchedule(onTimeWindowAge, 1, ScheduleTarget{NodeID: scheduleNodeOne})
+	first, second := f.readSchedule(), f.readSchedule()
+	server := f.start()
+
+	server.fireIfDue(first, time.Now())
+	server.fireIfDue(second, time.Now())
+
+	if owing := f.owed(); len(owing) != 1 {
+		t.Fatalf("one window is owed for one due schedule, got %d", len(owing))
 	}
 }
 

@@ -36,7 +36,7 @@ func TestSelectMountsExcludesDumpedDBDataDir(t *testing.T) {
 	ctx := context.Background()
 
 	// Default run with a dump taken: the data dir is dropped, config kept.
-	dests, _, _ := e.selectMounts(ctx, nil, insp, Options{NodeID: "node1"}, "id", "/var/lib/mysql")
+	dests, _, _ := e.selectMounts(ctx, nil, insp, Options{NodeID: "node1"}, "id", dumpOfEngine("/var/lib/mysql"))
 	if contains(dests, "/var/lib/mysql") {
 		t.Fatal("raw DB data dir must NOT be captured when a dump was taken (§4.1)")
 	}
@@ -46,13 +46,13 @@ func TestSelectMountsExcludesDumpedDBDataDir(t *testing.T) {
 
 	// Explicit opt-in keeps the raw data dir (power-user override).
 	dests2, _, _ := e.selectMounts(ctx, nil, insp,
-		Options{NodeID: "node1", IncludeMounts: []string{"/var/lib/mysql", "/etc/mysql"}}, "id", "/var/lib/mysql")
+		Options{NodeID: "node1", IncludeMounts: []string{"/var/lib/mysql", "/etc/mysql"}}, "id", dumpOfEngine("/var/lib/mysql"))
 	if !contains(dests2, "/var/lib/mysql") {
 		t.Fatal("an explicit selection of the data dir should be honored")
 	}
 
 	// No dump (non-DB / fallback): nothing is excluded.
-	dests3, _, _ := e.selectMounts(ctx, nil, insp, Options{NodeID: "node1"}, "id", "")
+	dests3, _, _ := e.selectMounts(ctx, nil, insp, Options{NodeID: "node1"}, "id", dumpedData{})
 	if !contains(dests3, "/var/lib/mysql") {
 		t.Fatal("without a dump, the data dir must be captured (no data loss)")
 	}

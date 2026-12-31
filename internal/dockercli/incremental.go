@@ -37,10 +37,9 @@ func CaptureSidecarInNetns(ctx context.Context, c *client.Client, targetID strin
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		&container.HostConfig{NetworkMode: container.NetworkMode("container:" + targetID), AutoRemove: false},
-		nil, nil, "")
+		&container.HostConfig{NetworkMode: container.NetworkMode("container:" + targetID), AutoRemove: false})
 	if err != nil {
 		return nil, fmt.Errorf("http probe sidecar create: %w", err)
 	}
@@ -56,7 +55,7 @@ func CaptureSidecarInNetns(ctx context.Context, c *client.Client, targetID strin
 		return nil, fmt.Errorf("http probe sidecar start: %w", err)
 	}
 	var stdout, stderr bytes.Buffer
-	if _, err := stdcopy.StdCopy(&stdout, &stderr, att.Reader); err != nil {
+	if err := readAttached(ctx, att.Close, att.Reader, &stdout, &stderr); err != nil {
 		return nil, fmt.Errorf("http probe sidecar read: %w", err)
 	}
 	waitCh, errCh := c.ContainerWait(context.Background(), sidecarID, container.WaitConditionNotRunning)
@@ -102,10 +101,9 @@ func captureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 	// ownership capabilities: those would make access appear to succeed for a
 	// user whose ordinary process could not access the same path.
 	hostConfig.CapAdd = nil
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, User: user, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("write-test sidecar create: %w", err)
 	}
@@ -121,7 +119,7 @@ func captureSidecarAs(ctx context.Context, c *client.Client, targetID, user stri
 		return nil, fmt.Errorf("write-test sidecar start: %w", err)
 	}
 	var stdout, stderr bytes.Buffer
-	if _, err := stdcopy.StdCopy(&stdout, &stderr, att.Reader); err != nil {
+	if err := readAttached(ctx, att.Close, att.Reader, &stdout, &stderr); err != nil {
 		return nil, fmt.Errorf("write-test sidecar read: %w", err)
 	}
 	waitCh, errCh := c.ContainerWait(ctx, sidecarID, container.WaitConditionNotRunning)
@@ -151,10 +149,9 @@ func CaptureSidecarRO(ctx context.Context, c *client.Client, targetID string, cm
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: cmd, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("index sidecar create: %w", err)
 	}
@@ -228,14 +225,13 @@ func tarFromList(ctx context.Context, c *client.Client, targetID string, relPath
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", sh},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
 			Labels: sidecarLabels(),
 		},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("delta sidecar create: %w", err)
 	}
@@ -310,14 +306,13 @@ func DeleteVolumePaths(ctx context.Context, c *client.Client, targetID string, r
 	if err != nil {
 		return err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", "cd / && xargs -0 rm -rf"},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
 			Labels: sidecarLabels(),
 		},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return fmt.Errorf("delete sidecar create: %w", err)
 	}

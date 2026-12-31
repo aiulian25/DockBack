@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -52,24 +53,50 @@ import (
 // health gate, so a slow answer here is a finding's absence, not a reason to wait.
 const httpProbeTimeoutSeconds = 8
 
-// rawRequestScript builds a single HTTP/1.0 request and reads the reply.
+// httpLineEnd is the line ending HTTP requires: a carriage return and a line
+// feed, as bytes. The request used to be built with the four characters
+// backslash-r-backslash-n and printed with %s, which sends them as written: a
+// server then never saw the end of a line, let alone of the request (LIFE-F).
+const httpLineEnd = "\r\n"
+
+// rawRequest is one HTTP/1.0 request, byte for byte as it goes on the wire.
 //
 // HTTP/1.0 with an explicit Connection: close so the server ends the response
-// rather than holding the socket open for a keep-alive that nc will not use.
-func rawRequestScript(port int, method, path string, headers []string, body string) string {
-	req := method + " " + path + " HTTP/1.0\\r\\n" +
-		"Host: 127.0.0.1\\r\\n" +
-		"User-Agent: DockBack-restore-check\\r\\n" +
-		"Connection: close\\r\\n"
-	for _, h := range headers {
-		req += h + "\\r\\n"
+// rather than holding the socket open for a keep-alive that nc will not use. A
+// header line is given as "Name: value"; a line break inside one would end the
+// header early and let its value write headers of its own, so they are removed.
+func rawRequest(method, path string, headers []string, body string) string {
+	lines := []string{
+		method + " " + path + " HTTP/1.0",
+		"Host: 127.0.0.1",
+		"User-Agent: DockBack-restore-check",
+		"Connection: close",
 	}
+	for _, header := range headers {
+		lines = append(lines, withoutLineBreaks(header))
+	}
+	body = withoutLineBreaks(body)
 	if body != "" {
-		req += "Content-Type: application/x-www-form-urlencoded\\r\\n" +
-			"Content-Length: " + strconv.Itoa(len(body)) + "\\r\\n"
+		lines = append(lines, "Content-Type: application/x-www-form-urlencoded", "Content-Length: "+strconv.Itoa(len(body)))
 	}
-	req += "\\r\\n" + strings.ReplaceAll(body, "\n", "")
-	return "printf '%s' '" + shellEscape(req) + "' | nc -w " + strconv.Itoa(httpProbeTimeoutSeconds) + " 127.0.0.1 " + strconv.Itoa(port)
+	return strings.Join(lines, httpLineEnd) + httpLineEnd + httpLineEnd + body
+}
+
+func withoutLineBreaks(text string) string {
+	return strings.NewReplacer("\r", "", "\n", "").Replace(text)
+}
+
+// printRequestCommand is the shell command that writes request to its output
+// exactly: the request is data to a fixed format, so nothing in it is read as an
+// escape or a format directive.
+func printRequestCommand(request string) string {
+	return "printf '%s' '" + shellEscape(request) + "'"
+}
+
+// rawRequestScript sends a single HTTP/1.0 request and reads the reply.
+func rawRequestScript(port int, method, path string, headers []string, body string) string {
+	return printRequestCommand(rawRequest(method, path, headers, body)) +
+		" | nc -w " + strconv.Itoa(httpProbeTimeoutSeconds) + " 127.0.0.1 " + strconv.Itoa(port)
 }
 
 // httpResponse is what one probe learned.
@@ -171,7 +198,73 @@ func ownAddressesFor(newSiteAddress, containerName string) []string {
 // that dislikes the request for its own reasons — is not evidence that origin
 // validation rejected it, and inventing one would be the false positive this
 // step exists to remove.
-func csrfVerdict(status int) (rejected bool) { return status == 403 }
+// frontPageAnswer is what the front page's status says about where a visitor
+// who is not redirected off the host ends up.
+type frontPageAnswer int
+
+const (
+	frontPageServed       frontPageAnswer = iota // a page came back: the visitor stays here
+	frontPageRedirectsOwn                        // a redirect within the application
+	frontPageInconclusive                        // an error or anything else: nothing is shown
+)
+
+func frontPageVerdict(status int) frontPageAnswer {
+	switch {
+	case status >= 200 && status <= 299:
+		return frontPageServed
+	case status >= 300 && status <= 399:
+		return frontPageRedirectsOwn
+	default:
+		return frontPageInconclusive
+	}
+}
+
+// frontPageMessage is the log line for a front page that sends nobody off the
+// host. Only a page that came back is called an answer.
+func frontPageMessage(port, status int) string {
+	switch frontPageVerdict(status) {
+	case frontPageServed:
+		return fmt.Sprintf("The restored application answers on port %d with %d and sends nobody elsewhere", port, status)
+	case frontPageRedirectsOwn:
+		return "The restored application redirects within itself — a visitor stays on this container"
+	default:
+		return fmt.Sprintf("The restored application answered on port %d with HTTP %d, which is an error and not a page. Where it would send a visitor was not established", port, status)
+	}
+}
+
+// loginAnswer is what the status of a login attempt says about whether the
+// application accepts a login from this host.
+type loginAnswer int
+
+const (
+	// loginAccepted: the form came back or the attempt was redirected, which is
+	// what an application does with a login it was willing to consider. This is
+	// the only answer that is evidence the application can be used.
+	loginAccepted loginAnswer = iota
+	// loginOriginRejected: 403, the refusal of the Origin this check exists to find.
+	loginOriginRejected
+	// loginInconclusive: a server error, an unexpected refusal, or anything else.
+	// It shows neither that a login is accepted nor that this host is rejected.
+	loginInconclusive
+)
+
+func loginVerdict(status int) loginAnswer {
+	switch {
+	case status == http.StatusForbidden:
+		return loginOriginRejected
+	case status >= 200 && status <= 399, status == http.StatusUnauthorized:
+		// 401 is "wrong credentials", which is what was sent: the attempt got as
+		// far as being judged.
+		return loginAccepted
+	default:
+		return loginInconclusive
+	}
+}
+
+// loginInconclusiveMessage is the log line for a login attempt that settled nothing.
+func loginInconclusiveMessage(status int) string {
+	return fmt.Sprintf("The restored application answered a login attempt from this host with HTTP %d. That neither shows it accepts a login here nor that it rejects this host, so whether it can be used was not established", status)
+}
 
 // extractFormToken pulls the anti-forgery token out of a rendered form.
 //
@@ -294,15 +387,12 @@ func (e *Engine) checkOffHostRedirect(ctx context.Context, cli *client.Client, b
 	}
 	resp, ok := parseHTTPResponse(string(out))
 	if !ok {
-		return // not HTTP on that port; nothing to conclude
+		e.logf(b.ID, "INFO", "The restored application did not answer an HTTP request on port %d in %d seconds (or what answers there is not HTTP) — where it sends a visitor was not checked", port, httpProbeTimeoutSeconds)
+		return
 	}
 	offHost, host := redirectVerdict(resp.Status, resp.Location, ownAddressesFor(opts.NewSiteAddress, containerName))
 	if !offHost {
-		if resp.Status >= 300 && resp.Status <= 399 {
-			e.logf(b.ID, "INFO", "The restored application redirects within itself — a visitor stays on this container")
-			return
-		}
-		e.logf(b.ID, "INFO", "The restored application answers on port %d with %d and sends nobody elsewhere", port, resp.Status)
+		e.logf(b.ID, "INFO", "%s", frontPageMessage(port, resp.Status))
 		return
 	}
 
@@ -349,8 +439,12 @@ func (e *Engine) checkLoginRoundTrip(ctx context.Context, cli *client.Client, b 
 	if !pok {
 		return
 	}
-	if !csrfVerdict(post.Status) {
+	switch loginVerdict(post.Status) {
+	case loginAccepted:
 		e.logf(b.ID, "INFO", "The restored application accepted a login attempt from this host (HTTP %d) — its page renders AND it can be used, which a GET alone never showed", post.Status)
+		return
+	case loginInconclusive:
+		e.logf(b.ID, "INFO", "%s", loginInconclusiveMessage(post.Status))
 		return
 	}
 	e.addFinding(man, b.ID, findingOriginRejected, FindingDanger, "", fmt.Sprintf(

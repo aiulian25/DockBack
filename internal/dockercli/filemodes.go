@@ -73,9 +73,9 @@ func FileModes(ctx context.Context, c *client.Client, targetID string, paths []s
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig, nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("permission audit sidecar create: %w", err)
 	}

@@ -29,7 +29,14 @@ const rsPassword = "correct-horse-battery"
 
 func stepUpRestoreServer(t *testing.T) *Server {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	return stepUpRestoreServerAt(t, filepath.Join(t.TempDir(), "s.db"))
+}
+
+// stepUpRestoreServerAt is stepUpRestoreServer on a catalog file the test names,
+// for a test that reaches it from a second connection.
+func stepUpRestoreServerAt(t *testing.T, catalog string) *Server {
+	t.Helper()
+	st, err := store.Open(catalog)
 	if err != nil {
 		t.Fatal(err)
 	}

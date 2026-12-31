@@ -145,9 +145,9 @@ func volumeSizes(ctx context.Context, c *client.Client, names []string) map[stri
 		binds = append(binds, name+":/v/"+strconv.Itoa(i)+":ro")
 	}
 	script := `i=0; for d in /v/*; do echo "$(basename "$d")|$(du -sb "$d" 2>/dev/null | cut -f1)"; done`
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: binds}), nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: binds}))
 	if err != nil {
 		return out
 	}
@@ -199,9 +199,9 @@ func TarNamedVolume(ctx context.Context, c *client.Client, volName string) (io.R
 	if err := ensureSidecar(ctx, c); err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"tar", "-cf", "-", "-C", "/voldata", "."}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{volName + ":/voldata:ro"}, AutoRemove: false}), nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: []string{volName + ":/voldata:ro"}, AutoRemove: false}))
 	if err != nil {
 		return nil, fmt.Errorf("volume tar sidecar create: %w", err)
 	}
@@ -267,12 +267,12 @@ func UntarToNamedVolume(ctx context.Context, c *client.Client, volName string, t
 	if _, err := c.VolumeCreate(ctx, volume.CreateOptions{Name: volName}); err != nil {
 		return fmt.Errorf("create volume %q: %w", volName, err)
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"tar", "-xf", "-", "-C", "/voldata"},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, Labels: sidecarLabels(),
 		},
-		confineHelper(&container.HostConfig{Binds: []string{volName + ":/voldata"}}), nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: []string{volName + ":/voldata"}}))
 	if err != nil {
 		return fmt.Errorf("volume restore sidecar create: %w", err)
 	}
@@ -287,7 +287,7 @@ func UntarToNamedVolume(ctx context.Context, c *client.Client, volName string, t
 	if err := c.ContainerStart(ctx, sidecarID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("volume restore start: %w", err)
 	}
-	if _, err := io.Copy(att.Conn, tarStream); err != nil {
+	if err := writeAttached(ctx, att.Close, att.Conn, tarStream); err != nil {
 		return fmt.Errorf("streaming tar to volume sidecar: %w", err)
 	}
 	att.CloseWrite()

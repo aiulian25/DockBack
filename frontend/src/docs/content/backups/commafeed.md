@@ -48,7 +48,7 @@ Then re-point your reverse proxy or tunnel at the new host, and you're done.
 
 ## What the verification tells you
 
-Every backup is verified by re-importing the dump into a throwaway, network-isolated database and counting what arrives. For a Postgres stack you should see something like **"13 tables in 1 database"**.
+Every backup is integrity-verified: read back end to end, including the dump's header (a write-only backup is checked from its stored bytes instead, because DockBack cannot open it). Re-importing the dump into a throwaway, network-isolated database and counting what arrives is **Deep verification**, which is off by default (*Settings → Encryption*). With it on, a Postgres stack should show something like **"13 tables in 1 database"**; with it off, the report says the dump was not test-restored.
 
 > **If you have older Postgres backups reporting `0 tables`, that was a bug in the check, not in your backup.** The count was being taken against the wrong database — PostgreSQL keeps `information_schema` per-database, and a restore puts your tables in their own. The dumps were always fine. Re-verify or re-run any affected backup and it will report its real count.
 

@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"sort"
 	"strings"
@@ -287,54 +286,11 @@ func (s SharedMountSkew) Containers() []string {
 	return out
 }
 
-// coveredSourcesWindow bounds how old another container's newest backup may be
-// to still count as covering a shared source — stale coverage is no coverage.
-const coveredSourcesWindow = 14 * 24 * time.Hour
-
 // MountSelection exposes a container's stored explicit mount selection (F83
 // stack-run dedup reads it API-side; nil,false = no stored selection).
 func (e *Engine) MountSelection(nodeID, name string) ([]string, bool) {
 	sel, _, ok := e.loadMountSelection(nodeID, name)
 	return sel, ok
-}
-
-// CoveredSources scans the node's catalog for host bind sources that RECENT
-// successful backups of OTHER containers actually captured: source -> owning
-// container name. One newest-success-per-target pass; only those manifests are
-// parsed. excludeName is the container asking (its own backups can't cover it).
-func (e *Engine) CoveredSources(nodeID, excludeName string) map[string]string {
-	list, err := e.Store.ListBackups(nodeID, 5000)
-	if err != nil {
-		return nil
-	}
-	cutoff := time.Now().Add(-coveredSourcesWindow).Unix()
-	newest := map[string]int{} // target -> index of newest recent success
-	for i, b := range list {
-		if b.Status != "success" || b.TargetName == "" || b.TargetName == excludeName || b.CreatedAt < cutoff {
-			continue
-		}
-		if j, ok := newest[b.TargetName]; !ok || b.CreatedAt > list[j].CreatedAt {
-			newest[b.TargetName] = i
-		}
-	}
-	out := map[string]string{}
-	for target, idx := range newest {
-		var man Manifest
-		if json.Unmarshal([]byte(list[idx].ManifestJSON), &man) != nil {
-			continue
-		}
-		for _, v := range man.Volumes {
-			if v.Type == "bind" && v.Source != "" {
-				// When several containers all captured the same source recently,
-				// the lexicographically-first name wins — deterministic, so the
-				// annotation never flaps between runs.
-				if cur, ok := out[v.Source]; !ok || target < cur {
-					out[v.Source] = target
-				}
-			}
-		}
-	}
-	return out
 }
 
 // reportSharedMountSkew records, at capture, that this container shares a

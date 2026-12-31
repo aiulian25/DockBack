@@ -134,7 +134,12 @@ func (s *Server) handleRestoreNodeAllPlan(w http.ResponseWriter, r *http.Request
 		errJSON(w, http.StatusNotFound, "node not found")
 		return
 	}
-	rows := s.nodeRestorePlanRows(s.nodeRestorePlan(id))
+	plan, perr := s.nodeRestorePlan(id)
+	if perr != nil {
+		errJSON(w, http.StatusInternalServerError, perr.Error())
+		return
+	}
+	rows := s.nodeRestorePlanRows(plan)
 	blocked := 0
 	for _, e := range rows {
 		if e.Blocked != "" {
@@ -214,7 +219,11 @@ func (s *Server) handleRestoreNodeAll(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusNotFound, "node not found")
 		return
 	}
-	plan := s.nodeRestorePlan(id)
+	plan, perr := s.nodeRestorePlan(id)
+	if perr != nil {
+		errJSON(w, http.StatusInternalServerError, perr.Error())
+		return
+	}
 	if len(plan) == 0 {
 		errJSON(w, http.StatusNotFound, "no restorable backups found for this node")
 		return
@@ -636,8 +645,13 @@ func (s *Server) executeNodeRestore(ctx context.Context, run nodeRestoreRun, res
 // it gets the dependency order, the atomic-set handling and the single merged
 // compose file that a service-by-service loop cannot produce (F212).
 func (s *Server) restoreNodeStackUnit(ctx context.Context, run nodeRestoreRun, u nodeRestoreUnit) error {
+	approved, err := approvedBackupIDs(u)
+	if err != nil {
+		return err
+	}
 	sopts := backup.StackRestoreOptions{
 		Recreate: true, Snapshot: true,
+		BackupIDs:       approved,
 		ReconstructHost: run.Cross.ReconstructHost,
 		HostBaseDir:     run.Cross.HostBaseDir,
 		RemapFromIP:     run.Cross.RemapFromIP,
@@ -665,6 +679,21 @@ func (s *Server) restoreNodeStackUnit(ctx context.Context, run nodeRestoreRun, u
 		}
 	}
 	return s.engine.RestoreStack(ctx, run.SourceID, run.TargetID, u.Stack, sopts)
+}
+
+// approvedBackupIDs is the backups the plan chose for a stack's selected members.
+// The stack restore is held to exactly these (FIX-011): handed only the project
+// name it would choose again from the catalog, and bring back a member the
+// operator left out.
+func approvedBackupIDs(u nodeRestoreUnit) ([]string, error) {
+	ids := make([]string, 0, len(u.Services))
+	for _, svc := range u.Services {
+		if svc.backupID == "" {
+			return nil, fmt.Errorf("%s has no restorable backup recorded", serviceLabel(svc))
+		}
+		ids = append(ids, svc.backupID)
+	}
+	return ids, nil
 }
 
 // restoreNodeServiceUnit restores one standalone container — the same path a

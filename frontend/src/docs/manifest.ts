@@ -54,7 +54,7 @@ export const categories: DocCategory[] = [
       { slug: "databases", title: "Database-aware consistent dumps", file: "backups/databases" },
       { slug: "incremental", title: "Incremental volume backups (changed files only)", file: "backups/incremental" },
       { slug: "tripwire", title: "Ransomware tripwire (mass-change detection)", file: "backups/tripwire" },
-      { slug: "app-native", title: "App-native exports (Paperless, Nextcloud)", file: "backups/app-native" },
+      { slug: "app-native", title: "App-native exports (Paperless, Gitea, Forgejo)", file: "backups/app-native" },
       { slug: "hooks", title: "Quiesce hooks (pre/post)", file: "backups/hooks" },
       { slug: "pangolin", title: "Pangolin & an application that is several containers", file: "backups/pangolin" },
       { slug: "audiobookshelf", title: "Audiobookshelf & embedded-database apps", file: "backups/audiobookshelf" },

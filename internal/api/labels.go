@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -179,25 +180,79 @@ func (s *Server) applyLabelPolicies(nodeID string, cs []*dockercli.Container) {
 		parsed, ok := declaredPolicy(c)
 		key := labelMarkerKey(nodeID, c.Name)
 		stored, _ := s.store.GetSetting(key, "")
+		var prev dockbackPolicy
+		_ = json.Unmarshal([]byte(stored), &prev)
 		if ok {
 			desired, _ := json.Marshal(parsed)
 			if stored == string(desired) {
 				continue // unchanged — nothing to do
 			}
-			s.applyOneLabelPolicy(nodeID, c, parsed)
-			_ = s.store.SetSetting(key, string(desired))
+			if err := s.replaceLabelPolicy(nodeID, c, prev, parsed, key, string(desired)); err != nil {
+				s.logSink("labels", "ERR", fmt.Sprintf(labelPolicyRetryLine, c.Name, nodeID, err))
+				continue
+			}
 			s.logSink("labels", "INFO", fmt.Sprintf("Applied dockback.* labels for %q on node %s", c.Name, nodeID))
 			continue
 		}
-		if stored != "" {
-			// Labels were removed — undo exactly what they had set, then drop the marker.
-			var prev dockbackPolicy
-			_ = json.Unmarshal([]byte(stored), &prev)
-			s.revertLabelPolicy(nodeID, c.Name, prev)
-			_ = s.store.DeleteSetting(key)
-			s.logSink("labels", "INFO", fmt.Sprintf("Cleared label-managed policy for %q on node %s (dockback.* labels removed)", c.Name, nodeID))
+		if stored == "" {
+			continue
 		}
+		// Labels were removed — undo exactly what they had set, then drop the marker.
+		if err := errors.Join(s.revertLabelPolicy(nodeID, c.Name, prev), s.store.DeleteSetting(key)); err != nil {
+			s.logSink("labels", "ERR", fmt.Sprintf(labelPolicyRetryLine, c.Name, nodeID, err))
+			continue
+		}
+		s.logSink("labels", "INFO", fmt.Sprintf("Cleared label-managed policy for %q on node %s (dockback.* labels removed)", c.Name, nodeID))
 	}
+}
+
+const labelPolicyRetryLine = "Could not bring the stored policy of %q on node %s in line with its dockback.* labels, and will try again at the next refresh: %v"
+
+// replaceLabelPolicy moves a container from the policy its labels declared before
+// to the one they declare now. The marker records what the labels own, and it is
+// written last and only when everything else was: a marker that already says
+// "applied" is what stops the next refresh from trying again.
+func (s *Server) replaceLabelPolicy(nodeID string, c *dockercli.Container, before, now dockbackPolicy, markerKey, marker string) error {
+	if err := s.revertLabelPolicy(nodeID, c.Name, withdrawnLabelPolicy(before, now)); err != nil {
+		return err
+	}
+	s.leaveScheduleNoLongerNamed(nodeID, c.Name, before, now)
+	if err := s.applyOneLabelPolicy(nodeID, c, now); err != nil {
+		return err
+	}
+	return s.store.SetSetting(markerKey, marker)
+}
+
+// withdrawnLabelPolicy is the part of `before` that `now` no longer declares:
+// what the labels owned and have given up, though other dockback.* labels are
+// still on the container. Reverting it is what makes removing one label return
+// that one setting to its inherited value. Pure.
+func withdrawnLabelPolicy(before, now dockbackPolicy) dockbackPolicy {
+	var withdrawn dockbackPolicy
+	if before.Retention != nil && now.Retention == nil {
+		withdrawn.Retention = before.Retention
+	}
+	if before.PauseMode != "" && now.PauseMode == "" {
+		withdrawn.PauseMode = before.PauseMode
+	}
+	if len(before.ExcludeMounts) > 0 && len(now.ExcludeMounts) == 0 {
+		withdrawn.ExcludeMounts = before.ExcludeMounts
+	}
+	if before.Enable != nil && now.Enable == nil {
+		withdrawn.Enable = before.Enable
+	}
+	return withdrawn
+}
+
+// leaveScheduleNoLongerNamed takes a container out of the schedule its label
+// named before, when the label now names another or none. Only that one
+// schedule: the rest of its coverage is not the label's to remove.
+func (s *Server) leaveScheduleNoLongerNamed(nodeID, name string, before, now dockbackPolicy) {
+	enabledBefore := before.Enable != nil && *before.Enable
+	if !enabledBefore || before.Schedule == "" || before.Schedule == now.Schedule {
+		return
+	}
+	s.removeScheduleTargets(before.Schedule, []ScheduleTarget{{NodeID: nodeID, ContainerName: name}})
 }
 
 const drillPolicyUndoneLine = "Took back the backup policy that the restore drill container %q was given on node %s"
@@ -227,7 +282,9 @@ func (s *Server) undoPolicyLeftByDrills() {
 		recorded, _ := s.store.GetSetting(marker, "")
 		var given dockbackPolicy
 		_ = json.Unmarshal([]byte(recorded), &given)
-		s.revertLabelPolicy(nodeID, name, given)
+		if err := s.revertLabelPolicy(nodeID, name, given); err != nil {
+			continue
+		}
 		s.forgetMissingTarget(nodeID, name)
 		_ = s.store.DeleteSetting(marker)
 		s.logSink("labels", "INFO", fmt.Sprintf(drillPolicyUndoneLine, name, nodeID))
@@ -237,9 +294,10 @@ func (s *Server) undoPolicyLeftByDrills() {
 // applyOneLabelPolicy writes the stored state a container's labels describe. It
 // only touches the fields the labels actually set, so an unrelated manual override
 // (e.g. backup frequency, which has no label) is preserved.
-func (s *Server) applyOneLabelPolicy(nodeID string, c *dockercli.Container, p dockbackPolicy) {
+func (s *Server) applyOneLabelPolicy(nodeID string, c *dockercli.Container, p dockbackPolicy) error {
 	name := c.Name
 	scope := store.ContainerScope(nodeID, name)
+	var failed []error
 
 	// Retention override (labels own the retention fields; keep any frequency override).
 	cur, _ := s.store.GetPolicyOverride(scope)
@@ -248,17 +306,17 @@ func (s *Server) applyOneLabelPolicy(nodeID string, c *dockercli.Container, p do
 		cur.OverrideRetention = true
 		cur.Generations, cur.KeepDaily, cur.KeepWeekly, cur.KeepMonthly, cur.KeepYearly, cur.Autoprune =
 			r.Generations, r.KeepDaily, r.KeepWeekly, r.KeepMonthly, r.KeepYearly, r.Autoprune
-		_ = s.store.SetPolicyOverride(scope, cur)
+		failed = append(failed, s.store.SetPolicyOverride(scope, cur))
 	}
 
 	// Pause mode.
 	if p.PauseMode != "" {
-		_ = s.store.SetSetting(backup.PauseModeKey(nodeID, name), p.PauseMode)
+		failed = append(failed, s.store.SetSetting(backup.PauseModeKey(nodeID, name), p.PauseMode))
 	}
 
 	// Mount exclusions → an explicit selection (all candidates minus the excluded).
 	if len(p.ExcludeMounts) > 0 {
-		s.engine.SetLabelMountExclusion(nodeID, name, c.Mounts, p.ExcludeMounts)
+		failed = append(failed, s.engine.SetLabelMountExclusion(nodeID, name, c.Mounts, p.ExcludeMounts))
 	}
 
 	// Enable/disable schedule coverage.
@@ -269,29 +327,32 @@ func (s *Server) applyOneLabelPolicy(nodeID string, c *dockercli.Container, p do
 			s.removeFromAllSchedules(nodeID, name)
 		}
 	}
+	return errors.Join(failed...)
 }
 
 // revertLabelPolicy undoes the fields a container's (now-removed) labels had set,
 // per the last-applied policy — so removing a label cleanly returns the container
 // to inheriting defaults, without disturbing fields the labels never touched.
-func (s *Server) revertLabelPolicy(nodeID, name string, prev dockbackPolicy) {
+func (s *Server) revertLabelPolicy(nodeID, name string, prev dockbackPolicy) error {
 	scope := store.ContainerScope(nodeID, name)
+	var failed []error
 	if prev.Retention != nil {
 		if cur, ok := s.store.GetPolicyOverride(scope); ok {
 			cur.OverrideRetention = false
 			cur.Generations, cur.KeepDaily, cur.KeepWeekly, cur.KeepMonthly, cur.KeepYearly, cur.Autoprune = 0, 0, 0, 0, 0, false
-			_ = s.store.SetPolicyOverride(scope, cur) // deletes the row if nothing else is set
+			failed = append(failed, s.store.SetPolicyOverride(scope, cur)) // deletes the row if nothing else is set
 		}
 	}
 	if prev.PauseMode != "" {
-		_ = s.store.DeleteSetting(backup.PauseModeKey(nodeID, name))
+		failed = append(failed, s.store.DeleteSetting(backup.PauseModeKey(nodeID, name)))
 	}
 	if len(prev.ExcludeMounts) > 0 {
-		s.engine.ClearMountSelection(nodeID, name)
+		failed = append(failed, s.engine.ClearMountSelection(nodeID, name))
 	}
 	if prev.Enable != nil && *prev.Enable {
 		s.removeFromAllSchedules(nodeID, name)
 	}
+	return errors.Join(failed...)
 }
 
 // labelEnsureScheduled makes sure a container is covered by a schedule: the named
@@ -306,7 +367,23 @@ func (s *Server) labelEnsureScheduled(nodeID, name, sched string) {
 			return
 		}
 	}
-	s.scheduleProtect(nodeID, name) // idempotent: no-op when already covered
+	// Idempotent: a no-op when a schedule already takes this container.
+	if _, _, _, _, err := s.scheduleProtect(nodeID, s.containerNamed(nodeID, name)); err != nil {
+		s.logSink("labels", "ERR", "Could not put "+name+" on a schedule as its label asks: "+err.Error())
+	}
+}
+
+// containerNamed is the inventory's container of that name on a node, or one
+// known by its name alone when the inventory has not listed it.
+func (s *Server) containerNamed(nodeID, name string) *dockercli.Container {
+	if st := s.getStat(nodeID); st != nil {
+		for _, c := range st.Containers {
+			if c.Name == name {
+				return c
+			}
+		}
+	}
+	return &dockercli.Container{Name: name}
 }
 
 // addTargetToSchedule adds (node,name) to a named schedule if not already present.

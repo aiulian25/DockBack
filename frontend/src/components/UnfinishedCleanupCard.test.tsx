@@ -46,6 +46,27 @@ describe("UnfinishedCleanupCard", () => {
     expect(host.textContent).toBe("");
   });
 
+  it("says the check failed instead of showing nothing, and loads on retry", async () => {
+    const read = vi.spyOn(api, "unfinishedCleanup").mockRejectedValue(new Error("offline"));
+    await open();
+    expect(host.textContent).toContain("Couldn't check for unfinished cleanup");
+
+    read.mockResolvedValue({ cleanup: [openWindow()] });
+    await act(async () => { button("Try again").click(); });
+    expect(host.textContent).toContain("nextcloud");
+    expect(host.textContent).not.toContain("Couldn't check");
+  });
+
+  it("keeps the rows and marks them out of date when a refresh fails", async () => {
+    const read = vi.spyOn(api, "unfinishedCleanup").mockResolvedValue({ cleanup: [openWindow()] });
+    vi.spyOn(api, "retryCleanup").mockResolvedValue({ settled: false, cleanup: openWindow() });
+    await open();
+    read.mockRejectedValue(new Error("offline"));
+    await act(async () => { button("Try again").click(); });
+    expect(host.textContent).toContain("nextcloud");
+    expect(host.textContent).toContain("may be out of date");
+  });
+
   it("names the container, what was left, the last result and that it waits for the operator", async () => {
     vi.spyOn(api, "unfinishedCleanup").mockResolvedValue({ cleanup: [openWindow()] });
     await open();

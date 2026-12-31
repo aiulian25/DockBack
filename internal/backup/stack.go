@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"go.yaml.in/yaml/v3"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -80,6 +82,21 @@ type stackService struct {
 	// false-positive hint (an app tagged ":latest-postgresql") can never tie
 	// with — or beat — a real database.
 	tierRank int
+}
+
+// coversPartOfTheProject reports a restore that leaves some of the project's
+// services out: the operator chose some, or some have no backup.
+func (sopts StackRestoreOptions) coversPartOfTheProject() bool {
+	return len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0
+}
+
+// keepsExistingProjectFiles reports a restore that writes only the project
+// files that are missing. A restore of part of a project is one: the compose
+// file and .env in the folder describe the services it does not touch as well,
+// and replacing them with the backup's would change those services at the next
+// `docker compose up` without anybody having asked for it.
+func (sopts StackRestoreOptions) keepsExistingProjectFiles() bool {
+	return sopts.FilesOnly || sopts.coversPartOfTheProject()
 }
 
 // hasItsBackup reports whether the service came with the backup it is restored
@@ -179,6 +196,13 @@ type StackRestoreOptions struct {
 	// Backups page. The dependency order among the KEPT services is unchanged —
 	// this narrows the set, it does not reorder it.
 	Services []string
+
+	// BackupIDs, when set, are the exact backups to restore, one per service: the
+	// ones a caller showed its operator and had approved (FIX-011). Only those
+	// services are restored, each from that backup, and a backup that is no
+	// longer a finished backup of this stack refuses the restore. Empty picks
+	// each service's newest backup, as every caller before this did.
+	BackupIDs []string
 
 	// AllowDifferentImage is RestoreOptions.AllowDifferentImage for every member.
 	AllowDifferentImage bool
@@ -319,6 +343,71 @@ func stackGroupsFrom(all []*store.Backup, project string, universe []string) []S
 // unit-tested. When restricting to a group, EVERY service the stack has a backup for
 // must be present in the group; a missing one is a named error rather than a silent
 // fall-back to a different point in time.
+// stackServiceOf reads one backup as a member of its stack: the service it is,
+// named by its manifest or, for a backup from before services were recorded, by
+// its target, and where it stands in the restore order.
+func stackServiceOf(b *store.Backup) *stackService {
+	man := &Manifest{}
+	_ = unmarshal(b.ManifestJSON, man)
+	svc := man.Service
+	if svc == "" {
+		svc = b.TargetName
+	}
+	// Data-tier detection drives the restore order (db before app), from
+	// three independent signals — each can miss alone (a stopped DB stores
+	// raw files with no dumps; a custom image name defeats the regex; a
+	// generic name defeats the name hint). RANKED, not OR'd: a backup that
+	// actually CONTAINS dumps (ground truth) always outranks a heuristic
+	// match, so a false-positive hint can never restore before a real DB.
+	rank := 0
+	switch {
+	case len(man.Databases) > 0:
+		rank = 2
+	case isDataImage(man.Image), isDataServiceName(svc), isDataServiceName(b.TargetName):
+		rank = 1
+	}
+	return &stackService{service: svc, backup: b, man: man, dataTier: rank > 0, tierRank: rank}
+}
+
+// approvedStackServices is the stack's members as a caller approved them: exactly
+// these backups, one per service (FIX-011). A whole-node restore shows the
+// operator which services it will restore and from which backups; choosing again
+// from the catalog here would bring back a service they left out, or read a
+// backup made since. An approved backup that is no longer a finished backup of
+// this stack, or two approved for one service, means the plan no longer matches
+// the catalog, and nothing is restored on a plan that changed.
+func approvedStackServices(all []*store.Backup, project string, approved []string) (map[string]*stackService, error) {
+	finished := map[string]*store.Backup{}
+	for _, b := range all {
+		if b.Stack == project && b.Status == "success" {
+			finished[b.ID] = b
+		}
+	}
+	byService := make(map[string]*stackService, len(approved))
+	for _, id := range approved {
+		b, found := finished[id]
+		if !found {
+			return nil, fmt.Errorf("backup %s was approved for this restore but is no longer a finished backup of stack %q — the plan has changed, so preview the restore again", id, project)
+		}
+		member := stackServiceOf(b)
+		if other, taken := byService[member.service]; taken && other.backup.ID != id {
+			return nil, fmt.Errorf("two backups (%s and %s) were approved for service %q of stack %q — preview the restore again", other.backup.ID, id, member.service, project)
+		}
+		byService[member.service] = member
+	}
+	return byService, nil
+}
+
+// serviceNames lists the services selected, sorted.
+func serviceNames(byService map[string]*stackService) []string {
+	names := make([]string, 0, len(byService))
+	for name := range byService {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func selectStackServicesFrom(all []*store.Backup, project, groupID string) (map[string]*stackService, error) {
 	byService := map[string]*stackService{}
 	serviceSeen := map[string]bool{} // every service the stack has a successful backup for
@@ -326,33 +415,16 @@ func selectStackServicesFrom(all []*store.Backup, project, groupID string) (map[
 		if b.Stack != project || b.Status != "success" {
 			continue
 		}
-		man := &Manifest{}
-		_ = unmarshal(b.ManifestJSON, man)
-		svc := man.Service
-		if svc == "" {
-			svc = b.TargetName
-		}
+		member := stackServiceOf(b)
+		svc := member.service
 		serviceSeen[svc] = true
-		if groupID != "" && man.ConsistencyGroup != groupID {
+		if groupID != "" && member.man.ConsistencyGroup != groupID {
 			continue
 		}
 		if existing, ok := byService[svc]; ok && existing.backup.CreatedAt >= b.CreatedAt {
 			continue // keep the newer one (list is newest-first, so first wins)
 		}
-		// Data-tier detection drives the restore order (db before app), from
-		// three independent signals — each can miss alone (a stopped DB stores
-		// raw files with no dumps; a custom image name defeats the regex; a
-		// generic name defeats the name hint). RANKED, not OR'd: a backup that
-		// actually CONTAINS dumps (ground truth) always outranks a heuristic
-		// match, so a false-positive hint can never restore before a real DB.
-		rank := 0
-		switch {
-		case len(man.Databases) > 0:
-			rank = 2
-		case isDataImage(man.Image), isDataServiceName(svc), isDataServiceName(b.TargetName):
-			rank = 1
-		}
-		byService[svc] = &stackService{service: svc, backup: b, man: man, dataTier: rank > 0, tierRank: rank}
+		byService[svc] = member
 	}
 	if groupID != "" {
 		for svc := range serviceSeen {
@@ -379,7 +451,10 @@ type StackPlanEntry struct {
 	DataTier    bool   `json:"data_tier"`
 	Partial     bool   `json:"partial"`     // uncovered skips only (F83)
 	Incremental bool   `json:"incremental"` // F61 delta chain member
-	GroupID     string `json:"group_id,omitempty"`
+	// OtherReplicas are the other containers of this service that have a backup
+	// of their own, which this restore does not use (a scaled service).
+	OtherReplicas []StackReplica `json:"other_replicas,omitempty"`
+	GroupID       string         `json:"group_id,omitempty"`
 	// Portability lists what the TARGET host cannot honor for this service on a
 	// cross-host restore (F94). Empty when restoring onto the origin node, or
 	// when the service asks nothing special of its host.
@@ -436,12 +511,62 @@ type StackPlanEntry struct {
 // PlanStack computes the restore plan for a stack without touching anything:
 // the exact backups and order RestoreStack would use (selectStackServicesFrom +
 // topoOrder — the same calls, same group semantics, same errors).
+//
+// FIX-022: both read the newest backup of EVERY service, and the whole of a
+// named group, however much history lies between them. They used to take the
+// project's newest 10,000 rows first, so a service that backs up rarely beside
+// a busy one was missing from the plan and from the restore without an error.
 func (e *Engine) PlanStack(sourceNodeID, project, groupID string) ([]StackPlanEntry, string, error) {
-	all, err := e.Store.ListBackupsForStack(sourceNodeID, project, 10000) // newest first
+	all, err := e.Store.StackSelectionRows(sourceNodeID, project, groupID, nil) // newest first
 	if err != nil {
 		return nil, "", err
 	}
-	return planStackFrom(all, project, groupID)
+	plan, blocked, err := planStackFrom(all, project, groupID)
+	if err != nil {
+		return nil, "", err
+	}
+	containers, err := e.Store.StackContainerBackups(sourceNodeID, project)
+	if err != nil {
+		return nil, "", err
+	}
+	return withReplicasLeftOut(plan, containers), blocked, nil
+}
+
+// withReplicasLeftOut marks each plan row whose service has other containers
+// with backups of their own that the plan does not use.
+func withReplicasLeftOut(plan []StackPlanEntry, containers []store.StackContainerBackup) []StackPlanEntry {
+	for i, row := range plan {
+		for _, container := range containers {
+			if container.Service == row.Service && container.TargetName != row.TargetName {
+				plan[i].OtherReplicas = append(plan[i].OtherReplicas, StackReplica{
+					TargetName: container.TargetName, BackupID: container.BackupID, CreatedAt: container.CreatedAt,
+				})
+			}
+		}
+	}
+	return plan
+}
+
+// StackOrderNote says whether the order PlanStack shows for the same request
+// may differ from the order the restore will use: StackOrderProvisional when
+// it may, "" when the two are the same.
+func (e *Engine) StackOrderNote(sourceNodeID, project, groupID string) string {
+	all, err := e.Store.StackSelectionRows(sourceNodeID, project, groupID, nil)
+	if err != nil {
+		return ""
+	}
+	return stackOrderNoteFrom(all, project, groupID)
+}
+
+func stackOrderNoteFrom(all []*store.Backup, project, groupID string) string {
+	byService, err := selectStackServicesFrom(all, project, groupID)
+	if err != nil {
+		return ""
+	}
+	if _, readTheArchive := fillDependsOnFromManifests(byService); readTheArchive {
+		return StackOrderProvisional
+	}
+	return ""
 }
 
 // planStackFrom is the pure core of PlanStack, unit-tested with fabricated rows.
@@ -458,6 +583,9 @@ func planStackFrom(all []*store.Backup, project, groupID string) ([]StackPlanEnt
 	if aerr := StackAtomicGroupVerdict(manifestsOf(byService)); aerr != nil {
 		blocked = aerr.Error()
 	}
+	// The same dependency recovery the restore runs, as far as it goes without
+	// an archive (FIX-029).
+	fillDependsOnFromManifests(byService)
 	order := topoOrder(byService)
 	out := make([]StackPlanEntry, 0, len(order))
 	for i, s := range order {
@@ -512,7 +640,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 	}
 
 	// Gather the per-service backups from the SOURCE node (where they're cataloged).
-	all, err := e.Store.ListBackupsForStack(sourceNodeID, project, 10000) // newest first
+	all, err := e.Store.StackSelectionRows(sourceNodeID, project, sopts.GroupID, sopts.BackupIDs) // newest first
 	if err != nil {
 		return err
 	}
@@ -525,6 +653,20 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 	}
 	if len(byService) == 0 {
 		return fmt.Errorf("no backups found for stack %q on the source node", project)
+	}
+	// FIX-011: a caller that approved exact backups gets exactly those. When they
+	// cover only part of the stack the restore is a narrowed one, as if those
+	// services had been named.
+	if len(sopts.BackupIDs) > 0 {
+		approved, aerr := approvedStackServices(all, project, sopts.BackupIDs)
+		if aerr != nil {
+			e.logf(logID, "ERROR", "Stack restore refused: %v", aerr)
+			return aerr
+		}
+		if len(approved) < len(byService) {
+			sopts.Services = serviceNames(approved)
+		}
+		byService = approved
 	}
 	// F213: narrow to the operator's selection BEFORE any guard runs, so every
 	// check below judges what will actually be restored rather than what the
@@ -558,6 +700,14 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 	if kerr := checkStackPrivateKey(byService, sopts.PrivateKey); kerr != nil {
 		e.logf(logID, "ERROR", "Stack restore refused: %v", kerr)
 		return kerr
+	}
+	// FIX-016: the key is held from here to the end of the stack restore, not
+	// only inside each member's own restore. Files-only restores no member, and
+	// the dependency pass and the stack folder are read outside any member: with
+	// a write-only backup those reads had no key, and a compose file that could
+	// not be decrypted was reported as one that was not in the backup.
+	if sopts.PrivateKey != "" {
+		defer e.holdRestoreKey(sopts.PrivateKey)()
 	}
 
 	// DBC-005: and every backup this restore will read, for the same reason. A
@@ -594,6 +744,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 			s.service, s.tierRank, len(s.man.Databases), s.man.Image, s.man.DependsOn)
 	}
 	e.logf(logID, "INFO", "Restore order: %s", strings.Join(names, " → "))
+	e.warnOfReplicasLeftOut(logID, sourceNodeID, project, order, byService)
 
 	// A service that restored fully but failed only its HEALTH GATE doesn't
 	// abort the stack: on a fresh host it frequently becomes healthy once the
@@ -623,7 +774,7 @@ func (e *Engine) RestoreStack(ctx context.Context, sourceNodeID, targetNodeID, p
 		e.logf(logID, "INFO", "[%d/%d] Restoring service %q (%s)…", i+1, len(order), s.service, s.backup.TargetName)
 		memberOpts := stackServiceRestoreOptions(s, targetNodeID, sopts)
 		memberOpts.SnapshotLogID = logID
-		if sopts.ReconstructHost && len(sopts.Services) == 0 && len(sopts.MissingMembers) == 0 {
+		if sopts.ReconstructHost && !sopts.coversPartOfTheProject() {
 			memberOpts.redisVolume = &s.redisVolume
 		}
 		var memberIssues []error
@@ -942,6 +1093,11 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 		if s == nil || s.backup == nil {
 			continue
 		}
+		// A named environment file goes back at its own path, through the input
+		// replay below, and is not the project's .env.
+		if !capturedEnvIsRootEnv(s.man) {
+			continue
+		}
 		if orig := e.stackEnvFromArchive(ctx, s.backup, sopts.Source, logID,
 			sopts.RemapFromIP, sopts.RemapToIP, sopts.RemapFromDomain, sopts.RemapToDomain,
 			sopts.RemapFromPath, sopts.RemapToPath); len(orig) > 0 {
@@ -971,14 +1127,14 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 	// so it is not written at all. The operator's own file describes the whole
 	// project and still is: commafeed came back without one because its database
 	// had no backup.
-	if len(sopts.Services) > 0 || len(sopts.MissingMembers) > 0 {
+	if sopts.coversPartOfTheProject() {
 		narrowed, ok := partialStackFolder(layout)
 		if !ok {
 			e.logf(logID, "INFO", "Not writing %q's compose file — this restore covers only some of its services, the backup holds no original compose file, and one rebuilt from a subset would describe a fraction of the project", project)
 			return nil
 		}
 		layout, generatedEnv, movedSecrets = narrowed, nil, 0
-		e.logf(logID, "INFO", "This restore covers only some of %q's services, so only your own compose file and .env are written — they describe the whole project", project)
+		e.logf(logID, "INFO", "This restore covers only some of %q's services, so only your own compose file and .env are put back, and only where they are missing: a file that is already in the folder is left as it is, because it also describes the services this restore does not touch", project)
 	}
 	envFile := layout.planEnv(originalEnv, generatedEnv)
 	var replayMember *stackService
@@ -1006,7 +1162,7 @@ func (e *Engine) reconstructStackCompose(ctx context.Context, targetNodeID, proj
 	// cost a read of each member's container or archive.
 	stackOwner := e.stackFolderOwner(ctx, cli, targetNodeID, order, sopts, logID)
 	e.logf(logID, "INFO", "Writing the compose file for %q at %s", project, stackDir)
-	res, rerr := dockercli.ReconstructStackDirWithEnv(ctx, cli, stackDir, composeFile, layout.Primary, envFile, stackOwner, hostWritePolicy(sopts.FilesOnly), layout.Beside...)
+	res, rerr := dockercli.ReconstructStackDirWithEnv(ctx, cli, stackDir, composeFile, layout.Primary, envFile, stackOwner, hostWritePolicy(sopts.keepsExistingProjectFiles()), layout.Beside...)
 	if rerr != nil {
 		e.logf(logID, "WARN", "Host stack reconstruction skipped: %v", rerr)
 		return fmt.Errorf("the stack folder %s was not written: %w", stackDir, rerr)
@@ -1256,17 +1412,18 @@ func (e *Engine) fillDependsOnFromCompose(ctx context.Context, svcs map[string]*
 	if len(svcs) < 2 {
 		return
 	}
+	filled, readTheArchive := fillDependsOnFromManifests(svcs)
+	if len(filled) > 0 {
+		e.logf(logID, "INFO", "depends_on for %s taken from the stack's own compose file, as recorded with the backup — its containers carried no depends_on label", strings.Join(filled, ", "))
+	}
+	if !readTheArchive {
+		return
+	}
 	var donor *stackService
 	for _, s := range svcs {
-		if len(s.man.DependsOn) > 0 {
-			return
-		}
 		if s.man.HasOriginalCompose && (donor == nil || s.backup.SizeBytes < donor.backup.SizeBytes) {
 			donor = s
 		}
-	}
-	if donor == nil {
-		return
 	}
 	merged := map[string][]string{}
 	for _, body := range e.originalComposeFromArchive(ctx, donor.backup, source) {
@@ -1277,6 +1434,68 @@ func (e *Engine) fillDependsOnFromCompose(ctx context.Context, svcs map[string]*
 	if filled := fillMissingDependsOn(svcs, merged); len(filled) > 0 {
 		e.logf(logID, "INFO", "depends_on for %s taken from the stack's own compose file — its containers carried no depends_on label", strings.Join(filled, ", "))
 	}
+}
+
+// fillDependsOnFromManifests is the part of dependency recovery that needs no
+// archive, shared by the restore and by the preview of it (FIX-029): when no
+// member carries a depends_on label, each takes what the compose file declared,
+// as a manifest recorded it at capture.
+//
+// readTheArchive says the manifests could not settle it and an archive could:
+// no label anywhere, nothing recorded, and a member that holds the compose
+// file. The restore then reads that file; the preview cannot, and says its
+// order is provisional.
+func fillDependsOnFromManifests(svcs map[string]*stackService) (filled []string, readTheArchive bool) {
+	if len(svcs) < 2 {
+		return nil, false
+	}
+	declared := map[string][]string{}
+	holdsCompose := false
+	for _, s := range svcs {
+		if len(s.man.DependsOn) > 0 {
+			return nil, false
+		}
+		holdsCompose = holdsCompose || s.man.HasOriginalCompose
+		for service, deps := range s.man.ComposeDependsOn {
+			if len(declared[service]) == 0 {
+				declared[service] = deps
+			}
+		}
+	}
+	if len(declared) == 0 {
+		return nil, holdsCompose
+	}
+	return fillMissingDependsOn(svcs, declared), false
+}
+
+// StackOrderProvisional is the note a preview carries when the order it shows
+// may not be the order the restore uses, or "" when it is.
+const StackOrderProvisional = "This order is provisional. The services carry no dependency labels and these backups were made before the stack's compose-file dependencies were recorded with them, so the restore reads that file from the archive and may put a service's dependency first. The log names the final order before anything is changed."
+
+// composeDependenciesIn reads what the captured compose files under a work
+// folder declare. Nil when there is none, or none declares a dependency.
+func composeDependenciesIn(work string) map[string][]string {
+	files, err := os.ReadDir(filepath.Join(work, filepath.FromSlash(originalComposeArchivePrefix)))
+	if err != nil {
+		return nil
+	}
+	declared := map[string][]string{}
+	for _, file := range files {
+		if file.IsDir() || file.Name() == stackEnvArchiveName {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(work, filepath.FromSlash(originalComposeArchivePrefix), file.Name()))
+		if err != nil {
+			continue
+		}
+		for service, deps := range dependsOnDeclaredIn(body) {
+			declared[service] = append(declared[service], deps...)
+		}
+	}
+	if len(declared) == 0 {
+		return nil
+	}
+	return declared
 }
 
 // dependsOnDeclaredIn reads each service's depends_on from a compose file, in

@@ -4,7 +4,13 @@
 // lives on each node; this adds no schema.
 import { Node } from "../api";
 
-export const ALL_CLUSTERS = "all";
+// Which cluster a page is narrowed to. All clusters is a state of its own and
+// not a name: a cluster may be called "all", and with a name standing for
+// "every cluster" choosing that one showed the whole fleet.
+export type ClusterSelection = string | null;
+export const ALL_CLUSTERS: ClusterSelection = null;
+const ALL_CLUSTERS_CHIP = "all-clusters";
+const CLUSTER_CHIP_PREFIX = "cluster:";
 
 export interface ClusterCount {
   name: string;
@@ -26,6 +32,20 @@ export function clusterCounts(nodes: Node[]): ClusterCount[] {
 
 export function nodeCluster(n: Node): string {
   return n.cluster || "default";
+}
+
+// selectedCluster is the choice as it stands against the fleet shown now. A
+// cluster that was chosen and has since lost its last server, or been renamed,
+// is no longer a choice: the page goes back to all clusters, where it used to
+// keep filtering for a name nothing has and show an empty list with no filter.
+export function selectedCluster(chosen: ClusterSelection, nodes: Node[]): ClusterSelection {
+  if (chosen === ALL_CLUSTERS) return ALL_CLUSTERS;
+  return nodes.some((n) => nodeCluster(n) === chosen) ? chosen : ALL_CLUSTERS;
+}
+
+export function inSelectedCluster(nodes: Node[], selected: ClusterSelection): Node[] {
+  if (selected === ALL_CLUSTERS) return nodes;
+  return nodes.filter((n) => nodeCluster(n) === selected);
 }
 
 // Identity colours for clusters (F104).
@@ -64,8 +84,8 @@ export function clusterAccent(name: string, explicit?: string): string {
 
 export default function ClusterBar({ nodes, selected, onSelect, colors }: {
   nodes: Node[];
-  selected: string;
-  onSelect: (cluster: string) => void;
+  selected: ClusterSelection;
+  onSelect: (cluster: ClusterSelection) => void;
   colors?: Record<string, string>; // cluster name -> colour set in Settings (F104)
 }) {
   const clusters = clusterCounts(nodes);
@@ -73,12 +93,12 @@ export default function ClusterBar({ nodes, selected, onSelect, colors }: {
 
   // The cluster's colour rides as a thin rule UNDER its name inside the chip —
   // no dot, no swatch. "All" carries no colour because it isn't one cluster.
-  const chip = (key: string, label: string, count: number, tinted?: boolean) => {
-    const active = selected === key;
+  const chip = (choice: ClusterSelection, label: string, count: number, tinted?: boolean) => {
+    const active = selected === choice;
     return (
       <button
-        key={key}
-        onClick={() => onSelect(key)}
+        key={choice === ALL_CLUSTERS ? ALL_CLUSTERS_CHIP : CLUSTER_CHIP_PREFIX + choice}
+        onClick={() => onSelect(choice)}
         aria-pressed={active}
         className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
           active ? "border-primary bg-primary/15 text-primary" : "border-outline-variant text-on-surface-variant hover:text-on-surface"

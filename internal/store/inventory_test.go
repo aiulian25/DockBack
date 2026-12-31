@@ -38,15 +38,3 @@ func TestNodeInventoryUpsertAndError(t *testing.T) {
 		t.Fatalf("upsert did not replace: %+v", rows[0])
 	}
 }
-
-func TestNodeInventoryDelete(t *testing.T) {
-	st := tStore(t)
-	_ = st.SaveNodeInventory("n1", []byte("{}"), true, "", 1)
-	if err := st.DeleteNodeInventory("n1"); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	rows, _ := st.ListNodeInventories()
-	if len(rows) != 0 {
-		t.Fatalf("rows = %d, want 0 after delete", len(rows))
-	}
-}

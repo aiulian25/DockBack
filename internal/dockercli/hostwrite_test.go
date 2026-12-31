@@ -179,3 +179,35 @@ func TestHostFileStagingIsPrivateAndDistinct(t *testing.T) {
 		t.Errorf("staging name %q must still be a safe host component", "vapid_private_key"+hostFileTempSuffix)
 	}
 }
+
+// Which file a reconstruction goes to, and whether a plain `docker compose` in
+// that folder would read another one.
+func TestComposeWriteTarget(t *testing.T) {
+	cases := []struct {
+		name           string
+		recorded       string
+		present        []string
+		wantTarget     string
+		wantPlainReads string
+	}{
+		{"empty folder, standard name", "docker-compose.yml", nil, "docker-compose.yml", ""},
+		{"empty folder, own name", "deploy.yml", nil, "deploy.yml", ""},
+		{"recorded standard name is there", "docker-compose.yml", []string{"docker-compose.yml"}, "docker-compose.yml", ""},
+		{"recorded own name is there", "deploy.yml", []string{"deploy.yml"}, "deploy.yml", ""},
+		{"own name not there, a standard one is", "deploy.yml", []string{"compose.yaml"}, "compose.yaml", ""},
+		{"another standard name only", "docker-compose.yml", []string{"compose.yaml"}, "compose.yaml", ""},
+		{"two standard names, the recorded one is read second", "docker-compose.yml", []string{"docker-compose.yml", "compose.yaml"}, "docker-compose.yml", "compose.yaml"},
+		{"two standard names, the recorded one is read first", "compose.yaml", []string{"docker-compose.yml", "compose.yaml"}, "compose.yaml", ""},
+		{"own name beside a standard one", "deploy.yml", []string{"deploy.yml", "docker-compose.yml"}, "deploy.yml", "docker-compose.yml"},
+	}
+	for _, c := range cases {
+		present := map[string]bool{}
+		for _, name := range c.present {
+			present[name] = true
+		}
+		target, plainReads := composeWriteTarget(c.recorded, present)
+		if target != c.wantTarget || plainReads != c.wantPlainReads {
+			t.Errorf("%s: target %q, plain compose reads %q; want %q and %q", c.name, target, plainReads, c.wantTarget, c.wantPlainReads)
+		}
+	}
+}

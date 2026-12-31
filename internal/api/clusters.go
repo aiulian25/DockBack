@@ -277,6 +277,17 @@ func (s *Server) handleGetClusterPolicy(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// warnOfClusterPolicyConflicts says at start which clusters hold a second policy
+// under another spelling of their name (FIX-062). The cluster's own policy is
+// the one applied; the other waits for the operator to save the policy they want.
+func (s *Server) warnOfClusterPolicyConflicts() {
+	for cluster, scopes := range s.store.ClusterPolicyConflicts() {
+		s.logSink("clusters", "WARN", fmt.Sprintf(
+			"Cluster %q has a second, different policy saved under another spelling of its name (%s). It is not applied. Open the cluster in Settings and save its policy to settle which one you want.",
+			cluster, strings.Join(scopes, ", ")))
+	}
+}
+
 // handleSetClusterPolicy saves (or clears) a cluster's policy override. Clearing
 // every flag deletes the row, so "inherit everything" leaves no trace — the same
 // contract SetPolicyOverride already gives node and container scopes.
@@ -301,6 +312,11 @@ func (s *Server) handleSetClusterPolicy(w http.ResponseWriter, r *http.Request) 
 	if err := s.store.SetPolicyOverride(store.ClusterScope(c.Name), ov); err != nil {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// FIX-062: the operator has now said what this cluster's policy is, which
+	// settles any policy left under another spelling of its name.
+	if err := s.store.SettleClusterPolicyConflict(c.Name); err != nil {
+		s.logSink("clusters", "WARN", "The policy of cluster "+c.Name+" was saved, but the older policy under another spelling of its name could not be cleared: "+err.Error())
 	}
 	_ = s.store.Audit(userFrom(r), "cluster.policy.update", c.Name,
 		fmt.Sprintf("dests=%v retention=%v", ov.OverrideDestinations, ov.OverrideRetention))

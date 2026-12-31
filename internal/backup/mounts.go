@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"dockback/internal/dockercli"
+	"dockback/internal/storage"
 )
 
 // freeBytesAt reports free space (bytes available to non-root) at a filesystem
@@ -266,9 +267,23 @@ func (e *Engine) loadMountSelection(nodeID, name string) (sel []string, offered 
 
 // saveMountSelection records the choice together with what was on offer when it
 // was made. offered may be nil only where the caller genuinely cannot know it.
-func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) {
-	b, _ := json.Marshal(storedMountSelection{Selected: sel, Offered: offered})
-	_ = e.Store.SetSetting(mountSelKey(nodeID, name), string(b))
+// A choice that was not written is an error: the next run would use the old one.
+func (e *Engine) saveMountSelection(nodeID, name string, sel, offered []string) error {
+	b, err := json.Marshal(storedMountSelection{Selected: sel, Offered: offered})
+	if err != nil {
+		return err
+	}
+	return e.Store.SetSetting(mountSelKey(nodeID, name), string(b))
+}
+
+// rememberMountSelection is saveMountSelection for a backup that is already under
+// way. The run captures by the selection it holds in memory either way, so a
+// failed write does not fail the backup; it is said in the run's log, because
+// the next run will not find this choice.
+func (e *Engine) rememberMountSelection(logID, nodeID, name string, sel, offered []string) {
+	if err := e.saveMountSelection(nodeID, name, sel, offered); err != nil {
+		e.logf(logID, "WARN", "This run's mount selection for %s could not be saved for the next run (%v). This backup is not affected; the next one will use the selection saved before, or the default", name, err)
+	}
 }
 
 // candidateMountDests returns the backup-eligible destinations from a container's
@@ -306,7 +321,7 @@ func CandidateMountDests(mounts []dockercli.Mount) []string { return candidateMo
 // listed paths are left out of the capture. mounts is the container's inventory
 // mounts. A selection of exactly the candidates that aren't excluded is stored, so
 // the excluded ones are omitted regardless of the size-based default.
-func (e *Engine) SetLabelMountExclusion(nodeID, name string, mounts []dockercli.Mount, exclude []string) {
+func (e *Engine) SetLabelMountExclusion(nodeID, name string, mounts []dockercli.Mount, exclude []string) error {
 	ex := setOf(exclude)
 	offered := candidateMountDests(mounts)
 	sel := []string{}
@@ -315,13 +330,13 @@ func (e *Engine) SetLabelMountExclusion(nodeID, name string, mounts []dockercli.
 			sel = append(sel, d)
 		}
 	}
-	e.saveMountSelection(nodeID, name, sel, offered)
+	return e.saveMountSelection(nodeID, name, sel, offered)
 }
 
 // ClearMountSelection removes a container's remembered mount selection, reverting to
 // the size-based default — used when dockback.* labels are removed (F19).
-func (e *Engine) ClearMountSelection(nodeID, name string) {
-	_ = e.Store.DeleteSetting(mountSelKey(nodeID, name))
+func (e *Engine) ClearMountSelection(nodeID, name string) error {
+	return e.Store.DeleteSetting(mountSelKey(nodeID, name))
 }
 
 // SetMountSelection stores a container's mount selection WITHOUT running a
@@ -338,11 +353,9 @@ func (e *Engine) ClearMountSelection(nodeID, name string) {
 // instead, reverting to the size-based default.
 func (e *Engine) SetMountSelection(nodeID, name string, sel, offered []string) error {
 	if sel == nil {
-		e.ClearMountSelection(nodeID, name)
-		return nil
+		return e.ClearMountSelection(nodeID, name)
 	}
-	e.saveMountSelection(nodeID, name, sel, offered)
-	return nil
+	return e.saveMountSelection(nodeID, name, sel, offered)
 }
 
 // CandidateMountDestsOf inspects a container and returns the destinations that
@@ -428,17 +441,18 @@ func (e *Engine) ListMounts(ctx context.Context, cli *client.Client, nodeID, con
 	// puts it, not at the engine image's default — so the picker has to name the
 	// declared path, or the operator sees a large "postgres" folder with no
 	// explanation of why it isn't ticked.
+	dumped := dumpOfEngine(dir)
 	if eng == "" {
 		if p := ProfileFor(insp.Config.Image); p != nil && p.EmbeddedDump != nil {
-			eng, dir = p.EmbeddedDump.Engine, p.EmbeddedDump.DataDir
+			eng, dumped = p.EmbeddedDump.Engine, dumpInsideApplication(p.EmbeddedDump.DataDir)
 		}
 	}
-	if eng != "" && dir != "" {
+	if eng != "" && dumped.dir != "" {
 		destinations := make([]string, 0, len(cands))
 		for _, candidate := range cands {
 			destinations = append(destinations, candidate.Destination)
 		}
-		dumpedMounts := setOf(mountsHolding(dir, destinations))
+		dumpedMounts := setOf(dumped.mountsReplaced(destinations))
 		for i := range cands {
 			if dumpedMounts[cands[i].Destination] && !selSet[cands[i].Destination] {
 				cands[i].Selected = false
@@ -652,11 +666,50 @@ func mountsHolding(dataDir string, destinations []string) []string {
 	return holders
 }
 
+// dumpedData is a database data directory that a consistent dump stands for,
+// and whose raw files are therefore left out. What is left out depends on whose
+// mount it sits in (FIX-093), and the picker, a single capture and a group
+// snapshot all ask it here.
+type dumpedData struct {
+	dir string
+	// insideApplication says the server is bundled in an application's image and
+	// keeps its data in a folder of the APPLICATION's volume (Guacamole:
+	// /config/postgres beside /config/settings.xml). A mount above that folder
+	// is the application's: the dump does not stand for it, and it stays.
+	insideApplication bool
+}
+
+// dumpOfEngine is the data directory of a database engine's own image. Its
+// mounts are the engine's, and the dump stands for all of them.
+func dumpOfEngine(dataDir string) dumpedData { return dumpedData{dir: dataDir} }
+
+// dumpInsideApplication is the data directory of a server bundled in an
+// application image.
+func dumpInsideApplication(dataDir string) dumpedData {
+	return dumpedData{dir: dataDir, insideApplication: true}
+}
+
+// mountsReplaced is every mount the dump stands for, so that none of it is also
+// copied as files. For an engine's own image that is each mount the data lies
+// in. For a server inside an application it is only a mount AT the data
+// directory: a parent mount holds the application's other files, which no dump
+// contains, and only the data directory inside it is left out of the archive
+// (Options.embeddedDataDir). It used to be dropped whole, settings and all.
+func (d dumpedData) mountsReplaced(destinations []string) []string {
+	if !d.insideApplication {
+		return mountsHolding(d.dir, destinations)
+	}
+	if slices.Contains(destinations, d.dir) {
+		return []string{d.dir}
+	}
+	return nil
+}
+
 // selectMounts decides which mount destinations a backup run captures and the
 // VolumeRefs to record, honoring an explicit selection, then a remembered one,
 // then the size-based default. The chosen set is persisted so future (including
 // scheduled) runs don't re-measure.
-// dumpedDataDir, when non-empty, is the DB engine's data directory that was just
+// dumped, when its directory is set, is the database data directory that was just
 // captured via a CONSISTENT dump — so its raw files are excluded from the volume
 // capture unless the user explicitly asked to include them.
 // recordMountedVolumes records the IDENTITY of every named volume this container
@@ -881,7 +934,7 @@ func (e *Engine) logPartialSkips(id string, skipped []SkippedMount) {
 	e.logf(id, "WARN", "%d mount(s) NOT captured in this backup — see the backup's details; this backup is PARTIAL", uncovered)
 }
 
-func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp types.ContainerJSON, opts Options, id, dumpedDataDir string) ([]string, []VolumeRef, []SkippedMount) {
+func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp types.ContainerJSON, opts Options, id string, dumped dumpedData) ([]string, []VolumeRef, []SkippedMount) {
 	name := strings.TrimPrefix(insp.Name, "/")
 	cands := candidateMounts(insp.Mounts)
 	e.sayWhatTheSelectionNoLongerHolds(id, opts, name, insp.Mounts)
@@ -896,7 +949,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 	}
 	// What is left out for the dump is every MOUNT the data lives in, which on
 	// PostgreSQL 18 is a folder above the data directory, not the directory itself.
-	dumpedMounts := setOf(mountsHolding(dumpedDataDir, offeredNow))
+	dumpedMounts := setOf(dumped.mountsReplaced(offeredNow))
 
 	var chosen map[string]bool
 	switch {
@@ -905,7 +958,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 		// A stack run's shared-bind dedup (F83) computes a one-run selection —
 		// never let it overwrite what the user actually chose.
 		if !opts.SelectionEphemeral {
-			e.saveMountSelection(opts.NodeID, name, opts.IncludeMounts, offeredNow)
+			e.rememberMountSelection(id, opts.NodeID, name, opts.IncludeMounts, offeredNow)
 		}
 	default:
 		if sel, offered, ok := e.loadMountSelection(opts.NodeID, name); ok {
@@ -923,7 +976,7 @@ func (e *Engine) selectMounts(ctx context.Context, cli *client.Client, insp type
 			for d := range chosen {
 				keep = append(keep, d)
 			}
-			e.saveMountSelection(opts.NodeID, name, keep, offeredNow)
+			e.rememberMountSelection(id, opts.NodeID, name, keep, offeredNow)
 		}
 	}
 
@@ -1212,7 +1265,7 @@ func estimateCompressed(uncompressed int64, preset string, learned float64) int6
 // unreadable (permission denied under them) — in addition to the WARN it logs —
 // so the caller records them as PARTIAL skipped mounts (F3) rather than dropping
 // those files silently.
-func (e *Engine) guardFreeSpace(ctx context.Context, cli *client.Client, nodeID, name, containerID string, dests, binds []string, id, compression string) (unreadableBinds []string, uncompressedBytes int64, err error) {
+func (e *Engine) guardFreeSpace(ctx context.Context, cli *client.Client, nodeID, name, containerID string, dests, binds []string, id, compression string, claims *spaceClaims) (unreadableBinds []string, uncompressedBytes int64, err error) {
 	if len(dests) == 0 {
 		return nil, 0, nil
 	}
@@ -1242,41 +1295,83 @@ func (e *Engine) guardFreeSpace(ctx context.Context, cli *client.Client, nodeID,
 		return unreadableBinds, 0, nil // unknown — don't block, nothing to learn from
 	}
 
-	// 1) Disk-backed work dir must hold the raw volume tar that is spooled there
-	//    before the streaming compress+encrypt step. The default work
-	//    dir shares the backups volume, so the compressed archive is written
-	//    alongside the spool — budget the uncompressed selection plus ~20% headroom.
-	if wf, werr := freeBytesAt(e.WorkDir); werr == nil && wf > 0 {
-		need := uint64(total) + uint64(total)/5
-		if need > wf {
-			return unreadableBinds, total, fmt.Errorf("not enough scratch space to spool the backup in %s: need ~%s, only %s free — set DOCKBACK_WORK_DIR to a larger disk or deselect large paths",
-				e.WorkDir, humanBytes(int64(need)), humanBytes(int64(wf)))
-		}
-		e.logf(id, "INFO", "Work dir %s: %s free for ~%s of volume data", e.WorkDir, humanBytes(int64(wf)), humanBytes(total))
-	}
-
-	// 2) The destination must hold the (compressed) archive. Estimate the
-	//    compressed size from the selection and require it to fit within 95% of free
-	//    space. Prefer this container's LEARNED ratio from prior backups (F17) over
-	//    the fixed preset constant — so a highly-compressible container isn't
-	//    over-refused and incompressible data isn't under-budgeted into a mid-write
-	//    overflow. A rare under-estimate still fails gracefully when the Put overflows.
-	free, ferr := e.Storage.FreeBytes(ctx)
-	if ferr != nil || free == 0 {
-		return unreadableBinds, total, nil // unknown free space — don't block (still learnable)
-	}
+	// The spool goes to the work folder and the archive to the backup target
+	// while the spool is still there. Where the two are one disk, and for the
+	// members of one stack snapshot, the room is judged together (CAP-J). The
+	// archive size prefers this container's LEARNED ratio from prior backups
+	// (F17) over the fixed preset constant; it is an estimate either way, and a
+	// rare under-estimate still fails gracefully when the Put overflows.
 	learned := e.learnedRatio(nodeID, name)
-	est := estimateCompressed(total, compression, learned)
-	if uint64(est) > free/100*95 {
-		return unreadableBinds, total, fmt.Errorf("estimated compressed backup ~%s won't fit in %s free at the backup target (from ~%s of volume data) — free space or deselect large paths",
-			humanBytes(est), humanBytes(int64(free)), humanBytes(total))
+	plan := spacePlan{
+		selection: total, archive: estimateCompressed(total, compression, learned),
+		work: e.workDirSpace(), target: e.targetSpace(ctx), shared: e.workDirSharesTheTarget(), workDir: e.WorkDir,
 	}
-	if learned > 0 {
-		e.logf(id, "INFO", "Estimated compressed size ~%s (from ~%s of volume data, learned ratio %.2f); %s free at target", humanBytes(est), humanBytes(total), learned, humanBytes(int64(free)))
-	} else {
-		e.logf(id, "INFO", "Estimated compressed size ~%s (from ~%s of volume data); %s free at target", humanBytes(est), humanBytes(total), humanBytes(int64(free)))
+	if claims != nil {
+		plan.claimed = *claims
 	}
+	if refusal := plan.refusal(); refusal != nil {
+		return unreadableBinds, total, refusal
+	}
+	claims.claim(plan)
+	e.logSpacePlan(id, plan, learned)
 	return unreadableBinds, total, nil
+}
+
+// workDirSpace is the free space of the work folder. A stat that fails is
+// unknown; one that succeeds and finds nothing free is zero.
+func (e *Engine) workDirSpace() spaceReading {
+	free, err := freeBytesAt(e.WorkDir)
+	if err != nil {
+		return spaceReading{}
+	}
+	return measuredSpace(free)
+}
+
+// targetSpace is the free space of the backup target. A target that is a local
+// folder reports a real figure, zero included. Any other kind answers zero when
+// it does not know, so there a zero is taken as unknown.
+func (e *Engine) targetSpace(ctx context.Context) spaceReading {
+	free, err := e.Storage.FreeBytes(ctx)
+	if err != nil {
+		return spaceReading{}
+	}
+	_, isLocalFolder := e.Storage.(storage.FolderBacked)
+	if free == 0 && !isLocalFolder {
+		return spaceReading{}
+	}
+	return measuredSpace(free)
+}
+
+// workDirSharesTheTarget reports whether the work folder is known to be on the
+// same filesystem as the backup target. Unknown counts as not shared: each is
+// then checked on its own, as before.
+func (e *Engine) workDirSharesTheTarget() bool {
+	folder, isLocalFolder := e.Storage.(storage.FolderBacked)
+	if !isLocalFolder {
+		return false
+	}
+	same, known := folder.OnSameFilesystem(e.WorkDir)
+	return known && same
+}
+
+func (e *Engine) logSpacePlan(id string, plan spacePlan, learned float64) {
+	basis := ""
+	if learned > 0 {
+		basis = fmt.Sprintf(", learned ratio %.2f", learned)
+	}
+	if plan.shared {
+		free, _ := plan.sharedFree()
+		e.logf(id, "INFO", "Work folder and backups share one disk with %s free: ~%s to spool the data plus an estimated ~%s for the archive (from ~%s of volume data%s). An estimate, not a guarantee",
+			humanBytes(int64(free)), humanBytes(int64(plan.spools())), humanBytes(int64(plan.archives())), humanBytes(plan.selection), basis)
+		return
+	}
+	if plan.work.known {
+		e.logf(id, "INFO", "Work dir %s: %s free for ~%s of volume data", plan.workDir, humanBytes(int64(plan.work.free)), humanBytes(plan.selection))
+	}
+	if plan.target.known {
+		e.logf(id, "INFO", "Estimated compressed size ~%s (from ~%s of volume data%s); %s free at target. An estimate, not a guarantee",
+			humanBytes(plan.archive), humanBytes(plan.selection), basis, humanBytes(int64(plan.target.free)))
+	}
 }
 
 // unreadableReason is the manifest text for a selected bind mount whose files the

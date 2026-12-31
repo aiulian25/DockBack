@@ -168,9 +168,15 @@ func overdueStandby(list []*store.Standby, now int64) []*store.Standby {
 	return due
 }
 
-// standbyTick rehearses the single most-overdue standby (bounded one per cycle so
-// a fleet is swept gradually without a load spike). It rides the restore lock on
-// the clone key so it never overlaps real work, and reschedules (skips) when busy.
+// standbyCandidatesPerTick bounds how many overdue standbys one cycle looks at
+// in search of one it can rehearse. Each look is one catalog query and one lock
+// attempt, so the bound is on cost, not on fairness: the next cycle starts from
+// the same order and gets as far again.
+const standbyCandidatesPerTick = 200
+
+// standbyTick rehearses one overdue standby per cycle (so a fleet is swept
+// gradually without a load spike): the most overdue one that can be rehearsed
+// now. It rides the restore lock on the clone key so it never overlaps real work.
 func (s *Server) standbyTick() {
 	list, err := s.store.ListStandby()
 	if err != nil || len(list) == 0 {
@@ -182,13 +188,35 @@ func (s *Server) standbyTick() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
-	s.runStandbyRehearsal(ctx, due[0])
+	rehearseFirstEligible(ctx, due, s.runStandbyRehearsal)
+}
+
+// rehearseFirstEligible goes down the overdue standbys, most overdue first, and
+// stops at the first one that was actually rehearsed (FIX-037). The cycle used
+// to try only the first: a standby with no verified backup yet, or whose clone
+// was busy, stayed first for ever and no other was rehearsed behind it. One
+// that cannot be rehearsed is passed over unchanged, with no result invented
+// for it, and is looked at again next cycle.
+func rehearseFirstEligible(ctx context.Context, due []*store.Standby, rehearse func(context.Context, *store.Standby) bool) *store.Standby {
+	for _, candidate := range due[:min(len(due), standbyCandidatesPerTick)] {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if rehearse(ctx, candidate) {
+			return candidate
+		}
+	}
+	return nil
 }
 
 // runStandbyRehearsal performs one rehearsal: pick the newest verified backup,
 // take the clone's restore lock, rehearse on the standby node, record the result,
 // and alert on failure. Guarded against panics like every background task.
-func (s *Server) runStandbyRehearsal(ctx context.Context, sb *store.Standby) {
+//
+// It reports whether a rehearsal was run. False means this standby could not be
+// rehearsed now (nothing verified to rehearse, or its clone is busy) and
+// nothing was recorded for it.
+func (s *Server) runStandbyRehearsal(ctx context.Context, sb *store.Standby) (rehearsed bool) {
 	label := sb.NodeID + "/" + sb.Target
 	defer guardPanic("standby", label, func() {
 		s.logSink("standby", "ERR", "Standby rehearsal failed: internal error (panic)")
@@ -199,7 +227,7 @@ func (s *Server) runStandbyRehearsal(ctx context.Context, sb *store.Standby) {
 		// Nothing proven to restore yet — don't record a (misleading) failure; leave it
 		// "not yet rehearsed" so it runs as soon as a backup verifies. No alert.
 		log.Printf("standby: %s has no verified backup to rehearse yet — skipping", label)
-		return
+		return false
 	}
 	// Ride the restore lock on the CLONE key (the throwaway clone name on the
 	// standby node), exactly like clone restores, so a rehearsal never collides
@@ -207,41 +235,48 @@ func (s *Server) runStandbyRehearsal(ctx context.Context, sb *store.Standby) {
 	cloneKey := stackKey(sb.StandbyNode, "", backup.StandbyCloneName(sb.Target))
 	if !s.locks.acquireRestore(cloneKey) {
 		log.Printf("standby: %s busy — skipping this cycle", label)
-		return
+		return false
 	}
 	defer s.releaseRestoreAndDispatch(cloneKey)
 
 	ok, bootMs, detail := s.engine.RehearseStandby(ctx, b, sb.StandbyNode)
-	if err := s.store.RecordStandbyResult(sb.NodeID, sb.Target, ok, bootMs, detail, time.Now().Unix()); err != nil {
+	recorded, err := s.store.RecordStandbyResult(sb, ok, bootMs, detail, time.Now().Unix())
+	if err != nil {
 		log.Printf("standby: could not record result for %s: %v", label, err)
+	}
+	if err == nil && !recorded {
+		// The fallback node was changed, or the standby removed, while this ran.
+		// The result is about a pairing that is no longer set: not recorded, and
+		// no alert about a node the operator has already moved away from.
+		log.Printf("standby: %s was changed while its rehearsal on %s ran — the result (ok=%v) is not recorded", label, s.nodeNameOr(sb.StandbyNode), ok)
+		return true
 	}
 	targetName := s.nodeNameOr(sb.StandbyNode)
 	if ok {
 		log.Printf("standby OK: %s proven on %s (booted in %dms)", label, targetName, bootMs)
-		return
+		return true
 	}
 	log.Printf("standby FAILED: %s on %s — %s", label, targetName, detail)
 	s.notify(notify.KindScrubFailed, "Standby rehearsal FAILED: "+sb.Target,
 		fmt.Sprintf("A standby rehearsal of %s onto node %s did not come up — do NOT assume this container can fail over there. %s", sb.Target, targetName, detail))
+	return true
 }
 
 // newestVerifiedBackup returns the most recent VERIFIED backup of a container on a
 // node (the effective recovery point a rehearsal restores), or nil if none.
+//
+// FIX-022: asked of the catalog directly. It used to be looked for among the
+// node's newest 500 rows, so a container that backs up rarely beside a busy one
+// read as having no verified backup and was never rehearsed.
 func (s *Server) newestVerifiedBackup(nodeID, name string) *store.Backup {
-	// Slim projection (perf Fix 7): selection reads target/status/verified/
-	// created; RehearseStandby reads only ID + TargetName from the row (the
-	// restore itself re-fetches by BackupID inside the engine).
-	all, _ := s.store.ListBackupSummaries(nodeID, 500)
-	var best *store.Backup
-	for _, b := range all {
-		if b.TargetName != name || b.Status != "success" || b.Verified != "verified" {
-			continue
+	newest, err := s.store.NewestVerifiedBackup(nodeID, name)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("standby: could not look up the newest verified backup of %s/%s: %v", nodeID, name, err)
 		}
-		if best == nil || b.CreatedAt > best.CreatedAt {
-			best = b
-		}
+		return nil
 	}
-	return best
+	return newest
 }
 
 // nodeNameOr returns a node's display name, falling back to its id.

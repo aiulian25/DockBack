@@ -216,7 +216,12 @@ func (s *Server) handleSharedRunbook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.auditFirstShareView(id, s.clientIP(r))
-	renderSharedRunbook(w, redactRunbook(s.buildRunbook()), exp)
+	runbook, err := s.buildRunbook()
+	if err != nil {
+		http.Error(w, "the runbook could not be generated", http.StatusInternalServerError)
+		return
+	}
+	renderSharedRunbook(w, redactRunbook(runbook), exp)
 }
 
 // auditFirstShareView records the FIRST view of a link once (dedup via the Viewed

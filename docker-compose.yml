@@ -67,6 +67,10 @@ services:
     image: ${DOCKBACK_IMAGE:-ghcr.io/aiulian25/dockback:v2.40.0@sha256:c068fc540ee4ce110cf55ae9875236b3a772045ba5367caea735137f57b59d52}
     container_name: DockBack
     restart: always
+    # DockBack lets go of every container it paused or stopped for a backup
+    # before it exits, and gives itself up to 45 seconds for that. Docker's
+    # default is to kill it after 10; this gives it the time it asks for.
+    stop_grace_period: 60s
     depends_on:
       socket-proxy:
         condition: service_started
@@ -85,6 +89,13 @@ services:
       # The https address you open DockBack at, e.g. https://dockback.example.org.
       # Passkeys are bound to its name; without it (or at an IP address) they are off.
       DOCKBACK_PUBLIC_URL: ${DOCKBACK_PUBLIC_URL:-}
+      # Optional direct HTTPS with no reverse proxy in front (guide: Security ->
+      # HTTPS / TLS). Leave all three unset behind a proxy. Self-signed needs
+      # nothing else. Your own certificate also needs the files mounted read-only,
+      # for example under volumes:  - ./certs:/app/certs:ro
+      DOCKBACK_TLS_SELF_SIGNED: ${DOCKBACK_TLS_SELF_SIGNED:-false}
+      DOCKBACK_TLS_CERT: ${DOCKBACK_TLS_CERT:-}
+      DOCKBACK_TLS_KEY: ${DOCKBACK_TLS_KEY:-}
       # Sign-in policy. Boot defaults; Settings -> Security -> Sign-in policy can
       # view/edit all three live (an in-app value overrides these). Session
       # lifetime is the absolute cap; idle is the inactivity timeout. The minimum

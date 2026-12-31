@@ -166,6 +166,11 @@ type HostReconstructResult struct {
 	// Kept are the files a KeepExisting write found already there and left
 	// exactly as they were.
 	Kept []string
+	// PlainComposeReads is the compose file a `docker compose` with no -f reads
+	// in this folder when that is not Path: the folder holds more than one
+	// compose file, and the one this stack runs from is not the one Compose picks
+	// by default. Empty when there is no such ambiguity.
+	PlainComposeReads string
 	// Failed names each file that could not be written, with the reason.
 	Failed []string
 }
@@ -300,10 +305,9 @@ func WriteHostFile(ctx context.Context, c *client.Client, hostPath string, conte
 	}
 	// Bind the PARENT read-write and nothing else. Docker creates it (mkdir -p)
 	// when it is missing, which on a fresh host it usually is.
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "180"}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{parent + ":" + hostReconstructMount}}),
-		nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: []string{parent + ":" + hostReconstructMount}}))
 	if err != nil {
 		return fmt.Errorf("host-file sidecar create: %w", err)
 	}
@@ -356,19 +360,6 @@ func safeComposeName(name string) string {
 	return n
 }
 
-// ReconstructStackDir recreates the on-host compose project directory and writes
-// the reconstructed compose file into it, through a short-lived sidecar that
-// bind-mounts that directory and nothing else (Docker creates it when it is
-// missing). It NEVER overwrites an existing compose file: if one is already
-// present at the target name, the reconstruction is written alongside as
-// SiblingComposeName and the result is flagged accordingly. The files written
-// are chowned to the directory's owner. Errors here are the caller's to treat
-// as non-fatal — the container has already been recreated; this only rebuilds
-// the host-side folder.
-func ReconstructStackDir(ctx context.Context, c *client.Client, stackDir, composeName string, compose []byte) (*HostReconstructResult, error) {
-	return ReconstructStackDirWithEnv(ctx, c, stackDir, composeName, compose, nil, "", ReplaceExisting)
-}
-
 // ProjectDirMissing records only confirmed absence before a restore can create
 // the directory implicitly through one of its bind mounts. An unreadable probe
 // is never permission to replace an existing destination directory's mode.
@@ -392,8 +383,15 @@ func ProjectDirMissing(ctx context.Context, c *client.Client, dir string) (bool,
 	}
 }
 
-// ReconstructStackDirWithEnv is ReconstructStackDir plus an optional .env
-// written beside the compose file (F194).
+// ReconstructStackDirWithEnv recreates the on-host compose project directory and
+// writes the compose file into it, through a short-lived sidecar that bind-mounts
+// that directory and nothing else (Docker creates it when it is missing), plus an
+// optional .env written beside the compose file (F194).
+//
+// The compose file goes under the name the stack was deployed from, a name of
+// its own included: one already there and identical is left alone, a different
+// one is renamed aside (or kept, under KeepExisting), and it is never
+// overwritten in place.
 //
 // The .env gets the same rules the compose file earned: never destroyed (an
 // existing different one is renamed aside, timestamped), never rewritten when
@@ -437,10 +435,9 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	// Bind the stack directory itself read-write, and nothing beside it. Docker
 	// creates it (mkdir -p) if missing. The path was validated above and
 	// contains no ':' so the bind spec is unambiguous.
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "180"}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: []string{hostDir + ":" + hostReconstructMount}}),
-		nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: []string{hostDir + ":" + hostReconstructMount}}))
 	if err != nil {
 		return nil, fmt.Errorf("host-write sidecar create: %w", err)
 	}
@@ -508,16 +505,13 @@ func ReconstructStackDirWithEnv(ctx context.Context, c *client.Client, stackDir,
 	// if the folder holds a DIFFERENT standard name and not that one, writing the
 	// recorded name would leave a file nothing reads — so the existing one is the
 	// target instead.
-	present := existingComposeNames(ctx, c, created.ID, dir)
-	target := cname
-	if !present[cname] {
-		for _, n := range standardComposeNames {
-			if present[n] {
-				target = n
-				break
-			}
+	present := existingComposeNames(ctx, c, created.ID, dir, cname)
+	target, plainComposeReads := composeWriteTarget(cname, present)
+	defer func() {
+		if result != nil && result.Path != "" && plainComposeReads != "" {
+			result.PlainComposeReads = path.Join(hostDir, plainComposeReads)
 		}
-	}
+	}()
 
 	// Already correct? Then leave the compose file alone. A restore run twice
 	// must converge, not leave a .bak behind on every attempt. The .env is still
@@ -736,11 +730,51 @@ func hostPathTaken(ctx context.Context, c *client.Client, sidecarID, target stri
 	return err == nil && strings.TrimSpace(string(out)) == "yes"
 }
 
+// composeWriteTarget decides which file a reconstruction goes to, given which
+// compose files are already in the folder.
+//
+// The recorded name is the one this stack was deployed from, so when it is there
+// it is the file to compare with and, if different, to replace. When it is not
+// there and the folder holds a standard name, that one is the target: writing
+// the recorded name beside it would leave a file nothing reads.
+//
+// plainComposeReads is the standard file a `docker compose` with no -f reads in
+// that folder once the target is in place, when that is not the target itself:
+// either a standard name ahead of it in Compose's order, or any standard name
+// when the stack is deployed from a name of its own. Empty when a plain
+// `docker compose` reads the target, or reads nothing. Pure.
+func composeWriteTarget(recorded string, present map[string]bool) (target, plainComposeReads string) {
+	target = recorded
+	firstStandardPresent := ""
+	for _, name := range standardComposeNames {
+		if present[name] {
+			firstStandardPresent = name
+			break
+		}
+	}
+	if !present[recorded] && firstStandardPresent != "" {
+		target = firstStandardPresent
+	}
+	for _, name := range standardComposeNames {
+		if name == target {
+			return target, ""
+		}
+		if present[name] {
+			return target, name
+		}
+	}
+	return target, ""
+}
+
 // existingComposeNames reports which standard compose filenames — plus the
 // recorded one, whatever it is called — are already in the directory.
-func existingComposeNames(ctx context.Context, c *client.Client, sidecarID, dir string) map[string]bool {
+func existingComposeNames(ctx context.Context, c *client.Client, sidecarID, dir, recorded string) map[string]bool {
 	out := map[string]bool{}
-	for _, n := range standardComposeNames {
+	names := standardComposeNames
+	if !slices.Contains(names, recorded) {
+		names = append(slices.Clone(names), recorded)
+	}
+	for _, n := range names {
 		if res, err := ExecCapture(ctx, c, sidecarID, []string{"sh", "-c",
 			"[ -f " + shQuote(dir+"/"+n) + " ] && echo yes || echo no"}); err == nil && strings.TrimSpace(string(res)) == "yes" {
 			out[n] = true

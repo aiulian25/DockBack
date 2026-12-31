@@ -23,6 +23,7 @@ import { copyText, hasTextSelection } from "../clipboard";
 import UnprotectedBanner from "../components/UnprotectedBanner";
 import BackupTargetsModal from "../components/BackupTargetsModal";
 import { usePoll } from "../hooks/usePoll";
+import { protectAllReport, protectUnits, type ProtectAllReport, type ProtectAnswer, type ProtectAttempt } from "../lib/protectAll";
 
 function ctIcon(image: string) {
   const i = image.toLowerCase();
@@ -156,8 +157,7 @@ export default function NodeDetail() {
   // than receive all at once.
   const [protectingAll, setProtectingAll] = useState(false);
   const protectAll = async () => {
-    const standalone = unprot.filter((c) => !c.stack);
-    const projects = Array.from(new Set(unprot.filter((c) => c.stack).map((c) => c.stack as string))).sort();
+    const { projects, standalone } = protectUnits(unprot);
     const units = standalone.length + projects.length;
     if (units === 0) return;
     if (!confirm(
@@ -169,26 +169,37 @@ export default function NodeDetail() {
     )) return;
 
     setProtectingAll(true);
-    const failed: string[] = [];
+    const attempts: ProtectAttempt[] = [];
+    const attempt = async (name: string, protect: () => Promise<ProtectAnswer>) => {
+      try { attempts.push({ name, answer: await protect() }); }
+      catch (e) { attempts.push({ name, error: (e as Error).message }); }
+    };
     try {
-      for (const project of projects) {
-        try { await api.protectStack(id, project); }
-        catch (e) { failed.push(`${project}: ${(e as Error).message}`); }
-      }
-      for (const c of standalone) {
-        try { await api.protectContainer(id, c.container_id); }
-        catch (e) { failed.push(`${c.name}: ${(e as Error).message}`); }
-      }
+      for (const project of projects) await attempt(project, () => api.protectStack(id, project));
+      for (const c of standalone) await attempt(c.name, () => api.protectContainer(id, c.container_id));
     } finally { setProtectingAll(false); }
 
-    // Failures are listed, never swallowed: "protected everything" when two of
-    // them did not is the one report that must not be given.
-    if (failed.length === 0) {
-      toast.success(`Protected ${units} ${units === 1 ? "unit" : "units"} on ${nodeName} — first backups started.`);
-    } else {
-      toast.error(`Protected ${units - failed.length} of ${units}. Failed: ${failed.join("; ")}`);
-    }
+    // Every answer is read, not only the thrown ones: a unit on a schedule that
+    // is switched off, or whose first backup did not start, answers 200.
+    announceProtectAll(protectAllReport(nodeName, attempts));
     loadCoverage(); loadContainers(); loadStacks(); loadEvents();
+  };
+
+  const announceProtectAll = (report: ProtectAllReport) => {
+    if (report.clean) { toast.success(report.message); return; }
+    if (report.schedulesOff.length === 0) { toast.error(report.message); return; }
+    const several = report.schedulesOff.length > 1;
+    toast.action({
+      message: report.message,
+      actionLabel: several ? `Enable the ${report.schedulesOff.length} schedules` : "Enable the schedule",
+      onAction: async () => {
+        try {
+          for (const scheduleId of report.schedulesOff) await api.enableSchedule(scheduleId);
+          toast.success(several ? "Schedules enabled — these will now back up automatically." : "Schedule enabled — these will now back up automatically.");
+          loadCoverage();
+        } catch (e) { toast.error(`Couldn't enable the schedule: ${(e as Error).message}`); }
+      },
+    });
   };
 
   // Live network rates + rolling history for the traffic chart.
@@ -392,7 +403,7 @@ export default function NodeDetail() {
   const backupOne = async (c: Container) => {
     setRowMenu(""); setBusy(c.id); setMsg("");
     try {
-      const res = await api.createBackup(id, c.id, false);
+      const res = await api.startSavedBackup(id, c.id);
       // A duplicate request is coalesced server-side onto the pending run.
       setMsg(res.status === "already_running" ? `A backup of ${c.name} is already running. Watch progress in Logs.`
         : res.status === "already_queued" ? `A backup of ${c.name} is already queued. Watch progress in Logs.`

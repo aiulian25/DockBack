@@ -31,6 +31,7 @@ import { useToast } from "../components/Toast";
 import { useStepUp } from "../components/StepUpDialog";
 import { announceRunEnd, runEndNotice } from "../lib/runNotice";
 import { backupRecordOutcome } from "../lib/runDone";
+import { mountDiscovery, mountsToSend } from "../lib/mountSelection";
 import { usePoll } from "../hooks/usePoll";
 
 
@@ -102,6 +103,9 @@ export default function ContainerBackup() {
   const [mounts, setMounts] = useState<MountInfo[] | null>(null);
   const [selMounts, setSelMounts] = useState<Set<string>>(new Set());
   const [mountsLoading, setMountsLoading] = useState(false);
+  // Why the mounts could not be read, or "". A failed read leaves `mounts` null:
+  // it is not "this container has no mounts", and it is never sent as one.
+  const [mountsFailure, setMountsFailure] = useState("");
   // Quiesce hooks.
   const [autoHooks, setAutoHooks] = useState<string[]>([]);
   const [preHooks, setPreHooks] = useState("");
@@ -399,7 +403,7 @@ export default function ContainerBackup() {
   const [watchedId, setWatchedId] = useState<string | null>(null);
 
   // Reset the (per-container) mount data + pending-run bridge when switching containers.
-  useEffect(() => { setMounts(null); setSelMounts(new Set()); setPendingId(null); setWatchedId(null); }, [id, cid]);
+  useEffect(() => { setMounts(null); setMountsFailure(""); setSelMounts(new Set()); setPendingId(null); setWatchedId(null); }, [id, cid]);
 
 
   // Load the container's mounts (volumes/binds) with sizes so the user can pick
@@ -408,13 +412,13 @@ export default function ContainerBackup() {
   // backup runs would compete for resources for nothing (PLAN §4.13/§9.9). It
   // runs automatically once a running backup finishes.
   useEffect(() => {
-    if (!ready || backupInProgress || mounts !== null || mountsLoading) return;
+    if (!ready || backupInProgress || mounts !== null || mountsLoading || mountsFailure) return;
     setMountsLoading(true);
     api.containerMounts(id, cid)
       .then((ms) => { setMounts(ms); setSelMounts(new Set(ms.filter((m) => m.selected).map((m) => m.destination))); })
-      .catch(() => setMounts([]))
+      .catch((e) => setMountsFailure((e as Error).message || "the request failed"))
       .finally(() => setMountsLoading(false));
-  }, [id, cid, ready, backupInProgress, mounts, mountsLoading]);
+  }, [id, cid, ready, backupInProgress, mounts, mountsLoading, mountsFailure]);
 
   const toggleDest = (did: string, on: boolean) =>
     setSelDests((prev) => { const n = new Set(prev); on ? n.add(did) : n.delete(did); return n; });
@@ -457,7 +461,7 @@ export default function ContainerBackup() {
       // full-cluster dump so today's behavior is unchanged.
       const dbSel = c?.is_database && dbList && dbList.length > 0 && selDbs.size < dbList.length
         ? Array.from(selDbs) : undefined;
-      const res = await api.createBackup(id, cid, false, compression, Array.from(selDests), useExport, mounts ? Array.from(selMounts) : undefined, saveImage, pauseMode, dbSel, { enabled: incremental, full_every: incFullEvery });
+      const res = await api.createBackup(id, cid, false, compression, Array.from(selDests), useExport, mountsToSend(mountDiscovery(mounts, mountsFailure), selMounts), saveImage, pauseMode, dbSel, { enabled: incremental, full_every: incFullEvery });
       if (res.status === "already_running" || res.status === "already_queued") {
         // Server coalesced a duplicate click onto the pending run — nothing new
         // started. Track that run so the button reflects it.
@@ -750,6 +754,13 @@ export default function ContainerBackup() {
                       <Loader2 size={13} className="animate-spin" /> Scanning volumes & sizes…
                     </div>
                   )}
+                  {!backupInProgress && !mountsLoading && !mounts && mountsFailure && (
+                    <div className="flex items-start gap-2 rounded border border-warning/40 bg-warning/10 px-3 py-2.5 text-xs text-on-surface">
+                      <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warning" />
+                      <span>The volumes of this container could not be read ({mountsFailure}). A backup started now uses the selection saved for it; nothing is changed.</span>
+                      <button onClick={() => setMountsFailure("")} className="ml-auto shrink-0 rounded border border-warning/40 px-2 py-0.5 font-medium hover:bg-warning/10">Retry</button>
+                    </div>
+                  )}
                   {!mountsLoading && mounts && mounts.length === 0 && (
                     <div className="rounded border border-outline-variant bg-surface-lowest px-3 py-2.5 text-xs text-on-surface-variant">
                       No named volumes or writable bind mounts — only the container configuration will be captured.
@@ -1003,7 +1014,7 @@ export default function ContainerBackup() {
               <input type="checkbox" className="mt-0.5" checked={autosnap} disabled={autosnapSaving} onChange={(e) => changeAutosnap(e.target.checked)} />
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-2"><History size={15} className="shrink-0 text-primary" /> Back up before changes <span className="ml-auto shrink-0 text-xs text-on-surface-variant">auto-snapshot</span></span>
-                <span className="mt-0.5 block text-[11px] italic text-on-surface-variant">When this container is about to be recreated, updated, or removed (e.g. <span className="font-mono">docker compose up -d</span> or an auto-updater), DockBack first captures a labeled <span className="font-mono">auto: pre-change</span> snapshot, so a bad update always has a fresh rollback point. Rapid events are coalesced into one.</span>
+                <span className="mt-0.5 block text-[11px] italic text-on-surface-variant">When Docker reports this container stopping or being removed, or its image being pulled (e.g. <span className="font-mono">docker compose up -d</span> or an auto-updater), DockBack queues a snapshot labeled <span className="font-mono">auto: pre-change</span>. This is best effort: the change is not held back, so the snapshot can fail if the container is gone first, and a snapshot that could only capture the replacement is labeled <span className="font-mono">auto: after change</span>. For a guaranteed rollback point, back up before you start the change. Rapid events are coalesced into one.</span>
               </span>
             </label>
         </Card>
@@ -1339,7 +1350,7 @@ export default function ContainerBackup() {
                     <p className="mt-1 text-xs text-on-surface-variant">Runs inside the restored container once its data is back and it has started, before DockBack checks whether it came up healthy. Any built-in steps for this image run first.</p>
                   </div>
                   <div>
-                    <Label>Run hooks as user (optional)</Label>
+                    <Label>Run hooks and the export recipe as user (optional)</Label>
                     <input value={hookUser} onChange={(e) => setHookUser(e.target.value)} placeholder="e.g. www-data"
                       className="w-full rounded border border-outline-variant bg-surface-lowest px-3 py-2 text-sm outline-none focus:border-docker-blue" />
                   </div>

@@ -18,7 +18,11 @@ export default function UnfinishedCleanupCard() {
   const [pending, setPending] = useState<Pending>(null);
   const [confirmingDismiss, setConfirmingDismiss] = useState("");
 
-  const load = () => api.unfinishedCleanup().then((result) => setRows(result.cleanup || [])).catch(() => {});
+  // Nothing on screen means nothing is owed, so a read that failed has to be said.
+  const [unread, setUnread] = useState(false);
+  const load = () => api.unfinishedCleanup()
+    .then((result) => { setRows(result.cleanup || []); setUnread(false); })
+    .catch(() => setUnread(true));
   useEffect(() => { load(); }, []);
 
   const retry = async (row: UnfinishedCleanup) => {
@@ -49,6 +53,15 @@ export default function UnfinishedCleanupCard() {
     }
   };
 
+  if (rows.length === 0 && unread) {
+    return (
+      <Card className="mb-4 flex flex-wrap items-center gap-3 px-4 py-3" aria-label="Unfinished cleanup">
+        <TriangleAlert size={15} className="text-warning" />
+        <span role="alert" className="min-w-0 flex-1 text-sm text-on-surface">Couldn't check for unfinished cleanup, so whether any is waiting is unknown.</span>
+        <Button size="sm" onClick={load}><RefreshCw size={13} /> Try again</Button>
+      </Card>
+    );
+  }
   if (rows.length === 0) return null;
 
   const nowSeconds = Date.now() / MILLISECONDS_PER_SECOND;
@@ -63,6 +76,7 @@ export default function UnfinishedCleanupCard() {
         <span className="text-xs text-on-surface-variant">
           What DockBack still has to undo after a backup or restore. These stay until done or dismissed.
         </span>
+        {unread && <span role="alert" className="text-xs text-warning">Couldn't refresh this list; it may be out of date.</span>}
       </div>
       <ul className="divide-y divide-outline-variant/50">
         {rows.map((row) => (

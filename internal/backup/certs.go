@@ -59,11 +59,15 @@ func (e *Engine) inventoryCertificates(ctx context.Context, cli *client.Client, 
 	if len(roots) == 0 {
 		return
 	}
-	files, err := dockercli.ReadCertificatesBounded(ctx, cli, containerID, roots)
+	scan, err := dockercli.ReadCertificatesBounded(ctx, cli, containerID, roots)
 	if err != nil {
 		e.logf(logID, "INFO", "Certificate scan skipped (%v) — the certificate files are still captured with the rest of the data", err)
 		return
 	}
+	if scan.Truncated || len(scan.Unread) > 0 {
+		e.logf(logID, "WARN", "The certificate inventory is partial (%s) — every certificate file is still captured with the rest of the data, but only those listed are checked after a restore", partialScanReason(scan))
+	}
+	files := scan.Files
 	if len(files) == 0 {
 		return
 	}
@@ -237,6 +241,9 @@ func certNotAfter(c CertRef) (time.Time, bool) {
 //   - a scan that could not run, or a backup that recorded nothing — logged,
 //     never failed. A check that could not run must not masquerade as one that
 //     passed, in either direction.
+//   - a recorded certificate the scan did not list AND could not have listed
+//     (it was cut short, or failed to read that file) — a warning, for the same
+//     reason: not seen is not the same as not there (FIX-068).
 func (e *Engine) assertCertificatesRestored(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, opts RestoreOptions) error {
 	if man == nil || len(man.Certificates) == 0 {
 		return nil
@@ -245,7 +252,8 @@ func (e *Engine) assertCertificatesRestored(ctx context.Context, cli *client.Cli
 	if len(roots) == 0 {
 		return nil
 	}
-	files, err := dockercli.ReadCertificatesBounded(ctx, cli, opts.TargetID, roots)
+	scan, err := dockercli.ReadCertificatesBounded(ctx, cli, opts.TargetID, roots)
+	files := scan.Files
 	if err != nil {
 		e.logf(b.ID, "WARN", "Restored %d certificate(s) but could not read them back to verify (%v) — the files were restored, but their presence on the target was not confirmed", len(man.Certificates), err)
 		return nil
@@ -256,10 +264,14 @@ func (e *Engine) assertCertificatesRestored(ctx context.Context, cli *client.Cli
 	}
 
 	now := time.Now()
-	var failures, expiredPaths []string
+	var failures, expiredPaths, unconfirmed []string
 	ok := 0
 	for _, want := range man.Certificates {
 		f, present := found[want.Path]
+		if !present && !scan.ConfirmsAbsent(want.Path) {
+			unconfirmed = append(unconfirmed, want.Path)
+			continue
+		}
 		if !present {
 			failures = append(failures, fmt.Sprintf("%s is not on the target after the restore", want.Path))
 			continue
@@ -280,6 +292,10 @@ func (e *Engine) assertCertificatesRestored(ctx context.Context, cli *client.Cli
 		ok++
 	}
 
+	if len(unconfirmed) > 0 {
+		e.logf(b.ID, "WARN", "Could not confirm %d restored certificate(s) on the target (%s): %s. They were restored with the rest of the data; check them before relying on the service",
+			len(unconfirmed), partialScanReason(scan), strings.Join(unconfirmed, ", "))
+	}
 	for _, p := range expiredPaths {
 		e.logf(b.ID, "WARN", "Restored certificate %s has expired. The restore is correct — the certificate aged — but clients will refuse it until it is renewed. Renewal runs from the restored configuration; confirm this machine can reach the certificate authority (and your DNS provider's API, if you use DNS-01 validation).", p)
 	}
@@ -293,4 +309,17 @@ func (e *Engine) assertCertificatesRestored(ctx context.Context, cli *client.Cli
 		e.logf(b.ID, "INFO", "Verified %d certificate(s) on the target: present, readable and unexpired", ok)
 	}
 	return nil
+}
+
+// partialScanReason says why a certificate scan cannot vouch for what it did
+// not list.
+func partialScanReason(scan dockercli.CertScan) string {
+	var reasons []string
+	if scan.Truncated {
+		reasons = append(reasons, "there are more certificate files than one scan reads")
+	}
+	if len(scan.Unread) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d file(s) could not be read", len(scan.Unread)))
+	}
+	return strings.Join(reasons, "; ")
 }

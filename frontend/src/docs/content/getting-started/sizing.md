@@ -25,14 +25,14 @@ A backup is **orchestrate → compress → encrypt → store**. Knowing where th
 | **Recommended** | 2 | 2 GB | typical home lab / small fleet, no hiccups |
 | Larger fleet | 4 | 4 GB | many nodes, big volumes, high concurrency |
 
-Any small x86-64 VPS or mini-PC runs it comfortably: the published image is built for `linux/amd64` only. The default container limits are 2 vCPU / 1 GiB for the app and 1 vCPU / 128 MiB for the socket-proxy — raise or lower them in your compose file to fit the host.
+Any small x86-64 VPS or mini-PC runs it comfortably: the published image is built for `linux/amd64` only. The bundled compose file limits **memory** only: 1 GiB for the app and 128 MiB for the socket-proxy. **CPU is not capped**: the two `cpus:` lines are in the file but commented out, because some kernels (Synology DSM among them) refuse them. See *Giving DockBack more memory or CPU* below to change either.
 
 ## Sizing your disk (the real driver)
 
 RAM and CPU are modest; **disk is what you actually plan for**:
 
 - **Backup storage** — sized to *your data × how many copies you keep* (retention). zstd usually compresses well, so this is smaller than the raw data.
-- **Work scratch** (`DOCKBACK_WORK_DIR`, default `/app/backups/.work`) — holds the captured data **unencrypted** until it is packed and encrypted, so keep it on a disk only DockBack can read. It needs room for the **largest single uncompressed payload** being processed at once (one volume or database dump), multiplied by how many backups run concurrently. Point it at a roomy, fast disk (SSD) if you back up large volumes:
+- **Work scratch** (`DOCKBACK_WORK_DIR`, default `/app/backups/.work`) — holds the captured data **unencrypted** until it is packed and encrypted, so keep it on a disk only DockBack can read. It needs room for the **largest single uncompressed payload** being processed at once (one volume or database dump), multiplied by how many backups run concurrently. With the default location the scratch copy and the finished archive are on the **same disk**, and the archive is written while the scratch copy is still there: a backup of 10 GB of data that does not compress needs about 22 GB free at its peak, not 12. DockBack checks the two together before it copies anything and refuses a backup that clearly will not fit, naming both figures. For a stack snapshot it adds up every service of the snapshot. The archive size is an estimate, so passing the check is not a guarantee. Point it at a roomy, fast disk (SSD) if you back up large volumes:
 
 ```
 DOCKBACK_WORK_DIR=/mnt/fast-disk/dockback-work
@@ -86,7 +86,7 @@ Work down this list on a constrained host — each step trades a little of one r
 6. **Consistency mode.** *Live copy (no pause)* is cheapest and fine for most apps. Use *Pause* or *Stop* only where you need a perfectly clean snapshot — databases are always dumped consistently regardless.
 7. **Low‑RPO / critical databases cost more.** Marking a database *critical* takes frequent verified dumps to shrink the data‑loss window — reserve it for data that truly can't lose a day, and pick the longest RPO you're comfortable with.
 8. **Retention.** Keep only the copies you need — fewer generations means less storage and faster pruning.
-9. **Container limits.** In your compose file, the app service's `mem_limit` and `cpus` are the ceilings; adjust them to leave headroom for the workloads the host also runs.
+9. **Container limits.** In your compose file, the app service's `mem_limit` is the ceiling for memory, and `cpus` is the ceiling for CPU once you uncomment it; adjust them to leave headroom for the workloads the host also runs.
 
 ## Air-gapped / private-registry nodes
 
@@ -107,14 +107,27 @@ The image only needs a shell and `tar`/`du`, so any small Alpine mirror works; p
 
 Both are safe to raise. Container limits are **resource-exhaustion guardrails, not a security boundary** — the boundary is non-root, a read-only root filesystem, all capabilities dropped, `no-new-privileges`, the seccomp profile and the socket-proxy allow-list, and none of those change when you raise a limit.
 
-Set them in your `.env`:
+Memory is set in your `.env`:
 
 ```
 DOCKBACK_MEM_LIMIT=2g     # default 1g
-#DOCKBACK_CPUS=4.0        # uncapped by default
 ```
 
 then `docker compose up -d`.
+
+CPU takes two steps, because the line that applies it is commented out in the bundled compose file. `DOCKBACK_CPUS` in `.env` **does nothing by itself**. To cap CPU on a shared machine whose kernel supports it, uncomment this line under the `dockback` service in `docker-compose.yml`:
+
+```
+    cpus: ${DOCKBACK_CPUS:-4.0}
+```
+
+and, if 4 is not the number you want, set `DOCKBACK_CPUS` in `.env`. Check what will be applied before you start it:
+
+```
+docker compose config | grep cpus
+```
+
+No output means no cap, which is the default. With the line uncommented it prints `cpus: 4`, or the number you set. If `docker compose up -d` then fails with "NanoCPUs can not be set", the kernel has no CPU quota support: comment the line out again.
 
 **DockBack sizes itself to whatever you give it.** The Go runtime does not read cgroup limits on its own, so raising a container's memory would previously have been *permitted but unused* — worse, the garbage collector had no idea a ceiling existed and could grow the heap past it, letting the kernel kill DockBack mid-backup. At startup it now reads the cgroup and sets its heap target and thread count to match, and logs what it chose:
 
@@ -142,11 +155,11 @@ Keep *some* limit in place. A ceiling is what stops a runaway backup taking the 
 
 ## Stopping and upgrading DockBack
 
-When DockBack is asked to stop, it stops taking on work, cancels what is running, and lets go of any container it has paused or stopped for a backup before it exits. An offsite send, a backfill or a verify that was running is stopped too, and nothing is recorded against the copy it was working on: a pending copy is sent after the restart, a copy that was being verified is read again later, and a backfill has to be started again. Anything you ask for while it is stopping is refused with a message saying so. Give it the time to do that by adding this to its service in your compose file:
+When DockBack is asked to stop, it stops taking on work, cancels what is running, and lets go of any container it has paused or stopped for a backup before it exits. An offsite send, a backfill or a verify that was running is stopped too, and nothing is recorded against the copy it was working on: a pending copy is sent after the restart, a copy that was being verified is read again later, and a backfill has to be started again. Anything you ask for while it is stopping is refused with a message saying so. The bundled compose file gives it the time to do that:
 
 ```yaml
 stop_grace_period: 60s
 ```
 
-Docker's default is 10 seconds, after which it kills the process. That's survivable: DockBack writes down what it is holding before it holds it, so on the next start it lets go of those containers and leaves everything else alone, including anything you stopped yourself. A backup that was cut short runs again. A restore that was cut short does not, and its container isn't started, because its data may be only partly restored: an alert names it and the safety snapshot that undoes it.
+DockBack allows itself up to 45 seconds; in a measured stop during a backup that held one container it had exited after about 4. If you run it from a compose file of your own, or one from before this line was added, add the line to its service. Without it Docker's default applies: 10 seconds, after which it kills the process. That's survivable: DockBack writes down what it is holding before it holds it, so on the next start it lets go of those containers and leaves everything else alone, including anything you stopped yourself. A backup that was cut short runs again. A restore that was cut short does not, and its container isn't started, because its data may be only partly restored: an alert names it and the safety snapshot that undoes it.
 

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -13,6 +14,27 @@ import (
 // success-mode, for the per-backup-gate tests.
 func notifyDigest(mode string) notify.Config {
 	return notify.Config{Digest: notify.DigestConfig{Enabled: true, Time: "09:00", SuccessMode: mode}}
+}
+
+// countsSince stores rows in an empty catalog and counts them as the digest and
+// the success rate do.
+func countsSince(t *testing.T, rows []*store.Backup, since int64) (total, verified, failed int) {
+	t.Helper()
+	st := testStore(t)
+	for index, row := range rows {
+		row.ID, row.NodeID, row.TargetName = fmt.Sprintf("row-%d", index), "n1", "app"
+		if err := st.CreateBackup(row); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateBackup(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := st.BackupCountsSince("", since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return counts.Total, counts.Verified, counts.Failed
 }
 
 // F15: the 24h aggregation must match the Insights catalog rules — count finished
@@ -31,7 +53,7 @@ func TestDigestAggregateBackupCounts(t *testing.T) {
 		{Status: "running", CreatedAt: within},                         // in-flight → skipped
 		{Status: "success", Verified: "verified", CreatedAt: old},      // outside window → skipped
 	}
-	total, verified, failed := aggregateBackupCounts(list, since)
+	total, verified, failed := countsSince(t, list, since)
 	if total != 4 {
 		t.Errorf("total = %d, want 4 (running + out-of-window excluded)", total)
 	}

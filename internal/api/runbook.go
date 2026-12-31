@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"time"
@@ -40,6 +41,12 @@ type runbookDest struct {
 	Enabled bool   `json:"enabled"`
 }
 
+// How the runbook lists a copy that is stored and failed its last check.
+const (
+	runbookCopyFailed      = "failed"
+	runbookCopyFailedCheck = "failed its last check — do not restore from this copy; send it again to replace it"
+)
+
 type runbookLoc struct {
 	Name      string `json:"name"`
 	Type      string `json:"type"`
@@ -56,6 +63,10 @@ type runbookSkipped struct {
 	// CoveredBy (F83): another container on the node captures this same host
 	// path in its own backups — listed for completeness but not counted as PARTIAL.
 	CoveredBy string `json:"covered_by,omitempty"`
+	// CoverLapsed says why the container capture recorded as holding this path
+	// no longer covers it: its backups of the path failed verification, were
+	// never verified, or are gone. The path then counts as PARTIAL.
+	CoverLapsed string `json:"cover_lapsed,omitempty"`
 }
 
 type runbookService struct {
@@ -131,12 +142,17 @@ type runbookResp struct {
 
 // handleRunbook composes the fleet disaster-recovery runbook (C3).
 func (s *Server) handleRunbook(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.buildRunbook())
+	runbook, err := s.buildRunbook()
+	if err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, runbook)
 }
 
 // buildRunbook composes the fleet disaster-recovery runbook (C3), shared by the
 // authenticated JSON endpoint and the redacted public share view (F59).
-func (s *Server) buildRunbook() runbookResp {
+func (s *Server) buildRunbook() (runbookResp, error) {
 	// Slices start non-nil so an empty fleet serializes as [] rather than null —
 	// the UI indexes these directly (a node with no successful backups used to
 	// crash the Recovery page with "services is null").
@@ -172,7 +188,11 @@ func (s *Server) buildRunbook() runbookResp {
 		if st := s.getStat(n.ID); st != nil {
 			rn.Reachable = st.Reachable
 		}
-		rn.Services = s.nodeRestorePlan(n.ID)
+		services, perr := s.nodeRestorePlan(n.ID)
+		if perr != nil {
+			return resp, fmt.Errorf("could not build the recovery plan of %s: %w", n.Name, perr)
+		}
+		rn.Services = services
 		for i := range rn.Services {
 			resp.Summary.Services++
 			if rn.Services[i].Role == "database" {
@@ -188,7 +208,7 @@ func (s *Server) buildRunbook() runbookResp {
 		resp.Nodes = append(resp.Nodes, rn)
 	}
 
-	return resp
+	return resp, nil
 }
 
 // nodeRestorePlan builds a node's ordered restore plan: the newest SUCCESSFUL
@@ -198,8 +218,17 @@ func (s *Server) buildRunbook() runbookResp {
 // the key rule). Each service carries its 1-based Order and, for the executor,
 // the backup id + manifest container id to restore into. Shared by the runbook
 // view and the whole-node restore executor so both use ONE ordering (F6).
-func (s *Server) nodeRestorePlan(nodeID string) []runbookService {
-	list, _ := s.store.ListBackups(nodeID, 5000)
+//
+// FIX-022: it starts from the newest successful backup of EVERY target on the
+// node. It used to take the node's newest 5,000 rows and look for targets in
+// them, so a service behind that many rows of a busier one was missing from the
+// plan and from the restore, with nothing to say so. A catalog that cannot be
+// read is an error, not an empty plan.
+func (s *Server) nodeRestorePlan(nodeID string) ([]runbookService, error) {
+	list, err := s.store.LatestSuccessfulBackups(nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("reading the node's backups: %w", err)
+	}
 	// Live containers from the inventory cache, by name (F73 config drift).
 	liveByName := map[string]*dockercli.Container{}
 	if st := s.getStat(nodeID); st != nil {
@@ -229,10 +258,12 @@ func (s *Server) nodeRestorePlan(nodeID string) []runbookService {
 	// Non-nil so a node with no successful backups serializes as "services": []
 	// (never null) — the Recovery page indexes it unconditionally.
 	services := []runbookService{}
+	cover := s.engine.NewCoverReview()
 	for _, idx := range newest {
 		b := list[idx]
 		var m backup.Manifest
 		_ = json.Unmarshal([]byte(b.ManifestJSON), &m)
+		cover.Settle(b.NodeID, &m)
 
 		svc := runbookService{
 			Container: b.TargetName, Stack: m.Stack, Service: m.Service,
@@ -274,7 +305,7 @@ func (s *Server) nodeRestorePlan(nodeID string) []runbookService {
 			if dst == "" {
 				dst = sk.Source
 			}
-			svc.SkippedMounts = append(svc.SkippedMounts, runbookSkipped{Destination: dst, Type: sk.Type, Reason: sk.Reason, Bytes: sk.Bytes, CoveredBy: sk.CoveredBy})
+			svc.SkippedMounts = append(svc.SkippedMounts, runbookSkipped{Destination: dst, Type: sk.Type, Reason: sk.Reason, Bytes: sk.Bytes, CoveredBy: sk.CoveredBy, CoverLapsed: sk.CoverLapsed})
 			if sk.CoveredBy == "" {
 				uncovered++
 			}
@@ -290,11 +321,17 @@ func (s *Server) nodeRestorePlan(nodeID string) []runbookService {
 			locs = []backup.Location{{Kind: "local", Name: "Local", Type: "local"}}
 		}
 		for _, l := range locs {
-			svc.Locations = append(svc.Locations, runbookLoc{Name: l.Name, Type: l.Type, Status: l.Status, Detail: l.Detail, Immutable: l.Immutable})
+			listed := runbookLoc{Name: l.Name, Type: l.Type, Status: l.Status, Detail: l.Detail, Immutable: l.Immutable}
+			// A copy whose last check failed is listed as one not to restore from,
+			// by the same rule the grade uses (FIX-033).
+			if l.Kind == "dest" && standingOf(l) == copyFailedCheck {
+				listed.Status, listed.Detail = runbookCopyFailed, runbookCopyFailedCheck
+			}
+			svc.Locations = append(svc.Locations, listed)
 		}
 
 		// Last proven restore (drill).
-		if dr, err := s.store.GetDrill(b.ID); err == nil && dr != nil {
+		if dr, err := s.store.GetDrill(b.ID); err == nil && testedDrill(dr) != nil {
 			svc.LastDrillAt = dr.RanAt
 			ok := dr.OK
 			svc.LastDrillOK = &ok
@@ -342,7 +379,7 @@ func (s *Server) nodeRestorePlan(nodeID string) []runbookService {
 	for i := range services {
 		services[i].Order = i + 1
 	}
-	return services
+	return services, nil
 }
 
 func roleRank(role string) int {
@@ -371,14 +408,17 @@ func runbookNotes(svc runbookService) []string {
 	// F103: the restore procedure for this service is NOT what the operator would
 	// assume from "it's a database". Say so here, where the procedure is read.
 	if svc.DBFallback != "" {
-		notes = append(notes, "This service looks like a database, but its dump tools were missing ("+svc.DBFallback+
-			") — its data was copied as RAW FILES from a running engine, which can be torn. Restore is file-level, not a dump import: expect to run the engine's own recovery/repair on first start, and verify the data before trusting it. Install the engine's client tools in the image (pg_dumpall / mysqldump / mongodump) and re-back up for a consistent dump.")
+		notes = append(notes, "This service looks like a database, but no native dump of it was taken ("+svc.DBFallback+
+			") — its data was copied as RAW FILES from a running engine, which can be torn. Restore is file-level, not a dump import: expect to run the engine's own recovery/repair on first start, and verify the data before trusting it. For a consistent dump, back it up again: if the dump tools are missing, install the engine's client tools in the image first (pg_dumpall / mysqldump / mongodump); if they could not be checked, the container was not answering when the backup ran.")
 	}
 	// F83: shared binds captured elsewhere — tell the operator WHERE that data
 	// lives so a restore recovers it from the owner, not this service.
 	for _, sk := range svc.SkippedMounts {
 		if sk.CoveredBy != "" {
 			notes = append(notes, "The shared path "+sk.Destination+" is captured via "+sk.CoveredBy+"'s backups — restore it from there; it is not missing.")
+		}
+		if sk.CoverLapsed != "" {
+			notes = append(notes, "The shared path "+sk.Destination+" is NOT in this backup, and it is not covered elsewhere: "+sk.CoverLapsed+". Back up the container that holds it and let it verify, or include the path in this container's backup.")
 		}
 	}
 	// F157: the recovered tree will contain these, and they look like a failed

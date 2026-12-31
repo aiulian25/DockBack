@@ -4,6 +4,7 @@ import { KeyRound } from "lucide-react";
 import { api } from "../api";
 import { answerWithPasskey, passkeysSupported } from "../lib/passkey";
 import { Button, Input, Label } from "../components/ui";
+import TwoFactorCodeInput from "../components/TwoFactorCodeInput";
 
 export default function Login() {
   const [username, setUsername] = useState("");
@@ -101,10 +102,7 @@ export default function Login() {
           ) : (
             <div>
               <Label htmlFor="login-code">Authentication code</Label>
-              <Input
-                id="login-code" aria-describedby="login-code-help" value={code} onChange={(e) => setCode(e.target.value)} autoFocus
-                inputMode="numeric" autoComplete="one-time-code" placeholder="6-digit code"
-              />
+              <TwoFactorCodeInput id="login-code" aria-describedby="login-code-help" value={code} onValue={setCode} autoFocus />
               <p id="login-code-help" className="mt-1 text-xs text-on-surface-variant">
                 Enter the code from your authenticator app, or a recovery code.
               </p>

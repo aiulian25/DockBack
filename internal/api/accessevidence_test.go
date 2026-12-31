@@ -104,6 +104,7 @@ var openToEveryone = map[string]string{
 	"GET /metrics":                    "open until a metrics token exists, and then for that token only",
 	"GET /share/runbook/{token}":      "a runbook shared by a signed link that expires",
 	thePageItself:                     "the page itself, which holds nothing until it has signed in",
+	apiPrefix:                         "an API path no route takes: answered with a JSON error and nothing else",
 }
 
 // What a token does not reach with a GET. The documentation of API tokens names the
@@ -147,7 +148,7 @@ var backupScopeMayPost = map[string]bool{
 }
 
 // patternConstants are the constants a registration may name in place of a path.
-var patternConstants = map[string]string{"widgetPath": widgetPath}
+var patternConstants = map[string]string{"widgetPath": widgetPath, "apiPrefix": apiPrefix}
 
 func registersARoute(call *ast.CallExpr) bool {
 	selector, isSelector := call.Fun.(*ast.SelectorExpr)

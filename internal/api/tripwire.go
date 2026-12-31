@@ -3,7 +3,6 @@ package api
 import (
 	"fmt"
 	"net/http"
-	"strings"
 
 	"dockback/internal/backup"
 )
@@ -13,17 +12,17 @@ import (
 // exposes the hold state and the operator's "reviewed — clear it" action.
 
 // tripwireHoldReason returns the human reason of an active retention hold for a
-// (node, target), "" when none. The stored value is "<reason>|<unix>".
+// (node, target), "" when none. A hold that cannot be read is shown as one: the
+// engine treats it as a hold, and the page must agree with what pruning does.
 func (s *Server) tripwireHoldReason(nodeID, target string) string {
-	v, _ := s.store.GetSetting(backup.RetentionHoldKey(nodeID, target), "")
-	if v == "" {
-		return ""
+	reason, err := s.engine.RetentionHoldReason(nodeID, target)
+	if err != nil {
+		return holdUnreadable
 	}
-	if i := strings.LastIndexByte(v, '|'); i >= 0 {
-		return v[:i]
-	}
-	return v
+	return reason
 }
+
+const holdUnreadable = "the hold state could not be read, so retention is held until it can"
 
 // handleClearTripwire clears a container's retention hold and resets the suspect
 // flag on its rows — the operator has reviewed the event (F69). Audited.
@@ -45,8 +44,11 @@ func (s *Server) handleClearTripwire(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadGateway, "could not resolve container name")
 		return
 	}
-	_ = s.store.DeleteSetting(backup.RetentionHoldKey(nodeID, name))
-	n, _ := s.store.ClearBackupSuspects(nodeID, name)
+	n, err := s.store.ClearTargetHold(nodeID, name, backup.RetentionHoldKey(nodeID, name))
+	if err != nil {
+		errJSON(w, http.StatusInternalServerError, "the hold could not be cleared, so it is still in place: "+err.Error())
+		return
+	}
 	_ = s.store.Audit(userFrom(r), "tripwire.clear", name, fmt.Sprintf("retention hold cleared; %d suspect row(s) reset", n))
 	s.logSink("security", "INFO", fmt.Sprintf("Tripwire hold cleared for %s — retention resumes (%d suspect row(s) reset)", name, n))
 	writeJSON(w, http.StatusOK, map[string]any{"status": "cleared", "rows_cleared": n})

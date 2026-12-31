@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
@@ -256,6 +257,12 @@ func (w *WebDAV) putChunked(ctx context.Context, key string, r io.Reader, size i
 	// rawDoRetried may still be reading from it when the loop moves on.
 	bufPool := sync.Pool{New: func() any { b := make([]byte, chunkSize); return &b }}
 
+	// What the destination holds before this upload, and a digest of what is
+	// sent, so an object found there afterwards can be told from the one it was
+	// meant to replace (FIX-098).
+	before := w.objectBefore(key)
+	sent := sha256.New()
+
 	var offset int64
 readLoop:
 	for {
@@ -263,6 +270,7 @@ readLoop:
 		buf := *bufp
 		n, rerr := io.ReadFull(r, buf)
 		if n > 0 {
+			sent.Write(buf[:n])
 			select {
 			case sem <- struct{}{}:
 			case <-uctx.Done():
@@ -313,10 +321,67 @@ readLoop:
 		"Overwrite":       "T",
 	})
 	mcancel()
-	if w.confirmSize(ctx, key, total) {
-		return total, nil
+	// A refusal is an answer: the server did not assemble the file. An object of
+	// the right size at the destination is then the one that was there before,
+	// and accepting it recorded a damaged copy as freshly replaced (FIX-098).
+	if merr == nil && !ok2xx(code) && !isTransientCode(code) {
+		return fail("webdav: the server refused to assemble the upload (MOVE answered %d), so the destination was not replaced", code)
 	}
-	return fail("webdav: assemble failed — file not present at %d bytes after MOVE (code=%d, err=%v)", total, code, merr)
+	if !w.confirmSize(ctx, key, total) {
+		return fail("webdav: assemble failed — file not present at %d bytes after MOVE (code=%d, err=%v)", total, code, merr)
+	}
+	// With no clear answer to the MOVE, the size alone says the upload landed
+	// only when nothing of that size was there before. Otherwise it is read back.
+	answered := merr == nil && ok2xx(code)
+	if !answered && before.mayHoldSize(total) {
+		if verr := w.holdsContent(ctx, key, sent.Sum(nil)); verr != nil {
+			return fail("webdav: the MOVE was not confirmed (code=%d, err=%v) and the destination does not hold what was uploaded: %w", code, merr, verr)
+		}
+	}
+	return total, nil
+}
+
+// objectAtDestination is what a destination held before an upload replaced it.
+type objectAtDestination struct {
+	known  bool // the server answered
+	exists bool
+	size   int64
+}
+
+// mayHoldSize says whether the earlier object could be mistaken for an upload of
+// size bytes. One the server would not describe might be.
+func (o objectAtDestination) mayHoldSize(size int64) bool {
+	return !o.known || (o.exists && o.size == size)
+}
+
+// objectBefore looks at the destination before an upload.
+func (w *WebDAV) objectBefore(key string) objectAtDestination {
+	fi, err := w.client.Stat(w.full(key))
+	if err == nil {
+		return objectAtDestination{known: true, exists: true, size: fi.Size()}
+	}
+	if gowebdav.IsErrNotFound(err) {
+		return objectAtDestination{known: true}
+	}
+	return objectAtDestination{}
+}
+
+// holdsContent reads the object at key back and compares it with the digest of
+// what was uploaded.
+func (w *WebDAV) holdsContent(ctx context.Context, key string, uploaded []byte) error {
+	stored, err := w.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("reading it back: %w", err)
+	}
+	defer stored.Close()
+	found := sha256.New()
+	if _, err := io.Copy(found, stored); err != nil {
+		return fmt.Errorf("reading it back: %w", err)
+	}
+	if !bytes.Equal(found.Sum(nil), uploaded) {
+		return errors.New("its content differs from the upload")
+	}
+	return nil
 }
 
 func ok2xx(code int) bool { return code >= 200 && code < 300 }

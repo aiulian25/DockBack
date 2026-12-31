@@ -48,7 +48,7 @@ export default function Insights() {
           sub={`${fleet.backups_verified}/${fleet.backups_30d} backups verified`} icon={<ShieldCheck size={16} />} />
         <StatTile label="Backups (30d)" value={`${fleet.backups_30d}`} accent="primary" sub="completed runs" icon={<TrendingUp size={16} />} />
         <RingTile label="Restore-drill confidence" pct={drillPct} total={drills.total}
-          sub={drills.total > 0 ? `${drills.passed}/${drills.total} passed` : "no drills yet"} />
+          sub={(drills.total > 0 ? `${drills.passed}/${drills.total} passed` : "no drills yet") + (drills.untested ? ` · ${drills.untested} older record${drills.untested === 1 ? "" : "s"} restored nothing and ${drills.untested === 1 ? "is" : "are"} not counted` : "")} />
         <StatTile label="RPO adherence" value={rpo.total > 0 ? `${rpo.meeting}/${rpo.total}` : "—"}
           accent={rpo.total === 0 ? "muted" : rpo.breaching === 0 ? "success" : "warning"}
           sub={rpo.total > 0 ? `${rpo.breaching} breaching target` : "no critical DBs configured"} icon={<GaugeIcon size={16} />} />

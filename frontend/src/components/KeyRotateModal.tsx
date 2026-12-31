@@ -8,6 +8,7 @@ import { useState } from "react";
 import { KeyRound, ShieldAlert, Loader2, CheckCircle2, AlertTriangle, RefreshCw, Copy } from "lucide-react";
 import { api, KeyRotateResult, StepUpError } from "../api";
 import { Button, Modal, Input } from "./ui";
+import TwoFactorCodeInput from "./TwoFactorCodeInput";
 
 // randomKeyHex returns a fresh 64-hex-character (32-byte) key from the browser CSPRNG.
 function randomKeyHex(): string {
@@ -24,15 +25,20 @@ export default function KeyRotateModal({ open, onClose, onRotated }: { open: boo
   const [password, setPassword] = useState("");
   const [code, setCode] = useState(""); // F64: TOTP code, asked for when 2FA is on
   const [needCode, setNeedCode] = useState(false);
-  const [ackNewKeySaved, setAck] = useState(false);
+  // The acknowledgement is for one key: the one in the field when the box was
+  // ticked. Editing the field or generating another leaves it unticked.
+  const [acknowledgedKey, setAcknowledgedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [result, setResult] = useState<KeyRotateResult | null>(null);
 
-  const reset = () => { setCurrent(""); setNext(""); setPassword(""); setCode(""); setNeedCode(false); setAck(false); setErr(""); setResult(null); setBusy(false); };
+  const reset = () => { setCurrent(""); setNext(""); setPassword(""); setCode(""); setNeedCode(false); setAcknowledgedKey(null); setErr(""); setResult(null); setBusy(false); };
   const close = () => { reset(); onClose(); };
 
-  const canRotate = HEX64.test(current.trim()) && HEX64.test(next.trim()) && current.trim().toLowerCase() !== next.trim().toLowerCase() && password.length > 0 && (!needCode || code.trim().length > 0) && ackNewKeySaved && !busy;
+  const newKey = next.trim();
+  const newKeyUsable = HEX64.test(newKey);
+  const ackNewKeySaved = newKeyUsable && acknowledgedKey === newKey;
+  const canRotate = HEX64.test(current.trim()) && newKeyUsable && current.trim().toLowerCase() !== next.trim().toLowerCase() && password.length > 0 && (!needCode || code.trim().length > 0) && ackNewKeySaved && !busy;
 
   const rotate = async () => {
     setBusy(true); setErr("");
@@ -91,12 +97,13 @@ export default function KeyRotateModal({ open, onClose, onRotated }: { open: boo
           {needCode && (
             <div>
               <label className="mb-1 block text-xs font-medium text-on-surface-variant">Two-factor code</label>
-              <Input value={code} onChange={(e) => setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" placeholder="123456 or a recovery code" />
+              <TwoFactorCodeInput value={code} onValue={setCode} />
             </div>
           )}
 
           <label className="flex cursor-pointer items-start gap-2 text-xs text-on-surface-variant">
-            <input type="checkbox" className="mt-0.5" checked={ackNewKeySaved} onChange={(e) => setAck(e.target.checked)} />
+            <input type="checkbox" className="mt-0.5" checked={ackNewKeySaved} disabled={!newKeyUsable}
+              onChange={(e) => setAcknowledgedKey(e.target.checked ? newKey : null)} />
             <span>I have <b>saved the new key</b> somewhere safe and offline, and I will set <span className="font-mono">DOCKBACK_ENCRYPTION_KEY</span> to it before the next restart.</span>
           </label>
 

@@ -41,6 +41,9 @@ type WaitingBackup struct {
 
 type waitingBackupsAnswer struct {
 	Waiting []WaitingBackup `json:"waiting"`
+	// Held are the queued backups that came with a restored application backup:
+	// none starts until somebody asks for it, and none counts as waiting.
+	Held []WaitingBackup `json:"held"`
 }
 
 // waitingBackups describes the queue, most urgent first: the order the dispatcher
@@ -128,5 +131,5 @@ func (s *Server) queuedJob(id string) *queuedJob {
 // handleListWaitingBackups — GET /api/backups/queue. Names and times only: nothing
 // of what a waiting backup was asked with, such as its destinations or its mounts.
 func (s *Server) handleListWaitingBackups(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, waitingBackupsAnswer{Waiting: s.waitingBackups()})
+	writeJSON(w, http.StatusOK, waitingBackupsAnswer{Waiting: s.waitingBackups(), Held: s.heldBackups()})
 }

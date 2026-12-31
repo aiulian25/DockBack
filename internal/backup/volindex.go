@@ -61,8 +61,9 @@ type FileEntry struct {
 	// read in full either way, so this costs a hash and not a second walk.
 	//
 	// Empty on an index built before this existed, and on entries the archive
-	// does not carry; a comparison degrades to size and mtime there rather than
-	// claiming a proof it does not have.
+	// does not carry. A restore's content comparison does not check such an entry
+	// at all, and says so: without a hash there is nothing to compare, and whether
+	// the archive carried the file is not known from the index either.
 	MD5 string `json:"h,omitempty"`
 }
 
@@ -414,27 +415,47 @@ func sanitizeVolPaths(paths []string) []string {
 	return out
 }
 
+// ErrChainLoop says a target's incremental chain leads back into itself in the
+// catalog: some backup is, through its parents, its own ancestor. Which backups
+// depend on which cannot be established from such records.
+var ErrChainLoop = errors.New("the incremental chain recorded in the catalog leads back into itself")
+
 // ChainDescendants returns every backup id that transitively depends on `id`
 // as a chain ancestor (children, grandchildren, …) — the set a manual delete
 // would orphan (F63). parentOf maps child→parent (ChainParentMap /
 // Store.BackupParentMap). Sorted for determinism. Pure.
-func ChainDescendants(id string, parentOf map[string]string) []string {
+//
+// Each backup is expanded once, so the walk ends whatever the records say. A
+// backup has one parent, so meeting one a second time means the chain loops:
+// the ids gathered so far are returned with an error wrapping ErrChainLoop, and
+// the caller must not treat the list as complete.
+func ChainDescendants(id string, parentOf map[string]string) ([]string, error) {
 	children := map[string][]string{}
 	for c, p := range parentOf {
 		children[p] = append(children[p], c)
 	}
 	var out []string
+	expanded := map[string]bool{id: true}
+	loopAt := ""
 	stack := []string{id}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		for _, c := range children[cur] {
+			if expanded[c] {
+				loopAt = c
+				continue
+			}
+			expanded[c] = true
 			out = append(out, c)
 			stack = append(stack, c)
 		}
 	}
 	sort.Strings(out)
-	return out
+	if loopAt != "" {
+		return out, fmt.Errorf("%w (at backup %s)", ErrChainLoop, short(loopAt))
+	}
+	return out, nil
 }
 
 // protectedAncestors returns the set of backup ids that must be RETAINED because a
@@ -648,9 +669,19 @@ type FileVerdict struct {
 	// is that container's doing, not something the restore got wrong.
 	ChangedByOtherWriters []string `json:"changed_by_other_writers,omitempty"`
 	// Unhashed counts entries with no recorded hash, so a partial index reports
-	// what it could not check instead of implying it checked everything.
+	// what it could not check instead of implying it checked everything. These
+	// were not compared in any way: not their content, size or time, and not
+	// whether they are there. They are in none of the totals above.
 	Unhashed int `json:"unhashed,omitempty"`
+	// UnhashedNamed names the first of them, in path order, so the report can
+	// say which files it is silent about. Capped at maxNamedUnchecked; Unhashed
+	// is the full count.
+	UnhashedNamed []string `json:"unhashed_named,omitempty"`
 }
+
+// maxNamedUnchecked bounds how many unchecked files a verdict names. An index
+// can leave tens of thousands without a hash, and the verdict is stored.
+const maxNamedUnchecked = 20
 
 // Clean reports whether every durable file came back byte-for-byte.
 func (v FileVerdict) Clean() bool {
@@ -660,6 +691,9 @@ func (v FileVerdict) Clean() bool {
 // Headline is the same wording bar the table split uses.
 func (v FileVerdict) Headline() string {
 	line := fmt.Sprintf("%d/%d durable identical", v.DurableIdentical, v.DurableTotal)
+	if v.Unhashed > 0 {
+		line += fmt.Sprintf("; %d not checked", v.Unhashed)
+	}
 	if len(v.VolatileDifferent) > 0 {
 		line += fmt.Sprintf("; %d volatile differ (expected)", len(v.VolatileDifferent))
 	}
@@ -672,10 +706,29 @@ func (v FileVerdict) Headline() string {
 // Proved says what a clean verdict proves. With files another container has
 // changed since, that is no longer every file.
 func (v FileVerdict) Proved() string {
+	proved := "every one came back byte-for-byte, not merely the same size"
 	if len(v.ChangedByOtherWriters) > 0 {
-		return "every file no other container has changed since came back byte-for-byte, not merely the same size"
+		proved = "every file no other container has changed since came back byte-for-byte, not merely the same size"
 	}
-	return "every one came back byte-for-byte, not merely the same size"
+	if v.Unhashed == 0 {
+		return proved
+	}
+	return fmt.Sprintf("of the files that carry a recorded content hash, %s. The %d without one %s not checked at all",
+		proved, v.Unhashed, plural(v.Unhashed, "was", "were"))
+}
+
+// UncheckedNotice says which files a comparison is silent about, "" when it
+// checked every entry.
+func (v FileVerdict) UncheckedNotice() string {
+	if v.Unhashed == 0 {
+		return ""
+	}
+	named := strings.Join(v.UnhashedNamed, ", ")
+	if more := v.Unhashed - len(v.UnhashedNamed); more > 0 {
+		named += fmt.Sprintf(" and %d more", more)
+	}
+	return fmt.Sprintf("%d restored %s carried no recorded content hash and %s NOT checked: not the content, size or time, and not whether %s arrived (%s)",
+		v.Unhashed, plural(v.Unhashed, "file", "files"), plural(v.Unhashed, "was", "were"), plural(v.Unhashed, "it", "they"), named)
 }
 
 // withChangedByOtherWriters moves these files out of the failures and names
@@ -701,7 +754,9 @@ func (v FileVerdict) withChangedByOtherWriters(changed []string) FileVerdict {
 //
 // Entries without a recorded hash are counted as unchecked, never as passing: an
 // index built before content hashing existed must not read as a proof it never
-// made.
+// made. They are not looked for on disk either: an entry has no hash when the
+// archive did not carry the file as well as when the capture stopped recording
+// hashes, and the index does not say which, so "not there" would be a guess.
 func CompareFileHashes(idx VolIndex, restored map[string]string) FileVerdict {
 	verdict := FileVerdict{At: nowRFC3339()}
 	entries := append([]FileEntry(nil), idx.Entries...)
@@ -710,6 +765,9 @@ func CompareFileHashes(idx VolIndex, restored map[string]string) FileVerdict {
 	for _, entry := range entries {
 		if entry.MD5 == "" {
 			verdict.Unhashed++
+			if len(verdict.UnhashedNamed) < maxNamedUnchecked {
+				verdict.UnhashedNamed = append(verdict.UnhashedNamed, entry.Path)
+			}
 			continue
 		}
 		got, present := restored[entry.Path]

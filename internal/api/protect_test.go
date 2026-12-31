@@ -1,9 +1,124 @@
 package api
 
 import (
+	"database/sql"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"dockback/internal/dockercli"
+	"dockback/internal/store"
 )
+
+func runningContainer(name string) *dockercli.Container {
+	return &dockercli.Container{ID: name + "-id", Name: name, State: "running"}
+}
+
+// scheduleFor stores one schedule with these targets and returns its id.
+func scheduleFor(t *testing.T, s *Server, id string, enabled bool, targets ...ScheduleTarget) {
+	t.Helper()
+	row, err := Schedule{Name: id, Enabled: enabled, Kind: "daily", Time: "03:00", Targets: targets}.toRow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row.ID = id
+	if err := s.store.UpsertSchedule(row); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// FIX-023. Protect says a container is scheduled only when a run would take it.
+// A schedule for some other compose project on the same node used to count,
+// and the container was left with no automatic backup and a message saying it
+// had one.
+func TestProtectDoesNotCountAnUnrelatedStackScheduleAsCoverage(t *testing.T) {
+	s := &Server{store: testStore(t)}
+	scheduleFor(t, s, "other-stack", true, ScheduleTarget{NodeID: "n1", Stack: "blog"})
+	standalone := runningContainer("paperless")
+
+	covered, added, enabled, scheduleID, err := s.scheduleProtect("n1", standalone)
+
+	if err != nil || !covered || !added || !enabled || scheduleID != "other-stack" {
+		t.Fatalf("the container must be added to the schedule, not taken as covered by it: covered=%v added=%v enabled=%v id=%q err=%v", covered, added, enabled, scheduleID, err)
+	}
+	if got := s.containerSchedules("n1", standalone.ID, standalone.Name); len(got) != 1 || got[0].Covers != coveredByName {
+		t.Errorf("the saved schedules must take the container by name: %+v", got)
+	}
+	// Asked again, it is covered and nothing more is added.
+	if _, addedAgain, _, _, err := s.scheduleProtect("n1", standalone); err != nil || addedAgain {
+		t.Errorf("a second request must add nothing: added=%v err=%v", addedAgain, err)
+	}
+}
+
+func TestProtectUsesTheSchedulersOwnRules(t *testing.T) {
+	member := &dockercli.Container{ID: "blog-db-1-id", Name: "blog-db-1", State: "running", Stack: "blog"}
+	stopped := &dockercli.Container{ID: "old-id", Name: "old", State: "exited"}
+	cases := map[string]struct {
+		target    ScheduleTarget
+		container *dockercli.Container
+		added     bool
+	}{
+		"a member of the scheduled stack is covered":         {ScheduleTarget{NodeID: "n1", Stack: "blog"}, member, false},
+		"a whole-node target covers a running container":     {ScheduleTarget{NodeID: "n1"}, runningContainer("paperless"), false},
+		"a whole-node target does not take a stopped one":    {ScheduleTarget{NodeID: "n1"}, stopped, true},
+		"a target by container id covers that container":     {ScheduleTarget{NodeID: "n1", ContainerID: "paperless-id"}, runningContainer("paperless"), false},
+		"a whole-node target on another node covers nothing": {ScheduleTarget{NodeID: "n2"}, runningContainer("paperless"), true},
+	}
+	for name, tc := range cases {
+		s := &Server{store: testStore(t)}
+		scheduleFor(t, s, "nightly", true, tc.target)
+
+		covered, added, _, _, err := s.scheduleProtect("n1", tc.container)
+
+		if err != nil || !covered || added != tc.added {
+			t.Errorf("%s: covered=%v added=%v err=%v, want covered and added=%v", name, covered, added, err, tc.added)
+		}
+	}
+}
+
+func TestProtectPrefersAScheduleThatIsSwitchedOn(t *testing.T) {
+	s := &Server{store: testStore(t)}
+	scheduleFor(t, s, "a-off", false, ScheduleTarget{NodeID: "n1", ContainerName: "paperless"})
+	scheduleFor(t, s, "b-on", true, ScheduleTarget{NodeID: "n1"})
+
+	covered, added, enabled, scheduleID, err := s.scheduleProtect("n1", runningContainer("paperless"))
+
+	if err != nil || !covered || added || !enabled || scheduleID != "b-on" {
+		t.Errorf("covered=%v added=%v enabled=%v id=%q err=%v, want the enabled schedule reported", covered, added, enabled, scheduleID, err)
+	}
+}
+
+// A schedule that could not be saved is not coverage: the old answer was
+// "scheduled", and the container had no schedule at all.
+func TestProtectSaysWhenTheScheduleCouldNotBeSaved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "protect.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	s := &Server{store: st}
+	scheduleFor(t, s, "nightly", true, ScheduleTarget{NodeID: "n1", ContainerName: "other"})
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER refuse_schedules BEFORE UPDATE ON schedules BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	covered, added, _, _, err := s.scheduleProtect("n1", runningContainer("paperless"))
+
+	if err == nil || covered || added {
+		t.Fatalf("a refused save must be an error and no coverage: covered=%v added=%v err=%v", covered, added, err)
+	}
+	// Reopened, the catalog agrees: the schedule still has its one target.
+	rows, _ := st.ListSchedules()
+	if len(rows) != 1 || len(scheduleFromRow(rows[0]).Targets) != 1 {
+		t.Errorf("the schedule changed although the save was refused: %+v", rows)
+	}
+}
 
 // F38: when Protect adds a container to a schedule that is DISABLED, the result
 // must report schedule_enabled=false AND the id of that schedule, so the UI can
@@ -24,7 +139,10 @@ func TestScheduleProtectDisabledReturnsID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	covered, added, enabled, schedID := s.scheduleProtect("n1", "paperless")
+	covered, added, enabled, schedID, err := s.scheduleProtect("n1", runningContainer("paperless"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !covered {
 		t.Error("container should be covered (added to the existing schedule)")
 	}
@@ -54,7 +172,7 @@ func TestScheduleProtectEnabledReturnsID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	covered, _, enabled, schedID := s.scheduleProtect("n1", "paperless")
+	covered, _, enabled, schedID, _ := s.scheduleProtect("n1", runningContainer("paperless"))
 	if !covered || !enabled {
 		t.Errorf("covered=%v enabled=%v, want both true", covered, enabled)
 	}
@@ -67,7 +185,7 @@ func TestScheduleProtectEnabledReturnsID(t *testing.T) {
 // returns its (non-empty) id — never a silent no-op.
 func TestScheduleProtectCreatesEnabled(t *testing.T) {
 	s := &Server{store: testStore(t)}
-	covered, added, enabled, schedID := s.scheduleProtect("n1", "paperless")
+	covered, added, enabled, schedID, _ := s.scheduleProtect("n1", runningContainer("paperless"))
 	if !covered || !added || !enabled {
 		t.Errorf("covered=%v added=%v enabled=%v, want all true", covered, added, enabled)
 	}
@@ -275,5 +393,32 @@ func TestProtectStackSummaryStatesWhatChanged(t *testing.T) {
 	solo := protectStackSummary(protectStackResp{Stack: "solo", Services: 1, Destinations: []string{"Local"}, Scheduled: true, ScheduleEnabled: true})
 	if strings.Contains(solo, "App-consistent") {
 		t.Errorf("a single-service project has nothing to be consistent across: %s", solo)
+	}
+}
+
+// FIX-023, the stack path: a stack target that could not be saved is not
+// coverage either.
+func TestProtectStackSaysWhenTheScheduleCouldNotBeSaved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "protectstack.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	s := &Server{store: st}
+	scheduleFor(t, s, "nightly", true, ScheduleTarget{NodeID: "n1", ContainerName: "other"})
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER refuse_schedules BEFORE UPDATE ON schedules BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	covered, added, _, _, _ := s.scheduleProtectStack("n1", "blog", true, []string{"blog-db"})
+
+	if covered || added {
+		t.Errorf("a refused save must not be reported as coverage: covered=%v added=%v", covered, added)
 	}
 }

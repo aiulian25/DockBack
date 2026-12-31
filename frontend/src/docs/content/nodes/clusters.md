@@ -22,7 +22,7 @@ There are two ways, and they do the same thing.
 
 `prod` and `Prod` are the **same cluster**. If you type a spelling that differs only in case from one that already exists, DockBack quietly uses the existing spelling rather than creating a second cluster. This is deliberate: a fleet silently split in two by a capital letter is a real failure, and it is exactly what the old free-text field allowed.
 
-A name can be up to 64 characters and may contain spaces and non-English characters. It cannot contain `/` or `\`.
+The same rule covers every alphabet: `Équipe` and `équipe` are one cluster too. A name can be up to 64 characters and may contain spaces and non-English characters. It cannot contain `/` or `\`.
 
 ## Assigning servers to a cluster
 
@@ -42,7 +42,7 @@ A server always belongs to exactly one cluster; leaving the field blank puts it 
 
 - **Settings → Clusters** — expand a cluster to see its servers with live reachability.
 - **Dashboard** — with more than one cluster, server cards are grouped under a per-cluster band. Each card shows that server's container counts; click through for its containers.
-- **Servers** page — the cluster filter chips narrow the table to one cluster.
+- **Servers** page — the cluster filter chips narrow the table to one cluster. The Dashboard has the same chips. If the cluster you chose loses its last server or is renamed while the page is open, the page goes back to **All**. A cluster may be named `all`: its chip shows only its own servers, and **All** is every cluster.
 - **Search / command palette** — a node's cluster is a search keyword.
 
 There is no single "all containers in this cluster" list. Containers belong to a server, and DockBack's container views are per server — a cluster narrows *which servers* you are looking at, not the container list itself.
@@ -147,4 +147,8 @@ This is an **added label on the existing series**, not a new metric, so a dashbo
 
 ## Upgrading from an earlier version
 
-Nothing to do. On first start after the upgrade, DockBack adopts the cluster names your servers were already using — if every server was in `default`, you get one cluster called `default` and the UI looks unchanged. Whatever was typed before is kept exactly as it was, even a name the new rules would reject.
+Nothing to do. On first start after the upgrade, DockBack adopts the cluster names your servers were already using — if every server was in `default`, you get one cluster called `default` and the UI looks unchanged. Whatever was typed before is kept, even a name the new rules would reject.
+
+Servers whose cluster was typed with different capitals (`Prod` on one, `prod` on another) become members of **one** cluster, under the spelling that was registered first, and the cluster's policy now reaches all of them. Earlier versions counted them as one cluster and applied its policy to only the servers spelled exactly like it. Before DockBack changes any of this it stores a copy of what was there in its own settings (`clusters.identity_backup.<time>`).
+
+If two **different** policies had been saved under two spellings of one cluster, DockBack does not choose for you: the one under the registered name stays in force, the other is kept unused, and the cluster's row in *Settings → Clusters* says so (as does the log at start). Open the cluster's policy and save the one you want; that settles it and removes the unused one.

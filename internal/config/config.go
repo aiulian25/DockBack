@@ -122,7 +122,38 @@ type Config struct {
 
 // TLSEnabled reports whether the app should serve HTTPS directly.
 func (c *Config) TLSEnabled() bool {
-	return (c.TLSCert != "" && c.TLSKey != "") || c.TLSSelfSigned
+	return Listener{Cert: c.TLSCert, Key: c.TLSKey, SelfSigned: c.TLSSelfSigned}.ServesTLS()
+}
+
+const (
+	envTLSCert       = "DOCKBACK_TLS_CERT"
+	envTLSKey        = "DOCKBACK_TLS_KEY"
+	envTLSSelfSigned = "DOCKBACK_TLS_SELF_SIGNED"
+	envPort          = "PORT"
+	defaultPort      = "28734"
+)
+
+// Listener is how the server listens, as the environment alone says it. The
+// server and the image's liveness probe are two processes with one environment;
+// both read it here, so the probe cannot ask for HTTP from an HTTPS listener.
+type Listener struct {
+	Port       string
+	Cert       string
+	Key        string
+	SelfSigned bool
+}
+
+func ListenerFromEnv() Listener {
+	return Listener{
+		Port:       envOr(envPort, defaultPort),
+		Cert:       os.Getenv(envTLSCert),
+		Key:        os.Getenv(envTLSKey),
+		SelfSigned: envBool(envTLSSelfSigned, false),
+	}
+}
+
+func (l Listener) ServesTLS() bool {
+	return (l.Cert != "" && l.Key != "") || l.SelfSigned
 }
 
 // Load resolves configuration from the environment, applying safe defaults.
@@ -189,19 +220,18 @@ func Load() (*Config, error) {
 			"address is not trusted at all: set DOCKBACK_TRUSTED_PROXIES to your proxy's source CIDR(s) (§10.1).")
 	}
 
-	port, err := strconv.Atoi(envOr("PORT", "28734"))
+	port, err := strconv.Atoi(envOr(envPort, defaultPort))
 	if err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("invalid PORT %q", os.Getenv("PORT"))
+		return nil, fmt.Errorf("invalid PORT %q", os.Getenv(envPort))
 	}
 	c.Port = port
 
 	// Optional built-in TLS. cert+key must be provided together;
 	// self-signed is a separate quick-LAN option.
-	c.TLSCert = os.Getenv("DOCKBACK_TLS_CERT")
-	c.TLSKey = os.Getenv("DOCKBACK_TLS_KEY")
-	c.TLSSelfSigned = envBool("DOCKBACK_TLS_SELF_SIGNED", false)
+	listener := ListenerFromEnv()
+	c.TLSCert, c.TLSKey, c.TLSSelfSigned = listener.Cert, listener.Key, listener.SelfSigned
 	if (c.TLSCert == "") != (c.TLSKey == "") {
-		return nil, fmt.Errorf("DOCKBACK_TLS_CERT and DOCKBACK_TLS_KEY must be set together")
+		return nil, fmt.Errorf("%s and %s must be set together", envTLSCert, envTLSKey)
 	}
 
 	key, ephemeral, err := loadKey()

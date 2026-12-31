@@ -1,6 +1,7 @@
 package dockercli
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -18,7 +19,10 @@ func TestDemuxDockerLogStripsFraming(t *testing.T) {
 		append([]byte{1, 0, 0, 0, 0, 0, 0, 6}, []byte("stdout")...),
 		append([]byte{2, 0, 0, 0, 0, 0, 0, 6}, []byte("stderr")...)...,
 	)
-	got := demuxDockerLog(framed)
+	got, _, err := tailOfDockerLog(bytes.NewReader(framed))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(got, "stdout") || !strings.Contains(got, "stderr") {
 		t.Fatalf("both streams must be demuxed: %q", got)
 	}
@@ -35,11 +39,11 @@ func TestDemuxDockerLogStripsFraming(t *testing.T) {
 // mangle them.
 func TestDemuxDockerLogPassesTTYThrough(t *testing.T) {
 	raw := "ImproperlyConfigured: PAPERLESS_SECRET_KEY is not set\n"
-	if got := demuxDockerLog([]byte(raw)); got != raw {
-		t.Fatalf("unframed output must pass through unchanged: %q", got)
+	if got, _, err := tailOfDockerLog(strings.NewReader(raw)); err != nil || got != raw {
+		t.Fatalf("unframed output must pass through unchanged: %q %v", got, err)
 	}
-	if got := demuxDockerLog(nil); got != "" {
-		t.Fatalf("empty input must yield empty output: %q", got)
+	if got, _, err := tailOfDockerLog(strings.NewReader("")); err != nil || got != "" {
+		t.Fatalf("empty input must yield empty output: %q %v", got, err)
 	}
 }
 

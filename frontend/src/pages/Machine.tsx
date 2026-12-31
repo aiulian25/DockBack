@@ -22,6 +22,7 @@ import {
 import { api, MachineResp, fmtBytes } from "../api";
 import { Button, Card } from "../components/ui";
 import { usePoll } from "../hooks/usePoll";
+import { memoryUsedPercent } from "../lib/machineMemory";
 
 // Subsystem identity colours. Muted, disjoint from the status palette, and drawn
 // ONLY as a rule under the subsystem name — never a dot or a swatch.
@@ -124,6 +125,7 @@ export default function Machine() {
   usePoll(() => load(), scanning ? 2500 : POLL_MS, [id, scanning]);
 
   const m = d?.machine;
+  const memoryUsed = memoryUsedPercent(m?.memory);
   const ident = m?.identity;
   // The server seeds every list, but a nil Go slice serialising to `null` is
   // exactly what crashed this page once (`warnings.length` on null). Normalise
@@ -264,13 +266,11 @@ export default function Machine() {
                 container-sum. */}
             <Tile
               name="Memory" color={ACCENT.mem} icon={MemoryStick}
-              value={m && m.memory.total_bytes > 0
-                ? pct(m.memory.used_bytes, m.memory.total_bytes).toFixed(1)
-                : "—"}
-              unit={m && m.memory.total_bytes > 0 ? "%" : undefined}
-              fill={m ? pct(m.memory.used_bytes, m.memory.total_bytes) : 0}
+              value={memoryUsed === null ? "—" : memoryUsed.toFixed(1)}
+              unit={memoryUsed === null ? undefined : "%"}
+              fill={memoryUsed ?? 0}
             >
-              {m && m.memory.total_bytes > 0 ? (
+              {m && memoryUsed !== null ? (
                 <>
                   {fmtBytes(m.memory.used_bytes)} used of {fmtBytes(m.memory.total_bytes)}<br />
                   {fmtBytes(m.memory.available_bytes)} available · {fmtBytes(m.memory.cached_bytes)} cached
@@ -279,7 +279,7 @@ export default function Machine() {
                   )}
                 </>
               ) : (
-                <>{fmtBytes(d.host?.mem_total || 0)} total<br />Usage not reported</>
+                <>{fmtBytes(m?.memory.total_bytes || d.host?.mem_total || 0)} total<br />Usage not reported</>
               )}
             </Tile>
 

@@ -64,12 +64,12 @@ func RunCloneRedaction(ctx context.Context, c *client.Client, cloneID, script st
 	if err != nil {
 		return nil, fmt.Errorf("reading the copy's mounts: %w", err)
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"/bin/sh", "-c", script},
 			AttachStdout: true, AttachStderr: true, Labels: sidecarLabels(),
 		},
-		cloneRedactionHostConfig(info.Mounts), nil, nil, "")
+		cloneRedactionHostConfig(info.Mounts))
 	if err != nil {
 		return nil, fmt.Errorf("redaction helper create: %w", err)
 	}

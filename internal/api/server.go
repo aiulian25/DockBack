@@ -27,11 +27,13 @@ import (
 
 // Server wires together all dependencies and exposes an http.Handler.
 type Server struct {
-	cfg    *config.Config
-	store  *store.Store
-	reg    *dockercli.Registry
-	engine *backup.Engine
-	bcast  *broadcaster
+	// outbound counts notification deliveries under way (sendOutbound).
+	outbound sync.WaitGroup
+	cfg      *config.Config
+	store    *store.Store
+	reg      *dockercli.Registry
+	engine   *backup.Engine
+	bcast    *broadcaster
 
 	// recoveryTool is the embedded dockback-recover.py served for the "restore
 	// without DockBack" recovery kit (F35). recoveryToolSHA is its hex SHA-256 so
@@ -86,6 +88,10 @@ type Server struct {
 	// are serialized by it as well (SO-3, SO-5).
 	createMu sync.Mutex
 
+	// importedOperationsUnsettled is set when a restored catalog's queue and hold
+	// records could not be held for review at start. This process then neither
+	// resumes the queue nor settles the journal, since either would replay them.
+	importedOperationsUnsettled bool
 	// drillMu runs one restore drill at a time, and drillsInFlight refuses a second
 	// request to drill a backup that is already waiting for or holding it.
 	drillMu        sync.Mutex
@@ -112,6 +118,10 @@ type Server struct {
 	// purgeDeferred remembers why a forgotten node could not be purged, so the
 	// reason is logged when it changes and not on every sweep.
 	purgeDeferred sync.Map // node id -> reason
+	// nodeRemoval orders an Undo against the permanent removal of the same
+	// node; nodesBeingRemoved names the nodes whose removal has begun.
+	nodeRemoval       sync.Mutex
+	nodesBeingRemoved map[string]bool
 
 	// backfill tracks a per-destination "backfill existing history" sweep (F51):
 	// one at a time per destination, with live progress for the GET status endpoint.
@@ -126,10 +136,6 @@ type Server struct {
 	// log on (backup id / "stack:<project>" / "node:<id>").
 	restoreMu sync.Mutex
 	restores  map[string]*restoreRun
-
-	// runLogTick counts persisted run-log lines so we trim (bound growth) only
-	// every so often rather than on every line (F8).
-	runLogTick atomic.Uint64
 
 	// Fleet-scale job queue (PLAN §4.13): a priority queue drained by a single
 	// dispatcher into the global+per-node concurrency caps, so interactive backups
@@ -466,10 +472,11 @@ const (
 // polling), and runs a slow periodic reconcile that re-samples stats and catches
 // any missed events.
 func (s *Server) StartBackground() {
-	s.reconcileHolds()             // before anything can claim work: settle what the last process held
-	s.interruptAbandonedRestores() // likewise: no restore survives a restart, whatever its row says
-	s.undoPolicyLeftByDrills()     // before the first refresh: what a drill's container was given under its own name
-	s.loadInventoryCache()         // instant dashboard + survives restart
+	s.holdImportedOperations()      // first of all: what a restored application backup brought is not replayed
+	s.settleHoldsOfTheLastProcess() // before anything can claim work
+	s.interruptAbandonedRestores()  // likewise: no restore survives a restart, whatever its row says
+	s.undoPolicyLeftByDrills()      // before the first refresh: what a drill's container was given under its own name
+	s.loadInventoryCache()          // instant dashboard + survives restart
 	go func() {
 		s.refreshAll()
 		s.manageWatchers()
@@ -480,21 +487,22 @@ func (s *Server) StartBackground() {
 			s.manageWatchers() // start/stop watchers as nodes are added/removed
 		}
 	}()
-	s.resumeQueuedJobs()       // re-enqueue jobs persisted before a restart (PLAN §9.10)
-	go s.dispatchLoop()        // drain the fleet-scale job queue into the caps (PLAN §4.13)
-	s.startScheduler()         // global auto-backup schedule (PLAN §4.7)
-	s.startRetentionPrune()    // optional scheduled fleet-wide retention sweep (F17)
-	s.startNodePurge()         // hard-delete forgotten nodes once their undo window elapses
-	s.startAppBackupSchedule() // automatic application (control-plane) backups (F4)
-	s.startOffsiteDrain()      // send deferred/failed offsite copies when they are due (DBK-011)
-	s.startScrub()             // periodic re-verification of stored backups (PLAN §9.4)
-	s.startDrills()            // periodic per-container restore drills into a sandbox (PLAN §9.4)
-	s.startStandby()           // periodic cross-node standby rehearsals (F62)
-	s.startTestCloneReaper()   // remove expired one-click test clones + their volumes (F219)
-	s.startCriticalLoop()      // low-RPO dumps for critical databases (PLAN §9.7)
-	s.startAlertMonitor()      // state-based operational alerts (dest full, key not backed up) (PLAN §9.15)
-	s.startDigest()            // optional daily summary digest of the last 24h (F15)
-	s.startAuditBeacon()       // publish the audit chain head off-host on a cadence (F200)
+	s.resumeQueueOfTheLastProcess() // re-enqueue jobs persisted before a restart (PLAN §9.10)
+	go s.dispatchLoop()             // drain the fleet-scale job queue into the caps (PLAN §4.13)
+	s.startScheduler()              // global auto-backup schedule (PLAN §4.7)
+	s.startRetentionPrune()         // optional scheduled fleet-wide retention sweep (F17)
+	s.startNodePurge()              // hard-delete forgotten nodes once their undo window elapses
+	s.startAppBackupSchedule()      // automatic application (control-plane) backups (F4)
+	s.startOffsiteDrain()           // send deferred/failed offsite copies when they are due (DBK-011)
+	s.startScrub()                  // periodic re-verification of stored backups (PLAN §9.4)
+	s.startDrills()                 // periodic per-container restore drills into a sandbox (PLAN §9.4)
+	s.startStandby()                // periodic cross-node standby rehearsals (F62)
+	s.warnOfClusterPolicyConflicts()
+	s.startTestCloneReaper() // remove expired one-click test clones + their volumes (F219)
+	s.startCriticalLoop()    // low-RPO dumps for critical databases (PLAN §9.7)
+	s.startAlertMonitor()    // state-based operational alerts (dest full, key not backed up) (PLAN §9.15)
+	s.startDigest()          // optional daily summary digest of the last 24h (F15)
+	s.startAuditBeacon()     // publish the audit chain head off-host on a cadence (F200)
 	// Periodic expired/idle-session sweep so dead rows + their csrf entries don't
 	// accumulate (they're also pruned lazily on access). (PLAN §10.2)
 	go func() {
@@ -512,6 +520,9 @@ func (s *Server) StartBackground() {
 			_ = s.store.PruneNodeHealth(time.Now().AddDate(0, 0, -90).Unix())
 			// Keep the persistent alert inbox bounded (F46) — newest 2000 kept.
 			_ = s.store.PruneAlerts(2000)
+			// Run logs are bounded as they are written. Ones that outgrew the
+			// bound before that, and are finished, are brought back a few per pass.
+			_, _ = s.store.TrimOversizedRunLogs(oversizedRunLogsPerPass)
 			// Both of these grow with the OUTSIDE world rather than with the
 			// fleet: one lockout row per address that has ever failed a sign-in,
 			// one throttle stamp per alert kind per scope. Neither had anything
@@ -585,6 +596,12 @@ func (s *Server) purgeNode(id string) {
 		s.reportPurgeDeferred(id, reason)
 		return
 	}
+	// From here the node is being removed for good. An Undo that got in first
+	// leaves it alone; one that comes later is refused (FIX-075).
+	if !s.beginNodeRemoval(id) {
+		return
+	}
+	defer s.endNodeRemoval(id)
 	// Stop using the connection (idempotent — the soft-delete already did this).
 	s.reg.Remove(id)
 	s.stopWatcher(id)
@@ -602,19 +619,39 @@ func (s *Server) purgeNode(id string) {
 	}
 	s.purgeDeferred.Delete(id)
 
-	// Drop this node's targets from every saved schedule.
-	s.removeNodeFromSchedules(id)
-
-	// Per-node/per-container settings + policy overrides, then node-level state.
-	_ = s.store.PurgeNodeData(id)
-	_ = s.store.DeleteNodeInventory(id)
-	_ = s.store.DeleteNodeEvents(id)
-	_ = s.store.DeleteHostKey(id)
-	s.machineForget(id)        // F105: never let a recycled id inherit another machine's hardware
-	_ = s.store.DeleteNode(id) // removes the row + its sealed credentials last
+	// The catalog side is one transaction, and the purge is announced only once it
+	// has gone through: a failure leaves the node forgotten and is tried again at
+	// the next sweep.
+	if err := s.removeNodeFromSchedules(id); err != nil {
+		s.reportPurgeDeferred(id, "its scheduled targets could not be removed yet: "+err.Error())
+		return
+	}
+	purged, err := s.store.PurgeForgottenNode(id, []string{criticalSetting, autosnapSetting}, time.Now().Unix())
+	if errors.Is(err, store.ErrNodeNotForgotten) {
+		return
+	}
+	if err != nil {
+		s.reportPurgeDeferred(id, "its catalog records could not be removed yet: "+err.Error())
+		return
+	}
+	s.machineForget(id) // F105: never let a recycled id inherit another machine's hardware
+	s.reportFallbackLost(id, purged.FallbackLost)
 
 	s.logSink("node", "INFO", fmt.Sprintf("Purged forgotten node %s and its data (%d backup(s) removed, %d kept listed until their last copy can be deleted)", id, deletedBackups, keptBackups))
-	_ = s.store.Audit("system", "node.purge", id, fmt.Sprintf("backups_deleted=%d backups_deletion_incomplete=%d", deletedBackups, keptBackups))
+	_ = s.store.Audit("system", "node.purge", id, fmt.Sprintf("backups_deleted=%d backups_deletion_incomplete=%d standbys_removed=%d standbys_without_fallback=%d",
+		deletedBackups, keptBackups, purged.StandbysRemoved, len(purged.FallbackLost)))
+}
+
+// reportFallbackLost tells the owner of each standby that rehearsed onto a server
+// which has now been removed for good. The standby is kept, without proof, until
+// it is given another fallback.
+func (s *Server) reportFallbackLost(removedNodeID string, lost []store.Standby) {
+	for _, standby := range lost {
+		owner := s.nodeNameOr(standby.NodeID) + "/" + standby.Target
+		s.logSink("standby", "WARN", fmt.Sprintf("The standby for %s used server %s as its fallback, and that server has been permanently removed. It has no proven fallback until you choose another", owner, removedNodeID))
+		s.notify(notify.KindScrubFailed, "Standby has no fallback server: "+standby.Target,
+			fmt.Sprintf("%s rehearsed onto a server that has been permanently removed. Open it and choose another fallback server.", owner))
+	}
 }
 
 // purgeEveryBackup is more rows than one node can have: the purge lists them all at
@@ -667,6 +704,9 @@ func (s *Server) purgeNodeBackups(ctx context.Context, summaries []*store.Backup
 			return deleted, kept, false
 		}
 		deletion, err := s.engine.DeleteBackup(ctx, b)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
 		if err != nil {
 			return deleted, kept, false
 		}
@@ -681,10 +721,10 @@ func (s *Server) purgeNodeBackups(ctx context.Context, summaries []*store.Backup
 
 // removeNodeFromSchedules drops every target belonging to a node from all saved
 // schedules, so a purged node leaves no dangling scheduled targets.
-func (s *Server) removeNodeFromSchedules(nodeID string) {
+func (s *Server) removeNodeFromSchedules(nodeID string) error {
 	rows, err := s.store.ListSchedules()
 	if err != nil {
-		return
+		return err
 	}
 	for _, row := range rows {
 		sc := scheduleFromRow(row)
@@ -698,11 +738,16 @@ func (s *Server) removeNodeFromSchedules(nodeID string) {
 			continue // nothing for this node
 		}
 		sc.Targets = kept
-		if newRow, err := sc.toRow(); err == nil {
-			newRow.LastRun = row.LastRun // preserve the run baseline
-			_ = s.store.UpsertSchedule(newRow)
+		newRow, err := sc.toRow()
+		if err != nil {
+			return err
+		}
+		newRow.LastRun = row.LastRun // preserve the run baseline
+		if err := s.store.UpsertSchedule(newRow); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (s *Server) refreshAll() {
@@ -1256,26 +1301,19 @@ func (s *Server) logSink(backupID, level, msg string) {
 	// Only real run ids (a backup/stack id) are stored — not the fleet-wide
 	// sources like schedule/notify/queue that aren't tied to one artifact.
 	if isRunLogID(backupID) {
-		if err := s.store.AppendRunLog(backupID, level, msg); err == nil {
-			// Trim occasionally (not every line) to bound growth for chatty runs.
-			if s.runLogTick.Add(1)%256 == 0 {
-				_ = s.store.TrimRunLog(backupID, maxRunLogLines)
-			}
-		}
+		_ = s.store.AppendRunLog(backupID, level, msg)
 	} else if reservedLogSources[backupID] {
 		// F46: persist fleet-wide operational lines (schedule/queue/critical/notify)
 		// into a bounded activity log — reusing run_logs under an "ops:" id, no new
 		// table — so "what happened last night" survives a restart and the SSE ring wrap.
-		if err := s.store.AppendRunLog("ops:"+backupID, level, msg); err == nil {
-			if s.runLogTick.Add(1)%256 == 0 {
-				_ = s.store.TrimRunLog("ops:"+backupID, maxRunLogLines)
-			}
-		}
+		_ = s.store.AppendRunLog("ops:"+backupID, level, msg)
 	}
 }
 
-// maxRunLogLines bounds a single run's persisted log (newest kept).
-const maxRunLogLines = 2000
+// oversizedRunLogsPerPass bounds how many finished, over-long run logs one
+// housekeeping pass trims, so a catalog with many of them is worked through
+// gradually and no pass holds the catalog for long.
+const oversizedRunLogsPerPass = 25
 
 // reservedLogSources are logSink sources that are fleet-wide, not a single
 // backup/restore run, so their lines aren't persisted per-run (F8).
@@ -1481,6 +1519,8 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	// The backups that have not started (SO-5). No backup's id is "queue", and the
 	// mux prefers this path to the {id} one below.
 	mux.Handle("GET /api/backups/queue", s.auth(http.HandlerFunc(s.handleListWaitingBackups)))
+	mux.Handle("POST /api/backups/queue/held/{id}/run", s.auth(s.csrf(http.HandlerFunc(s.handleRunHeldBackup))))
+	mux.Handle("DELETE /api/backups/queue/held/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDismissHeldBackup))))
 	mux.Handle("GET /api/backups/{id}", s.auth(http.HandlerFunc(s.handleGetBackup)))
 	mux.Handle("GET /api/backups/{id}/restore-readiness", s.auth(http.HandlerFunc(s.handleRestoreReadiness)))
 	mux.Handle("DELETE /api/backups/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDeleteBackup))))
@@ -1542,6 +1582,7 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	mux.Handle("DELETE /api/schedules/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDeleteSchedule))))
 	mux.Handle("POST /api/schedules/{id}/run", s.auth(s.csrf(http.HandlerFunc(s.handleRunScheduleNow))))
 	mux.Handle("GET /api/retention/preview", s.auth(http.HandlerFunc(s.handleRetentionPreview)))
+	mux.Handle("POST /api/retention/preview", s.auth(s.csrf(http.HandlerFunc(s.handleRetentionPreviewDraft))))
 	mux.Handle("POST /api/retention/prune", s.auth(s.csrf(http.HandlerFunc(s.handleRetentionPrune))))
 	// F77: migrate legacy flat-layout archives into the per-stack folder layout.
 	mux.Handle("POST /api/maintenance/migrate-layout", s.auth(s.csrf(http.HandlerFunc(s.handleMigrateLayout))))
@@ -1626,6 +1667,8 @@ func (s *Server) Handler(uiFS fs.FS) http.Handler {
 	mux.Handle("POST /api/unfinished-cleanup/{id}/retry", s.auth(s.csrf(http.HandlerFunc(s.handleRetryCleanup))))
 	mux.Handle("DELETE /api/unfinished-cleanup/{id}", s.auth(s.csrf(http.HandlerFunc(s.handleDismissCleanup))))
 	mux.Handle("GET /api/ops-log/{source}", s.auth(http.HandlerFunc(s.handleOpsLog)))
+
+	mux.Handle(apiPrefix, unmatchedAPI(mux))
 
 	// --- Static UI (SPA fallback) ---
 	mux.Handle("/", spaHandler(uiFS))

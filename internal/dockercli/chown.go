@@ -65,9 +65,9 @@ func ChownVolumePaths(ctx context.Context, c *client.Client, targetID string, pa
 	if err != nil {
 		return 0, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: args, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig, nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return 0, fmt.Errorf("chown sidecar create: %w", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"crypto/rand"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"dockback/internal/crypto"
 	"dockback/internal/store"
@@ -434,5 +437,60 @@ func TestCreateReleasesItsWriterWhenTheDestinationFails(t *testing.T) {
 	stacks = stacks[:runtime.Stack(stacks, true)]
 	if bytes.Contains(stacks, []byte("appbackup.writeArchive")) {
 		t.Fatalf("the writer is still running:\n%s", stacks)
+	}
+}
+
+// FIX-020. A database that is sound as SQLite and holds every table by name can
+// still be one this version cannot run on. Such a backup does not verify, and a
+// restore of it stages nothing.
+func TestAnIncompatibleDatabaseIsNeitherVerifiedNorStaged(t *testing.T) {
+	key := make([]byte, 32)
+	rand.Read(key)
+	work := t.TempDir()
+	source, err := store.Open(filepath.Join(work, "source.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(work, "snapshot.db")
+	if err := source.SnapshotTo(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	source.Close()
+	raw, err := sql.Open("sqlite", snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TABLE backups; CREATE TABLE backups (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	if err := store.ValidateDBFile(snapshot); err != nil {
+		t.Fatalf("the fixture must pass the table check to mean anything: %v", err)
+	}
+
+	// Written without CreateFile, which would refuse to publish it.
+	dir := t.TempDir()
+	name := NewName(time.Unix(1_700_000_000, 0))
+	archive, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Create(archive, snapshot, key, Manifest{Format: Format, Version: Version, AppVersion: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	archive.Close()
+
+	if _, err := CreateFile(t.TempDir(), snapshot, key, Entry{CreatedAt: 1_700_000_000}, work); err == nil {
+		t.Error("a backup of a database this version cannot run on must not be published")
+	}
+	if err := VerifyFile(dir, name, key, work); err == nil || !strings.Contains(err.Error(), "cannot run on") {
+		t.Errorf("verification must refuse it and say why, got %v", err)
+	}
+	dataDir := t.TempDir()
+	if _, err := RestoreFile(dir, name, key, dataDir, work); err == nil || !strings.Contains(err.Error(), "nothing was staged") {
+		t.Errorf("the restore must be refused before anything is staged, got %v", err)
+	}
+	if staged, _ := os.ReadDir(dataDir); len(staged) != 0 {
+		t.Errorf("something was staged for a database that was refused: %v", staged)
 	}
 }

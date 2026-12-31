@@ -267,7 +267,7 @@ func (s *Server) handleAppExternalList(w http.ResponseWriter, r *http.Request) {
 // explicit old/new keys. Best-effort: every failure is counted for the rotation
 // warnings (remote copies are re-creatable via "Back up to destinations now");
 // v1 (pre-envelope) archives are left untouched and not counted either way.
-func (s *Server) rewrapAppDestBackups(ctx context.Context, oldKey, newKey []byte) (rewrapped, failed int) {
+func (s *Server) rewrapAppDestBackups(ctx context.Context, userID int64, oldKey, newKey []byte) (rewrapped, failed int) {
 	ds, err := s.store.ListAppDestinations()
 	if err != nil {
 		return 0, 0
@@ -308,7 +308,7 @@ func (s *Server) rewrapAppDestBackups(ctx context.Context, oldKey, newKey []byte
 			if !appbackup.ValidName(name) {
 				continue
 			}
-			changed, rerr := s.rewrapOneRemote(ctx, be, k, name, tmp, newFP, oldKey, newKey)
+			changed, rerr := s.rewrapOneRemote(ctx, be, k, name, tmp, newFP, userID, oldKey, newKey)
 			switch {
 			case rerr != nil:
 				s.logSink("security", "WARN", "Key rotation: remote app-backup "+d.Name+"/"+name+": "+rerr.Error())
@@ -324,7 +324,7 @@ func (s *Server) rewrapAppDestBackups(ctx context.Context, oldKey, newKey []byte
 // rewrapOneRemote downloads one remote app-backup, re-wraps its envelope onto
 // the new key, and re-uploads it in place. changed=false with a nil error means
 // there was nothing to do (v1 archive, or already on the new key).
-func (s *Server) rewrapOneRemote(ctx context.Context, be storage.Backend, key, name, tmp, newFP string, oldKey, newKey []byte) (changed bool, err error) {
+func (s *Server) rewrapOneRemote(ctx context.Context, be storage.Backend, key, name, tmp, newFP string, userID int64, oldKey, newKey []byte) (changed bool, err error) {
 	fctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	rc, err := be.Get(fctx, key)
@@ -348,6 +348,11 @@ func (s *Server) rewrapOneRemote(ctx context.Context, be storage.Backend, key, n
 	changed, err = appbackup.RewrapFile(tmp, name, newFP, oldKey, newKey)
 	if err != nil || !changed {
 		return changed, err
+	}
+	// FIX-019: and the credentials saved inside it. A copy that cannot be
+	// carried is still uploaded on the new envelope, as it was before, and said.
+	if cerr := carryAppBackupSettings(tmp, name, s.cfg.TmpDir, userID, oldKey, newKey); cerr != nil {
+		s.logSink("security", "WARN", "Key rotation: the saved credentials inside remote application backup "+name+" were not carried onto the new key: "+cerr.Error())
 	}
 	up, err := os.Open(local)
 	if err != nil {
@@ -403,8 +408,7 @@ func (s *Server) handleAppExternalRestore(w http.ResponseWriter, r *http.Request
 	s.persistLearnedAppDestHostKey(d, b, cfg)
 	m, err := appbackup.Restore(rc, s.cfg.EncryptionKey, s.cfg.DataDir, s.cfg.TmpDir)
 	if err != nil {
-		_ = s.store.Audit(userFrom(r), "app.restore.failed", req.File, "ip="+s.clientIP(r)+" err="+err.Error())
-		errJSON(w, http.StatusBadRequest, err.Error())
+		s.refuseAppRestore(w, r, req.File, err)
 		return
 	}
 	s.finishRestore(w, r, "external:"+d.Name+"/"+req.File, m.CreatedAt, m.KeyFingerprint)

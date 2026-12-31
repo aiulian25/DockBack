@@ -178,3 +178,68 @@ describe("a tab left open on the Servers page", () => {
     expect(holder.textContent).not.toContain("Couldn't load servers");
   });
 });
+
+const inCluster = (node: ReturnType<typeof listedNode>, cluster: string) => ({ ...node, cluster });
+const NO_NODES_IN_CLUSTER = "No nodes in this cluster.";
+
+// The chip of a cluster, found by its name: "All" is the chip of every cluster.
+function clusterChip(label: string): HTMLButtonElement {
+  const chip = [...holder.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")].find((button) => button.firstElementChild?.textContent === label);
+  if (!chip) throw new Error(`the page has no cluster chip "${label}"`);
+  return chip;
+}
+
+async function relistTheFleet() {
+  await act(async () => { theServer.dropsTheStream(); });
+  await settle();
+  await act(async () => { theServer.acceptsTheStream(); });
+  await settle();
+}
+
+// WEB-14: with a cluster chosen and its only node moved elsewhere, the page kept
+// filtering for the old name and hid the filter, so it showed an empty list.
+describe("the cluster filter on the Servers page", () => {
+  it("goes back to every cluster when the chosen one has no node left", async () => {
+    fleet = [inCluster(listedNode("n1", "nas", true), "edge"), inCluster(listedNode("n2", "shed", true), "core")];
+    await openPageWithItsStreamUp();
+    await act(async () => clusterChip("edge").click());
+    expect(holder.textContent).toContain("nas");
+    expect(holder.querySelector("tbody")?.textContent).not.toContain("shed");
+
+    fleet = [inCluster(listedNode("n1", "nas", true), "core"), inCluster(listedNode("n2", "shed", true), "core")];
+    await relistTheFleet();
+
+    expect(holder.textContent).not.toContain(NO_NODES_IN_CLUSTER);
+    expect(rowOf("nas")).toContain(HEALTHY);
+    expect(rowOf("shed")).toContain(HEALTHY);
+  });
+
+  it("goes back to every cluster when the chosen one was renamed", async () => {
+    fleet = [inCluster(listedNode("n1", "nas", true), "edge"), inCluster(listedNode("n2", "shed", true), "core")];
+    await openPageWithItsStreamUp();
+    await act(async () => clusterChip("edge").click());
+
+    fleet = [inCluster(listedNode("n1", "nas", true), "edge-sites"), inCluster(listedNode("n2", "shed", true), "core")];
+    await relistTheFleet();
+
+    expect(clusterChip("All").getAttribute("aria-pressed")).toBe("true");
+    expect(rowOf("nas")).toContain(HEALTHY);
+    expect(rowOf("shed")).toContain(HEALTHY);
+  });
+
+  it("shows only its own nodes for a cluster that is called all", async () => {
+    fleet = [inCluster(listedNode("n1", "nas", true), "all"), inCluster(listedNode("n2", "shed", true), "core")];
+    await openPageWithItsStreamUp();
+
+    await act(async () => clusterChip("all").click());
+
+    expect(clusterChip("all").getAttribute("aria-pressed")).toBe("true");
+    expect(clusterChip("All").getAttribute("aria-pressed")).toBe("false");
+    expect(rowOf("nas")).toContain(HEALTHY);
+    expect(holder.querySelector("tbody")?.textContent).not.toContain("shed");
+
+    await act(async () => clusterChip("All").click());
+    expect(rowOf("shed")).toContain(HEALTHY);
+  });
+});
+

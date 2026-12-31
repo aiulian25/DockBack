@@ -174,6 +174,16 @@ func (e *Engine) settleLiveCopy(sc *serviceCapture) error {
 	return e.recordShortFreeze(sc.man, sc.opts, sc.work, sc.id, sc.live)
 }
 
+// abandonPrepared closes the backup of every member a run had prepared when the
+// run is given up before anything was captured: each is recorded as failed, with
+// the reason, instead of staying "running" until the next restart finds it.
+// Nothing was held or paused for them yet, so there is nothing else to release.
+func (e *Engine) abandonPrepared(prepared []*serviceCapture, why error) {
+	for _, sc := range prepared {
+		_ = e.fail(sc.b, fmt.Errorf("the group snapshot was abandoned before this service was captured: %w", why))
+	}
+}
+
 // spoolWholeService archives every selected volume of a service in one pass,
 // inside the window.
 func (e *Engine) spoolWholeService(ctx context.Context, cli *client.Client, sc *serviceCapture) error {
@@ -231,13 +241,20 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	// data dir is INCLUDED in the volume tar, matching Run's no-tools fallback
 	// (which there happens lazily at dump time, too late for a group where mount
 	// selection must be final before the window opens).
-	if engineKind != "" && !e.probeDBTools(ctx, cli, containerID, engineKind) {
-		e.logf(id, "WARN", "%s tools not found in %q — it isn't a database server; capturing its files instead", engineKind, name)
+	dbFallback := ""
+	if engineKind != "" {
+		dbFallback = e.dumpToolsFallback(ctx, cli, containerID, engineKind, id, filesDecidedNow)
+	}
+	if dbFallback != "" {
 		engineKind, embedded = "", nil
 	}
 
 	algo, zlevel, zwindow, compLabel := parseCompression(opts.Compression)
 	man := &Manifest{
+		// FIX-028: the same record an independent run makes (F103). Without it a
+		// database captured live as files had an empty Databases list and nothing
+		// else to tell it from an application backup.
+		DBFallback:       dbFallback,
 		Version:          ManifestVersion,
 		BackupID:         id,
 		CreatedAt:        nowRFC3339(),
@@ -313,6 +330,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	// Also capture the GENUINE host compose file(s) and the stack's .env (F57/F231).
 	if hasCompose, anyFile := e.captureOriginalCompose(ctx, cli, id, nodeID, insp, work, man); anyFile {
 		man.HasOriginalCompose = hasCompose
+		man.ComposeDependsOn = composeDependenciesIn(work)
 		appendConfigInputLayout(man)
 	}
 	if man.ProjectFolder = e.captureProjectFolder(ctx, cli, id, insp, work); man.ProjectFolder != nil && man.ProjectFolder.Entries > 0 {
@@ -325,13 +343,18 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 	sopts.ContainerID = containerID
 	sopts.NodeID = nodeID
 	e.resolveExclusions(&sopts, man, insp.Config.Image, name, id)
-	dumpedDataDir := ""
+	dumped := dumpedData{}
 	if engineKind != "" {
-		dumpedDataDir = databaseDataDir(ctx, cli, containerID, engineKind, "", insp.Config.Env, insp.Mounts)
+		dumped = dumpOfEngine(databaseDataDir(ctx, cli, containerID, engineKind, "", insp.Config.Env, insp.Mounts))
 	}
 	// F126: an embedded server keeps its data where the APPLICATION puts it.
 	if embedded != nil && embedded.DataDir != "" {
-		dumpedDataDir = embedded.DataDir
+		dumped = dumpInsideApplication(embedded.DataDir)
+		// FIX-093: the application's mount above that folder is now kept, so the
+		// folder itself is left out of the file copy, as a single capture does
+		// once its dump is taken. Here it is settled before the window opens: a
+		// member whose dump then fails is failed, never stored without its data.
+		sopts.embeddedDataDir = embedded.DataDir
 	}
 	// The pieces a group can take as a single capture would, taken here, before
 	// anything is held: the image does not change while the window is open.
@@ -344,7 +367,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 		exportTool = profile.Tool
 	}
 	e.recordCaptureOverrides(man, id, consistentCaptureOverrides(sopts.AppExport, exportTool, incremental))
-	volDests, refs, skipped := e.selectMounts(ctx, cli, insp, sopts, id, dumpedDataDir)
+	volDests, refs, skipped := e.selectMounts(ctx, cli, insp, sopts, id, dumped)
 	// F81: the same bind work the ordinary capture does — what each bind's root
 	// IS, and the file-rooted ones held out of volumes.tar into their own
 	// members. An app-consistent snapshot is still a capture of the same
@@ -381,7 +404,7 @@ func (e *Engine) prepareServiceCapture(ctx context.Context, cli *client.Client, 
 			bindSrc[r.Destination] = r.Source
 		}
 	}
-	unreadableBinds, uncompressed, gerr := e.guardFreeSpace(ctx, cli, nodeID, name, containerID, volDests, bindDests, id, opts.Compression)
+	unreadableBinds, uncompressed, gerr := e.guardFreeSpace(ctx, cli, nodeID, name, containerID, volDests, bindDests, id, opts.Compression, opts.spaceClaims)
 	if gerr != nil {
 		os.RemoveAll(work)
 		return nil, e.fail(b, gerr)
@@ -490,15 +513,27 @@ func (e *Engine) BackupStackConsistent(ctx context.Context, nodeID, project stri
 	// PHASE 1 — prepare every service with NO pause. A service that fails to
 	// prepare is skipped with a WARN; the remaining services still form a group.
 	var caps []*serviceCapture
+	// Registered before the first member is prepared, so every way out of this
+	// run removes the work folder of every member it prepared (FIX-027). It used
+	// to be registered after the loop, and a refusal inside the loop left them.
+	defer func() {
+		for _, sc := range caps {
+			os.RemoveAll(sc.work)
+		}
+	}()
 	// missed names every member that ends the run without a backup, and firstErr
 	// says why the first of them failed.
 	var missed []string
 	var firstErr error
+	// Every member is prepared before any is copied, so the room one needs is not
+	// yet visible to the next one's free-space reading: it is carried here.
+	claims := &spaceClaims{}
 	for _, c := range members {
 		svcOpts := opts
 		if perService != nil {
 			svcOpts = perService(c.ID, c.Name)
 		}
+		svcOpts.spaceClaims = claims
 		sc, perr := e.prepareServiceCapture(ctx, cli, nodeName, nodeID, c.ID, groupID, groupAt, svcOpts)
 		if perr != nil {
 			// F146: for an atomic set, skipping a member is exactly the archive
@@ -506,8 +541,10 @@ func (e *Engine) BackupStackConsistent(ctx context.Context, nodeID, project stri
 			// and cannot be restored. Fail the run instead, loudly, while the
 			// operator is still watching.
 			if atomicSet != nil {
-				return fmt.Errorf("service %q could not be prepared, and %s. Refusing to write a snapshot missing one of its members — %s: %w",
+				refusal := fmt.Errorf("service %q could not be prepared, and %s. Refusing to write a snapshot missing one of its members — %s: %w",
 					memberKey(c), atomicSet.Why, atomicSet.Symptom, perr)
+				e.abandonPrepared(caps, refusal)
+				return refusal
 			}
 			e.logf(logID, "WARN", "Skipping service %q — preparation failed: %v", c.Service, perr)
 			missed = append(missed, memberKey(c))
@@ -528,11 +565,6 @@ func (e *Engine) BackupStackConsistent(ctx context.Context, nodeID, project stri
 	if len(caps) == 0 {
 		return fmt.Errorf("no services could be prepared for a consistent snapshot of %q", project)
 	}
-	defer func() {
-		for _, sc := range caps {
-			os.RemoveAll(sc.work)
-		}
-	}()
 
 	byKey := map[string]*serviceCapture{}
 	for _, sc := range caps {

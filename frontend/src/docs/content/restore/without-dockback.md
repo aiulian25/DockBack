@@ -4,9 +4,23 @@ The whole point of a backup is that it survives the tool that made it. DockBack 
 
 You do **not** need DockBack, Docker, or a Go toolchain. You need three things:
 
-1. The **`.dback`** archive (and, ideally, its `.manifest.json` sidecar next to it).
+1. The **`.dback`** archive **and the manifest stored beside it**: `<archive>.dback.manifest.json`, or `<archive>.dback.manifest.json.enc` when manifests are sealed. The manifest is required for every backup made by a current DockBack, because it holds the archive's own key (see the table below).
 2. Your **64-hex master key** (`DOCKBACK_ENCRYPTION_KEY` — the one on your recovery sheet).
 3. A machine with **Python 3**.
+
+## What each kind of backup needs
+
+Copy the **whole folder** off the destination, not only the `.dback` files. What the script needs depends on how the backup was made:
+
+| Backup | Files | Keys |
+| --- | --- | --- |
+| A container or volume backup (current) | the `.dback` **and** its `.manifest.json` (plus `.manifest.json.sig`), or its sealed `.manifest.json.enc` | master key |
+| The same, in write-only mode | the `.dback` **and** its manifest, readable or sealed | the write-only private key; **and** the master key if the manifest is the sealed `.enc` form |
+| An incremental backup | all of the above for it **and for every earlier generation** it is built on | as for its mode |
+| A backup from before per-backup keys existed | the `.dback` alone | master key |
+| A DockBack application backup (`dockback-config-*.dback`) | the file alone | master key |
+
+Without its manifest, a current backup cannot be opened: the archive is encrypted with a key of its own, and the only copy of that key outside the archive is in the manifest. The script says so when it finds no manifest beside an archive.
 
 ## Get the recovery script
 
@@ -33,8 +47,8 @@ python3 dockback-recover.py \
 ```
 
 - `--key` takes the 64-hex key directly, or `@path` to a file that contains it (keeps the key out of your shell history).
-- `--manifest` is optional — the script auto-detects `backup.dback.manifest.json` next to the archive. It's needed for `--verify` and for **envelope** backups (see below).
-- `--verify` re-computes the archive's SHA-256 and checks it against the manifest before decrypting, so you catch a corrupt or truncated file early.
+- `--manifest` names the manifest when it is not beside the archive. Beside it, the script finds `backup.dback.manifest.json` (or `.manifest.json.enc`) by itself, so the flag can be left out. The **file** cannot be left out for a current backup: what is optional is the flag, not the manifest.
+- `--verify` re-computes the archive's SHA-256 and checks it against the manifest before decrypting, so you catch a corrupt or truncated file early. With `--apply-chain` it checks every generation of the chain against its own manifest and names each file it checked, before it writes anything; a generation whose manifest records no checksum stops the run.
 - `--out` is the recovered **plain tar** (defaults to `<input>.tar`).
 
 The script prints a summary of the backup (target, image, volumes, databases), then writes the decrypted, decompressed tar. Unpack it with any tar tool:
@@ -54,6 +68,8 @@ dockback-recover.py --key @key.txt --in newest-delta.dback --apply-chain ./chain
 ```
 
 It walks the parent pointers to the full baseline (checking each link's cryptographic pin), decrypts every generation in order, and writes numbered tars plus an **`APPLY_ORDER.txt`** describing exactly how to extract the baseline and apply each delta over it — including which paths each delta removed. A full backup (or any backup made with the toggle off) is self-contained and needs none of this.
+
+`--out` must be a folder that does not exist yet, or an empty one. The script writes the whole chain to a folder beside it (named like the output with `.part-` and a number) and moves it into place only when every tar and the order are complete, so the output folder either holds the whole chain or is not there. If it already holds files the script stops and changes nothing: name another folder, or move the old one away. A `.part-` folder left by a run that was killed can be deleted.
 
 **Copy the whole folder, not only the `.dback` files.** A delta's manifest lists the paths to remove before the delta is laid over the generation before it, and the manifest lies beside the archive where anyone who can write to the destination can change it. So the script follows a chain only when every manifest in the folder is one DockBack wrote under your key: a readable `…dback.manifest.json` counts only with its signature beside it, `…dback.manifest.json.sig`, and a sealed `…dback.manifest.json.enc` only when your key opens it. If one is not, the script stops, names the file and writes nothing. Each generation can still be recovered by itself without `--apply-chain`, which removes nothing.
 

@@ -241,9 +241,32 @@ func parseMemory(m *MachineInfo, kv map[string]string) {
 	// "Used" means what applications hold — total minus AVAILABLE, not minus
 	// free. Cache is reclaimable, and counting it as used is the classic way to
 	// make a healthy Linux box look like it is out of memory.
-	if mem.TotalBytes > 0 && mem.AvailableBytes > 0 {
-		mem.UsedBytes = mem.TotalBytes - mem.AvailableBytes
+	//
+	// An available figure of zero is a reading: everything is in use. It was
+	// treated like a missing one, which left used at zero and showed a machine
+	// with no memory left as one using none. A figure that is missing, not a
+	// number or larger than the total leaves used at zero, which the page
+	// shows as usage not reported.
+	available, reported := reportedKibibytes(kv, "mem.MemAvailable")
+	if mem.TotalBytes <= 0 || !reported || available*k > mem.TotalBytes {
+		mem.AvailableBytes = 0
+		return
 	}
+	mem.UsedBytes = mem.TotalBytes - available*k
+}
+
+// reportedKibibytes reads a count the probe printed. reported is false when the
+// line is absent or is not a count, which is not the same as a count of zero.
+func reportedKibibytes(kv map[string]string, key string) (count int64, reported bool) {
+	printed, present := kv[key]
+	if !present {
+		return 0, false
+	}
+	count, err := strconv.ParseInt(strings.TrimSpace(printed), 10, 64)
+	if err != nil || count < 0 {
+		return 0, false
+	}
+	return count, true
 }
 
 // parseGPUs resolves each card as precisely as the host allowed.
@@ -346,22 +369,56 @@ func applyGPUSensors(gpus []MachineGPU, lines []string) {
 // This cannot help the proprietary NVIDIA driver: it registers no hwmon node at
 // all — which is why lm-sensors can't read NVIDIA temperatures either, and why
 // nvidia-smi (NVML) is the only source. See probeNvidiaSMI.
+//
+// A line of that sweep carries the address of the device it was read from, and
+// a card takes only a line read from its own address. Matching on the driver's
+// name alone gave two cards on one driver the first line's reading, so both
+// showed the cooler card's temperature and the hotter one's was on neither.
+// Where a line or a card has no address, the driver's name decides only when a
+// single card uses that driver; otherwise the card's temperature stays unset.
 func attachHwmonToGPUs(gpus []MachineGPU, hwmonLines []string) {
+	cardsOnDriver := map[string]int{}
+	for _, gpu := range gpus {
+		cardsOnDriver[strings.ToLower(gpu.Driver)]++
+	}
 	for i := range gpus {
 		if gpus[i].TempC != 0 || gpus[i].Driver == "" {
 			continue
 		}
-		for _, l := range hwmonLines {
-			f := splitN(l, "|", 3)
-			if !strings.EqualFold(f[0], gpus[i].Driver) {
-				continue
-			}
-			if v := atoi64(f[2]); v >= 1000 && v <= 150000 {
-				gpus[i].TempC = round1(float64(v) / 1000)
-				break
-			}
+		onlyCardOnDriver := cardsOnDriver[strings.ToLower(gpus[i].Driver)] == 1
+		if celsius, found := sweepReadingOf(gpus[i], onlyCardOnDriver, hwmonLines); found {
+			gpus[i].TempC = celsius
 		}
 	}
+}
+
+const (
+	hwmonLineFields     = 4
+	lowestMilliCelsius  = 1000
+	highestMilliCelsius = 150000
+)
+
+// sweepReadingOf is the first plausible temperature of the global sweep that
+// belongs to this card.
+func sweepReadingOf(gpu MachineGPU, onlyCardOnDriver bool, hwmonLines []string) (celsius float64, found bool) {
+	for _, line := range hwmonLines {
+		fields := splitN(line, "|", hwmonLineFields)
+		driver, raw, device := fields[0], fields[2], fields[3]
+		if !strings.EqualFold(driver, gpu.Driver) || !readFromCard(gpu, device, onlyCardOnDriver) {
+			continue
+		}
+		if milli := atoi64(raw); milli >= lowestMilliCelsius && milli <= highestMilliCelsius {
+			return round1(float64(milli) / 1000), true
+		}
+	}
+	return 0, false
+}
+
+func readFromCard(gpu MachineGPU, lineDevice string, onlyCardOnDriver bool) bool {
+	if lineDevice != "" && gpu.PCIAddr != "" {
+		return lineDevice == gpu.PCIAddr
+	}
+	return onlyCardOnDriver
 }
 
 func parseDisks(lines, models, a, b []string, window float64) []MachineDisk {
@@ -455,19 +512,54 @@ func parseFilesystems(lines []string) []MachineFS {
 	return out
 }
 
+// isPartOf reports whether device is disk itself or a part of it: a partition,
+// or one of the areas of the same chip the kernel lists beside it (FIX-070).
+//
+// A shared name prefix is not enough. sdaa is not part of sda, and nvme0n10 is
+// not part of nvme0n1: both are other disks, and a rule that took the prefix
+// dropped them from the list and credited their filesystems to the wrong one.
+// What follows the disk's name decides, and the kernel's own naming says how:
+//
+//   - a disk whose name ends in a letter (sda, vda, xvdb) numbers its
+//     partitions directly: sda1. Only digits may follow.
+//   - a disk whose name ends in a digit (nvme0n1, mmcblk2) puts a letter first:
+//     nvme0n1p2, mmcblk2boot0, mmcblk2rpmb. A digit there continues the disk's
+//     own number, which makes it another disk.
+func isPartOf(device, disk string) bool {
+	if device == disk {
+		return true
+	}
+	if disk == "" || !strings.HasPrefix(device, disk) {
+		return false
+	}
+	rest := device[len(disk):]
+	if isDigit(disk[len(disk)-1]) {
+		return !isDigit(rest[0])
+	}
+	return strings.Trim(rest, "0123456789") == ""
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
 // attachFilesystems maps each filesystem onto the disk it lives on and totals
 // them, so a disk tile can answer "how much room is left".
 //
-// Matching is by LONGEST DISK-NAME PREFIX of the device, which is the only rule
-// that handles every naming scheme at once: sda1 belongs to sda, nvme0n1p2 to
-// nvme0n1 (never to a non-existent "nvme0n"), mmcblk0p1 to mmcblk0. Stripping
-// trailing digits would corrupt every NVMe name.
+// A filesystem belongs to the disk its device is a part of (isPartOf); when a
+// listed device is itself part of another, the closest one. A filesystem on
+// something that is not a listed disk (LVM, mdraid, a network share) is left
+// unattributed.
+//
+// One filesystem can be mounted in several places: a bind mount, a btrfs
+// subvolume, the same partition at / and /srv. Every mount is kept, and its
+// space is counted once, by device: it used to be added once per mount, which
+// reported twice the disk.
 func attachFilesystems(disks []MachineDisk, fss []MachineFS) {
+	counted := map[string]bool{}
 	for _, fs := range fss {
 		name := strings.TrimPrefix(fs.Device, "/dev/")
 		best := -1
 		for i := range disks {
-			if !strings.HasPrefix(name, disks[i].Name) {
+			if !isPartOf(name, disks[i].Name) {
 				continue
 			}
 			if best < 0 || len(disks[i].Name) > len(disks[best].Name) {
@@ -475,10 +567,14 @@ func attachFilesystems(disks []MachineDisk, fss []MachineFS) {
 			}
 		}
 		if best < 0 {
-			continue // a filesystem on something we did not list (LVM, mdraid, network)
+			continue
 		}
 		d := &disks[best]
 		d.Filesystems = append(d.Filesystems, fs)
+		if counted[fs.Device] {
+			continue
+		}
+		counted[fs.Device] = true
 		d.FSTotalBytes += fs.TotalBytes
 		d.FSUsedBytes += fs.UsedBytes
 		d.FSFreeBytes += fs.FreeBytes
@@ -493,15 +589,15 @@ func attachFilesystems(disks []MachineDisk, fss []MachineFS) {
 // areas of the SAME chip, a few MB each. Listing them as four "disks" is wrong
 // and clutters the page with 4 MB phantom drives.
 //
-// The rule is structural rather than a name blacklist: a device whose name is
-// another device's name plus a suffix is part of that device. That also covers
-// partitions (nvme0n1p1 under nvme0n1) should a kernel ever surface them here.
+// The rule is structural rather than a name blacklist (isPartOf). That also
+// covers partitions (nvme0n1p1 under nvme0n1) should a kernel ever surface them
+// here, and it keeps a disk whose name merely starts like another's.
 func dropSubDevices(in []MachineDisk) []MachineDisk {
 	out := make([]MachineDisk, 0, len(in))
 	for _, d := range in {
 		child := false
 		for _, other := range in {
-			if other.Name != d.Name && strings.HasPrefix(d.Name, other.Name) {
+			if other.Name != d.Name && isPartOf(d.Name, other.Name) {
 				child = true
 				break
 			}
@@ -618,7 +714,7 @@ func parseSensors(thermLines, hwmonLines []string) []MachineSensor {
 
 	// hwmon first: it is the more precise source, so it wins the dedupe.
 	for _, l := range hwmonLines {
-		f := splitN(l, "|", 3)
+		f := splitN(l, "|", hwmonLineFields)
 		name, label, raw := f[0], f[1], f[2]
 		if name == "" {
 			continue

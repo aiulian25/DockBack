@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { folderOwnerProblem } from "../lib/folderOwner";
 
@@ -14,20 +14,26 @@ export interface FolderOwner {
 
 /** The owner rebuilt stack folders get on one machine, loaded for that machine. */
 export function useFolderOwner(nodeID: string): FolderOwner {
-  const [value, setValue] = useState("");
+  const [value, setLoadedValue] = useState("");
   const [stored, setStored] = useState("");
   const [suggested, setSuggested] = useState("");
+  // Whether the operator has typed in the field for this machine. What they
+  // typed, including an emptied field, is theirs: the answer for the machine
+  // used to arrive late and replace it, and the restore then saved that.
+  const edited = useRef(false);
+  const setValue = (typed: string) => { edited.current = true; setLoadedValue(typed); };
 
   useEffect(() => {
     let current = true;
-    setValue(""); setStored(""); setSuggested("");
+    edited.current = false;
+    setLoadedValue(""); setStored(""); setSuggested("");
     if (!nodeID) return;
     api.nodeFolderOwner(nodeID)
       .then((answer) => {
         if (!current) return;
         setStored(answer.folder_owner);
         setSuggested(answer.suggested);
-        setValue(answer.folder_owner || answer.suggested);
+        if (!edited.current) setLoadedValue(answer.folder_owner || answer.suggested);
       })
       .catch(() => { /* the field stays empty and the restore falls back to the backup's owner */ });
     return () => { current = false; };

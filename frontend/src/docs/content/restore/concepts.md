@@ -55,7 +55,7 @@ The check resolves against the node the restore **lands on**, because only what 
 
 > **Restore as a copy is never gated.** It creates a new container beside the original and touches nothing that exists, so the worst outcome of a mistaken click is a container to delete. The safer path is deliberately the faster one.
 
-> Restores are **in-place** (same container/volumes, same or a chosen different host). DockBack doesn't restore into a parallel namespace; the pre-restore snapshot is what makes a bad restore reversible.
+> Restores are **in-place** (same container/volumes, same or a chosen different host). DockBack doesn't restore into a parallel namespace; the pre-restore snapshot is what makes a bad restore reversible. With the snapshot on, a restore that cannot get one stops before it writes anything: that covers a node that does not answer when asked whether the container exists, and a snapshot that was stored but did not verify. The same goes for a container DockBack cannot confirm is stopped. The restore fails with the reason and nothing is overwritten, so run it again once the node answers.
 
 ## Automatic rollback if it doesn't come up healthy
 
@@ -247,7 +247,7 @@ For the newest backup of one container, the fastest path is **Restore…** on th
 
 ## When a restore doesn't come up: the container's own logs
 
-If the post-restore health gate fails, DockBack no longer just says *"the restored container did not become healthy"* and stop. It pulls the **last 40 lines of the container's own stdout/stderr** and writes them into the run log, so the reason is in DockBack instead of requiring shell access to the host.
+If the post-restore health gate fails, DockBack no longer just says *"the restored container did not become healthy"* and stop. It asks Docker for the **last 40 lines of the container's own stdout/stderr** and writes the end of what it gets into the run log (up to 8 KiB, with a line saying so when earlier output was left out, and another if the log could not be read to its end), so the reason is in DockBack instead of requiring shell access to the host.
 
 This came from a real recovery. A Paperless restore came back unhealthy and the run log said only that it was unhealthy; the actual cause — `ImproperlyConfigured: PAPERLESS_SECRET_KEY is not set` — was visible solely via `docker logs` on the NAS. That excerpt is now captured automatically.
 
@@ -257,7 +257,7 @@ It runs on every non-healthy outcome:
 - the container was **rolled back** to the pre-restore snapshot — captured *before* the rollback, because the rollback replaces the container's state and takes the evidence with it,
 - the restore was **canceled** while waiting for health.
 
-A healthy restore captures nothing; there is no change at all to the success path.
+A healthy restore of most containers captures nothing. The one exception is an application known to run its database migrations at startup whose image declares no healthcheck: DockBack watches it for a short while after it starts and writes its startup output into the run log **whether it stays up or not**, so the log of a successful restore of such an application has that output too.
 
 A **failed restore drill** gets the same treatment: instead of only *"container exited on boot (code 1)"*, the result carries the app's own final output.
 

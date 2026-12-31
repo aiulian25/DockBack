@@ -15,6 +15,7 @@ import { followRun } from "../lib/logStream";
 import { announceRunEnd, runEndNotice } from "../lib/runNotice";
 import { useToast } from "../components/Toast";
 import { newExecutionId } from "../lib/runDone";
+import { provenRestore } from "../lib/recoveryEvidence";
 import { api, Node, NodeRestorePlanEntry, Runbook, RunbookNode, RunbookService, StepUpError, fmtAgo, fmtBytes } from "../api";
 import { Card, Button, Modal, Select } from "../components/ui";
 import StepUpPrompt from "../components/StepUpPrompt";
@@ -48,6 +49,9 @@ export default function Recovery() {
 // RunbookView renders the runbook and drives the one-click whole-node restore
 // (F6): a "Restore entire node" action that executes the computed order and
 // streams progress into the same live log the stack restore uses.
+const CHOOSE_DESTINATION = "Choose the node to rebuild onto…";
+const DESTINATION_REQUIRED = "Choose the node to rebuild onto. Nothing is sent until you do.";
+
 function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyRisk: boolean; downloadMd: () => void; onChanged: () => void }) {
   const toast = useToast();
   const [activeNode, setActiveNode] = useState<string>("");
@@ -70,6 +74,9 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
   // because it is the same engine underneath — this button just drives the whole
   // runbook instead of one project.
   const [targetNode, setTargetNode] = useState("");
+  // Opened as "Rebuild onto another node": a destination has to be chosen, and
+  // the node itself is not one.
+  const [rebuilding, setRebuilding] = useState(false);
   const [reconstructHost, setReconstructHost] = useState(true);
   const [hostBaseDir, setHostBaseDir] = useState(() => { try { return localStorage.getItem("dockback.hostBaseDir") || ""; } catch { return ""; } });
   const [remapIP, setRemapIP] = useState(false);
@@ -142,23 +149,41 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
   const planBlocked = (plan || []).filter((e) => !!effectiveBlocked(e));
   // F212: is this a rebuild onto another machine, or a restore in place?
   const crossHost = !!planFor && !!targetNode && targetNode !== planFor.node_id;
+  const destinationMissing = rebuilding && !crossHost;
   const folderOwner = useFolderOwner(crossHost ? targetNode : "");
   const planWriteOnly = (plan || []).filter((e) => e.write_only);
 
+  // Each opening of the dialog asks for its own plan. An answer that arrives
+  // after the dialog was closed or opened for another node is dropped: it used to
+  // replace the list on screen with another node's services, while the button
+  // still sent the restore to the node the dialog was opened for.
+  const planRequest = useRef(0);
+  const closeNodePlan = () => { planRequest.current++; setPlanFor(null); setStepUp(null); };
+
   const openNodePlan = (node: RunbookNode, rebuild = false) => {
+    const request = ++planRequest.current;
+    const current = () => request === planRequest.current;
     setPlanFor(node); setPlan(null); setPlanErr(""); setSkipBlocked(false); setStepUp(null);
+    setRebuilding(rebuild);
     setTargetNode(rebuild ? "" : node.node_id);
     setRemapIP(rebuild); setRemapPath(false); setRemapFrom(""); setRemapTo(""); setPathTo("");
     setReconstructHost(rebuild); setPrivKey("");
     api.restoreNodeAllPlan(node.node_id)
-      .then((r) => setPlan(r.services || []))
-      .catch((e) => setPlanErr((e as Error).message));
+      .then((r) => { if (current()) setPlan(r.services || []); })
+      .catch((e) => { if (current()) setPlanErr((e as Error).message); });
   };
 
   const restoreEntireNode = async (node: RunbookNode, creds?: { password: string; code: string }) => {
 
     esRef.current?.();
     setActiveNode(node.node_id); setRState("running"); setRLines([]); setRErr("");
+    // What this run is, fixed now: the notice at its end must name where it went
+    // and how much of the node it covered, whatever the dialog shows by then.
+    const destinationName = nodes.find((n) => n.id === targetNode)?.name || targetNode;
+    const scope = `${picked.length} service${picked.length === 1 ? "" : "s"}`;
+    const runTitle = crossHost
+      ? `Rebuild of node “${node.node_name}” onto “${destinationName}” (${scope})`
+      : `Restore of node “${node.node_name}” (${scope})`;
     const logID = "node:" + node.node_id;
     // F212: a compose project is restored as ONE step, through the stack path,
     // which logs under its own "stack:<project>" id. Following only the node log
@@ -183,7 +208,7 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
       onDone: (outcome, message) => {
         if (outcome === "ok") setRState("done");
         else { setRState("failed"); setRErr(message); }
-        announceRunEnd(toast, runEndNotice(`Restore of node “${node.node_name}”`, "finished", outcome, message));
+        announceRunEnd(toast, runEndNotice(runTitle, "finished", outcome, message));
         onChanged();
       },
     });
@@ -193,16 +218,17 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
         execution_id: executionId,
         ...creds,
         ...(skipBlocked ? { skip_blocked: true } : {}),
-        // F227: only when something was actually dropped — omitted means "every
-        // service", which is exactly what this call has always meant.
-        ...(dropped.size > 0 ? { services: picked.map((e) => e.label) } : {}),
+        // The services the operator reviewed, always by name. Omitting the list
+        // means "every service the node has now", which is not what was shown if
+        // the node's backups changed since the plan was loaded.
+        services: picked.map((e) => e.label),
         ...(crossHost ? { target_node: targetNode } : {}),
         ...(privKey.trim() ? { private_key: privKey.trim() } : {}),
         ...(reconstructHost ? { reconstruct_host: true, ...(hostBaseDir.trim() ? { host_base_dir: hostBaseDir.trim() } : {}) } : {}),
         ...(remapIP ? { remap_ip: true, ...(remapFrom.trim() ? { remap_from_ip: remapFrom.trim() } : {}), ...(remapTo.trim() ? { remap_to_ip: remapTo.trim() } : {}) } : {}),
         ...(remapPath ? { remap_path: true, ...(pathTo.trim() ? { remap_to_path: pathTo.trim() } : {}) } : {}),
       });
-      setStepUp(null); setPlanFor(null);
+      closeNodePlan();
     } catch (e) {
       esRef.current?.();
       // F210: a protected container wants the password. A prompt, not a failure.
@@ -258,13 +284,13 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
           service on a machine without showing them one of those services. */}
       <Modal
         open={!!planFor}
-        onClose={() => { setPlanFor(null); setStepUp(null); }}
+        onClose={closeNodePlan}
         title={planFor ? (crossHost ? `Rebuild “${planFor.node_name}” onto another node` : `Restore entire node “${planFor.node_name}”`) : "Restore entire node"}
         footer={<>
-          <Button variant="secondary" onClick={() => { setPlanFor(null); setStepUp(null); }}>Cancel</Button>
+          <Button variant="secondary" onClick={closeNodePlan}>Cancel</Button>
           <Button
             variant="danger"
-            disabled={!plan || plan.length === 0 || (planBlocked.length > 0 && !skipBlocked) || picked.length === 0 || atomicBroken || rState === "running"}
+            disabled={!plan || plan.length === 0 || (planBlocked.length > 0 && !skipBlocked) || picked.length === 0 || atomicBroken || rState === "running" || destinationMissing}
             onClick={() => planFor && restoreEntireNode(planFor)}
           >
             {/* F227: the count is what will ACTUALLY run — the selection, not the
@@ -284,11 +310,13 @@ function RunbookView({ rb, keyRisk, downloadMd, onChanged }: { rb: Runbook; keyR
           <div>
             <div className="mb-1 text-xs font-medium text-on-surface-variant">Restore to</div>
             <Select value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
-              {planFor && <option value={planFor.node_id}>{planFor.node_name} — this node (original)</option>}
+              {rebuilding && <option value="" disabled>{CHOOSE_DESTINATION}</option>}
+              {planFor && !rebuilding && <option value={planFor.node_id}>{planFor.node_name} — this node (original)</option>}
               {nodes.filter((n) => n.reachable && n.id !== planFor?.node_id).map((n) => (
                 <option key={n.id} value={n.id}>{n.name}</option>
               ))}
             </Select>
+            {destinationMissing && <p className="mt-1.5 text-xs text-warning">{DESTINATION_REQUIRED}</p>}
             {crossHost && (
               <p className="mt-1.5 text-xs text-warning">
                 Every service is recreated on <b>{nodes.find((n) => n.id === targetNode)?.name || targetNode}</b> — images re-pulled by digest (or loaded from a bundled tarball) and volumes recreated there. The original node is not touched.
@@ -672,7 +700,7 @@ function ServiceStep({ svc }: { svc: RunbookService }) {
         {svc.image && <Row label="Image"><code className="truncate font-mono text-[11px] text-on-surface">{svc.image}{svc.image_digest ? `@${svc.image_digest.slice(0, 19)}…` : ""}</code></Row>}
         <Row label="Contents"><span className="text-on-surface-variant">{svc.databases > 0 ? `${svc.databases} DB dump${svc.databases === 1 ? "" : "s"}` : ""}{svc.databases > 0 && svc.volumes > 0 ? " · " : ""}{svc.volumes > 0 ? `${svc.volumes} volume${svc.volumes === 1 ? "" : "s"}` : svc.databases === 0 ? "config only" : ""}</span></Row>
         <Row label="Last backup"><span className="text-on-surface-variant">{fmtDateShort(svc.last_backup_at)}</span></Row>
-        <Row label="Last proven restore"><span className="text-on-surface-variant">{svc.last_drill_at ? fmtDateShort(svc.last_drill_at) : "never"}</span></Row>
+        <Row label="Last proven restore"><span className="text-on-surface-variant">{provenRestore(svc, fmtDateShort)}</span></Row>
         {svc.standby_node && (
           <Row label="Standby"><span className="text-on-surface-variant">{
             svc.standby_ok === undefined ? `${svc.standby_node} · not configured proven yet`
@@ -762,7 +790,7 @@ function toMarkdown(rb: Runbook): string {
       L.push(`${s.order}. **${s.container}** — ${s.role === "database" ? (s.engine || "database") : "app"}${s.stack ? ` (stack: ${s.stack})` : ""}`);
       if (s.image) L.push(`   - Image: \`${s.image}${s.image_digest ? "@" + s.image_digest : ""}\``);
       L.push(`   - Copies: ${s.locations.map((l) => l.name + (l.status === "failed" ? " (FAILED)" : l.status === "incomplete" ? " (INCOMPLETE)" : "")).join(", ") || "local"}`);
-      L.push(`   - Last backup: ${fmtDateShort(s.last_backup_at)}; last proven restore: ${s.last_drill_at ? fmtDateShort(s.last_drill_at) : "never"}`);
+      L.push(`   - Last backup: ${fmtDateShort(s.last_backup_at)}; last proven restore: ${provenRestore(s, fmtDateShort)}`);
       if (s.standby_node) L.push(`   - Standby node: ${s.standby_node} — ${s.standby_ok === undefined ? "not yet rehearsed" : s.standby_ok ? `proven ${s.standby_at ? fmtDateShort(s.standby_at) : ""}` : "FAILING"}`);
       if (s.extensions?.length) L.push(`   - Reinstall extensions before import: ${s.extensions.join(", ")}`);
       {

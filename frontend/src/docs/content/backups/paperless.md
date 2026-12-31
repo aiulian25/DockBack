@@ -35,7 +35,7 @@ Both were re-checked against the current image and are still exactly right. This
 
 This is worth knowing before you enable Layer B. `document_exporter` writes **every document, decrypted and renamed**, into the export directory — and leaves it there. DockBack's archive of that directory is encrypted; the directory itself is not, and it persists between backups.
 
-So there is a toggle on the container's page: **Empty the export directory after each backup**. It is off by default and it runs only after the archive has been written successfully — a failed backup never deletes the thing it was made from. DockBack builds the deletion itself from the profile's own directory, after validating the path; it is not a command you can type, precisely because "run this `rm` as root inside the container" should not be a text field.
+So there is a toggle on the container's page: **Empty the export directory after each backup**. It is off by default, and it runs at the very end of the run: only once the archive has been stored, has passed verification, and that result is on record. A backup that fails anywhere before that, fails verification or is canceled leaves the export exactly as it was, and the log says so. If the cleanup itself fails after a good backup, the backup stands and the log warns that the plaintext copy is still there. DockBack builds the deletion itself from the profile's own directory, after validating the path; it is not a command you can type, precisely because "run this `rm` as root inside the container" should not be a text field.
 
 The trade-off: the exporter is incremental, skipping files whose size and timestamp still match. Emptying the directory makes every run a full re-export. On a few hundred documents that is nothing; on a very large archive it is real time. Only you know which you have.
 
@@ -47,9 +47,11 @@ Redis here is a task broker: queue entries and cache, most of them carrying an e
 
 So DockBack records, at capture, how many keys carried an expiry, and does the arithmetic:
 
-- fewer keys than were captured **without** an expiry → **the restore fails.** Those keys could not have expired on their own, so something really was lost.
-- somewhere between that and the full count → reported with both numbers, and the restore continues. A time-to-live did its job.
-- an **empty** Redis where keys were captured → the restore fails. That is the snapshot not loading at all, which is the silent failure this check exists for.
+- fewer keys than were captured **without** an expiry → **the restore fails.** Those keys could not have expired on their own, so something really was lost. A Redis in which no key carried an expiry is held to its full count.
+- somewhere between that and the full count → reported with both numbers, and the restore continues. That is what expiry alone would leave. DockBack counts keys; it cannot see that the ones present are the ones without an expiry, and the message says so.
+- an **empty** Redis where keys were captured → the restore fails. That is the snapshot not loading at all, which is the silent failure this check exists for. **One exception:** when *every* captured key carried an expiry, an empty Redis is also exactly what all of them expiring looks like. DockBack cannot tell the two apart from a count, so it does not fail the restore; it warns, and you should check that Redis if it holds anything you need.
+
+The split is only used when it is a fact about the snapshot. DockBack reads the counts just before and just after taking it. If they differ, keys were being written or expiring at that moment and neither reading describes the snapshot exactly; and a backup taken before the expiry count was recorded has none. In both cases only the last rule applies: an empty Redis fails the restore, and any other shortfall is reported and allowed.
 
 Nothing in Paperless depends on Redis surviving a move: it rebuilds its queue. It is captured because it costs almost nothing and the stack comes up without a hiccup.
 

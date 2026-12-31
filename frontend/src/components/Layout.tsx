@@ -13,6 +13,7 @@ import CommandPalette from "./CommandPalette";
 import QuickBackup from "./QuickBackup";
 import ScrollToTop from "./ScrollToTop";
 import { onAlertsChanged } from "../lib/alertsChanged";
+import { afterAlertCount, afterFailedAlertCount, alertBadge, AlertReading, ALERTS_LOADING } from "../lib/alertBadge";
 import { usePoll } from "../hooks/usePoll";
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -78,8 +79,17 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   // F46: unacknowledged-alert badge. Polled on a light interval (cheap COUNT) and
   // refreshed whenever the tab regains focus, so a warning that fired while you were
   // away shows up promptly without a heavy live subscription.
-  const [alertCount, setAlertCount] = useState(0);
-  const loadAlertCount = useCallback(() => api.alertsCount().then((r) => setAlertCount(r.unacked)).catch(() => {}), []);
+  const [alerts, setAlerts] = useState<AlertReading>(ALERTS_LOADING);
+  // Only the newest request may speak: an older answer arriving late would put
+  // back a count the newer one already replaced.
+  const newestAlertRequest = useRef(0);
+  const loadAlertCount = useCallback(() => {
+    const request = ++newestAlertRequest.current;
+    const isNewest = () => request === newestAlertRequest.current;
+    return api.alertsCount()
+      .then((counted) => { if (isNewest()) setAlerts(afterAlertCount(counted.unacked)); })
+      .catch(() => { if (isNewest()) setAlerts(afterFailedAlertCount); });
+  }, []);
   useEffect(() => {
     loadAlertCount();
     const onFocus = () => loadAlertCount();
@@ -92,6 +102,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     return () => { window.removeEventListener("focus", onFocus); offAlerts(); };
   }, [location.pathname, loadAlertCount]);
   usePoll(loadAlertCount, 30000);
+  const badge = alertBadge(alerts);
 
   // Global command-palette shortcuts: Cmd/Ctrl-K toggles anywhere; "/" opens it
   // only when focus isn't in a text field (so "/" still types inside inputs).
@@ -259,14 +270,14 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <div className="ml-auto flex items-center gap-3 text-on-surface-variant">
             <button
               onClick={() => navigate("/logs?tab=alerts")}
-              title={alertCount > 0 ? `${alertCount} unacknowledged alert${alertCount === 1 ? "" : "s"}` : "Alerts — all clear"}
-              aria-label={alertCount > 0 ? `${alertCount} unacknowledged alerts` : "Alerts"}
+              title={badge.title}
+              aria-label={badge.label}
               className="relative grid h-8 w-8 place-items-center rounded-full transition-colors hover:bg-surface-high/60 hover:text-on-surface"
             >
-              <Bell size={17} className={alertCount > 0 ? "text-warning" : ""} />
-              {alertCount > 0 && (
+              <Bell size={17} className={badge.warn ? "text-warning" : ""} />
+              {badge.mark && (
                 <span className="absolute -right-0.5 -top-0.5 grid min-w-[16px] place-items-center rounded-full bg-warning px-1 text-[10px] font-bold leading-4 text-black">
-                  {alertCount > 99 ? "99+" : alertCount}
+                  {badge.mark}
                 </span>
               )}
             </button>

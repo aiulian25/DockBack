@@ -25,6 +25,8 @@ The backup itself **still succeeds** — capturing the evidence (and the deletio
 
 Open the container's page — a red banner explains the hold. Review the flagged backups (the incremental chain means the pre-event generations are intact); if in doubt, run a **restore drill** on a pre-event backup or restore it into a sandbox. Legitimate causes exist: a major app upgrade rewriting its data directory, a bulk re-import, a mass photo re-tag. Once satisfied, press **Clear hold** — pruning resumes, the suspect flags reset, and the action is recorded in the audit trail (`tripwire.clear`).
 
+The hold is recorded on the flagged backup itself as well as in settings, and either record holds: pruning stays off even if one of them could not be saved. **Clear hold** removes both together. If it cannot, it says so and the hold stays exactly as it was, so try again.
+
 ## Scope and limits
 
 - Only containers using **incremental backups** are covered — the detection needs the per-file diff a delta produces. A container on full backups has no such diff; its size/duration is still watched by the ordinary backup-drift anomaly alert.

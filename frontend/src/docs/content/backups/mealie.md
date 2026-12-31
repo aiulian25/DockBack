@@ -2,7 +2,7 @@
 
 **Mealie** in PostgreSQL mode keeps its state in three places that only make sense together: the database (recipes, meal plans, shopping lists, users), the `/app/data` tree (recipe images and two small signing secrets), and the container's environment. Capture them at different moments and you get a recipe whose photo is missing, or a working app that logs everyone out.
 
-DockBack captures them in one window, so they're a matched set.
+With **App-consistent snapshot** ticked on the stack backup (it is off by default for a manual stack run), DockBack captures them in one window, so they're a matched set.
 
 ## Which mode are you running?
 

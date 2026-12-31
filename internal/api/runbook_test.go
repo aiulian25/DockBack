@@ -22,7 +22,11 @@ func TestRunbookArraysNeverNull(t *testing.T) {
 	}
 
 	// Empty fleet: nodes + destinations must still be [].
-	js, err := json.Marshal(s.buildRunbook())
+	runbook, err := s.buildRunbook()
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := json.Marshal(runbook)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +40,11 @@ func TestRunbookArraysNeverNull(t *testing.T) {
 	if err := s.store.UpsertNode(&store.Node{ID: "n1", Name: "fresh"}); err != nil {
 		t.Fatal(err)
 	}
-	js, err = json.Marshal(s.buildRunbook())
+	runbook, err = s.buildRunbook()
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err = json.Marshal(runbook)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +60,7 @@ func TestRunbookArraysNeverNull(t *testing.T) {
 // is also consumed directly by the whole-node restore executor.
 func TestNodeRestorePlanNonNil(t *testing.T) {
 	s := &Server{store: testStore(t)}
-	if plan := s.nodeRestorePlan("ghost"); plan == nil {
+	if plan, err := s.nodeRestorePlan("ghost"); plan == nil || err != nil {
 		t.Fatal("nodeRestorePlan must never return nil")
 	}
 }

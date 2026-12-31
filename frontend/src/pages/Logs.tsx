@@ -7,6 +7,7 @@ import { Card } from "../components/ui";
 import { useStickyScroll } from "../hooks/useStickyScroll";
 import { api, Alert, fmtAgo } from "../api";
 import { notifyAlertsChanged } from "../lib/alertsChanged";
+import { useToast } from "../components/Toast";
 import UnfinishedCleanupCard from "../components/UnfinishedCleanupCard";
 
 interface Line { time: string; backup_id: string; node_id?: string; node_name?: string; level: string; msg: string; }
@@ -22,6 +23,7 @@ const OPS_SOURCES = [
 
 export default function Logs() {
   const [sp, setSp] = useSearchParams();
+  const toast = useToast();
   const tab: "live" | "alerts" = sp.get("tab") === "alerts" ? "alerts" : "live";
   const setTab = (t: "live" | "alerts") => setSp(t === "alerts" ? { tab: "alerts" } : {}, { replace: true });
 
@@ -71,9 +73,15 @@ export default function Logs() {
   const [alertKind, setAlertKind] = useState<string>("ALL");
   const [onlyUnacked, setOnlyUnacked] = useState(true);
   const [alertsLoading, setAlertsLoading] = useState(false);
+  // A failed read keeps the rows already shown and says so: an empty list here
+  // reads as "all clear".
+  const [alertsUnread, setAlertsUnread] = useState(false);
   const loadAlerts = () => {
     setAlertsLoading(true);
-    api.listAlerts({ unacked: onlyUnacked }).then((r) => setAlerts(r.alerts || [])).catch(() => setAlerts([])).finally(() => setAlertsLoading(false));
+    api.listAlerts({ unacked: onlyUnacked })
+      .then((r) => { setAlerts(r.alerts || []); setAlertsUnread(false); })
+      .catch(() => setAlertsUnread(true))
+      .finally(() => setAlertsLoading(false));
   };
   useEffect(() => { if (tab === "alerts") loadAlerts(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [tab, onlyUnacked]);
   // F229: the header's bell reads its own count and had no idea this happened, so
@@ -82,16 +90,19 @@ export default function Logs() {
   // and after a failure too — the listener re-reads the real count rather than
   // adjusting a local one, so a wasted signal costs one cheap query and a missed
   // one leaves the badge wrong.
-  const ack = async (id: number) => {
-    await api.ackAlert(id).catch(() => {});
+  const noAlertsShown = () => {
+    const note = "flex items-center gap-2 p-6 text-sm text-on-surface-variant";
+    if (alertsUnread) return <div className={note}><Bell size={15} /> Alerts not loaded.</div>;
+    if (alertsLoading) return <div className={note}><Loader2 size={14} className="animate-spin" /> Loading…</div>;
+    return <div className={note}><Bell size={15} /> No alerts — all clear.</div>;
+  };
+  const acknowledging = async (acknowledge: () => Promise<unknown>) => {
+    await acknowledge().catch((failure: Error) => toast.error(`Couldn't acknowledge: ${failure.message}`));
     notifyAlertsChanged();
     loadAlerts();
   };
-  const ackAll = async () => {
-    await api.ackAllAlerts().catch(() => {});
-    notifyAlertsChanged();
-    loadAlerts();
-  };
+  const ack = (id: number) => acknowledging(() => api.ackAlert(id));
+  const ackAll = () => acknowledging(() => api.ackAllAlerts());
   // Derived from the rows themselves, so a kind added server-side appears here
   // with no frontend change.
   const alertKinds = [...new Set(alerts.map((a) => a.kind).filter(Boolean))].sort();
@@ -226,12 +237,16 @@ export default function Logs() {
             </button>
           </div>
 
+          {alertsUnread && (
+            <div role="alert" className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm text-warning">
+              <span className="min-w-0 flex-1">
+                {alerts.length > 0 ? "Couldn't refresh the alerts. The list below is from the last successful read." : "Couldn't load the alerts, so whether any are waiting is unknown."}
+              </span>
+              <button onClick={loadAlerts} className="shrink-0 rounded border border-current/30 px-3 py-1 text-xs font-semibold hover:bg-current/10">Try again</button>
+            </div>
+          )}
           <Card className="overflow-hidden">
-            {alertsLoading && shownAlerts.length === 0 ? (
-              <div className="flex items-center gap-2 p-6 text-sm text-on-surface-variant"><Loader2 size={14} className="animate-spin" /> Loading…</div>
-            ) : shownAlerts.length === 0 ? (
-              <div className="flex items-center gap-2 p-6 text-sm text-on-surface-variant"><Bell size={15} /> No alerts — all clear.</div>
-            ) : (
+            {shownAlerts.length === 0 ? noAlertsShown() : (
               <ul className="divide-y divide-outline-variant/50">
                 {shownAlerts.map((a) => (
                   <li key={a.id} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-4 py-3">

@@ -17,7 +17,7 @@ DockBack backs itself up without being asked:
 
 - **Weekly**, Sunday 04:00 by default, keeping the newest 7. Change it, or switch it off, under **Settings → Advanced → Application Backup & Restore**. A schedule you have saved, including one you switched off, is never changed.
 - **Straight away** the first time the schedule is active, so a new install, or one that has never had an app backup, is covered today rather than next week.
-- **After a configuration change**: a new node, schedule, destination, policy, account or setting is backed up once the configuration has been unchanged for 10 minutes, so a burst of edits makes one backup.
+- **After a configuration change**: a new node, schedule, destination, policy, account or setting is backed up once the configuration has been unchanged for 10 minutes, so a burst of edits makes one backup. That covers everything saved through the console that an application backup holds, including a server's restore folder owner, passkeys and two-factor being switched on or off, ignored containers, a stack's schedule and a shared runbook link. Reads, runs and sign-ins do not count.
 - **Off the machine**, when an external destination is set (see below). Without one, every copy stays on this host, and the log says so.
 
 You're told when this stops working:
@@ -68,11 +68,24 @@ DockBack will:
 2. **Stage** the restored database and **restart** the app to swap it in cleanly.
 3. Come back up with all your nodes, backups, settings, and 2FA — as if nothing happened.
 
-Restore **replaces all current data** and signs you out; sign back in after the app restarts (a few seconds). A staged file that fails validation is set aside and never applied, so a bad file can't stop the app from starting.
+**One restore at a time.** Whichever of the three ways you use, only one restore can be waiting for the restart that applies it. If you start a second, different restore before that restart has happened, it is refused with a message saying one is already staged, and the first one is applied as accepted. Asking again for the *same* backup is accepted and changes nothing. Once the restart has applied a restore you can stage another.
+
+Restore **replaces all current data** and signs you out; sign back in after the app restarts (a few seconds). Validation means more than "it is a database": DockBack opens a throwaway copy of the restored database exactly as it would at startup, with any upgrade steps it needs, and reads the tables it cannot start without. A backup this version cannot run on is refused when you ask for the restore, and nothing is staged.
+
+At the restart the same check runs again before anything is replaced. The database that was running is then set aside, not deleted, and is only let go once the restored one has opened in its place. If the restored one does not open, the previous database is put back, the restored file is kept beside it as `restore.db.bad` so the same restore is not tried on every start, and the reason is in the startup log. A restart that was interrupted half-way is finished or undone the same way. Either way a bad file can't stop the app from starting.
+
+### Work that was queued or held when the backup was taken
+
+An application backup is a picture of one moment, and that moment may have had backups **queued** and containers **paused or stopped** for a backup. Since then the queued backup has run, or been cancelled, and the container has been let go. A restore brings the old records back, and DockBack does not act on them by itself:
+
+- **Queued backups** from the restored backup do not start. They appear on the **Backups** page under *Backups held for review*, each with **Run** (it joins the queue like any other backup) and **Dismiss** (it is removed and never runs). Your schedules are not affected: the next window queues its own backups as usual.
+- **Records of containers it had paused or stopped** are not used to release anything. They appear under *Unfinished cleanup* on the **Logs** page, marked as having come with a restored backup. Look at the container first: if somebody paused it since for their own reasons, **Dismiss** the record. **Retry** only if the container really is still held by that old backup.
+
+An alert says how many of each were set aside. Work queued after the restore is ordinary work, and a normal restart, with no restore before it, resumes its queue and settles its holds exactly as before. If the records cannot be set aside at the restart (a database error), that start neither resumes the queue nor retries cleanup, says so in an alert, and tries again at the next restart.
 
 ## Proving the app-backup restores
 
-This is the one backup that rescues every *other* backup's catalog — so DockBack proves it, automatically. On a weekly cadence (configurable; **Settings → Encryption / tuning**, `appbackup.drill_interval_days`, 0 = off) an **integrity drill** decrypts the **newest** stored app-backup into a temporary folder, opens the contained database **read-only**, runs SQLite's `PRAGMA integrity_check`, and confirms the core catalog tables are readable. Nothing is ever staged or swapped in — it's a pure read-only proof.
+This is the one backup that rescues every *other* backup's catalog — so DockBack proves it, automatically. On a weekly cadence (configurable; **Settings → Encryption / tuning**, `appbackup.drill_interval_days`, 0 = off) an **integrity drill** decrypts the **newest** stored app-backup into a temporary folder, opens the contained database **read-only**, runs SQLite's `PRAGMA integrity_check`, and confirms the core catalog tables are readable. It then goes two steps further, on a throwaway copy: it opens the database as a startup would, upgrade steps included, so a backup this version could not start on fails the drill; and it checks that the credentials saved in it (destinations, node connections, notifications) open with the encryption key in use. Nothing is ever staged or swapped in, and the stored backup is never changed.
 
 The Application-backup card shows **Last proven** with a tick and how long ago, or a red failure with the reason. Press **Test restore now** to run it on demand (bounded to two minutes). If a drill ever fails, DockBack raises the **same high-priority alert as a bit-rot scrub failure**, naming the file — a signal to create a fresh app-backup and investigate before you actually need to restore.
 

@@ -12,6 +12,8 @@ Turn it on per container (**Standby rehearsal** on the container's page) and pic
 4. Records **pass/fail + boot time**.
 5. **Tears the clone down** — the exact container this rehearsal created and its throwaway volumes — leaving zero residue. Nothing else on the node is removed, whatever it is called. If DockBack itself stops mid-rehearsal, the clone's expiry label gets it swept within a day.
 
+A result is proof about the **fallback node it ran on**. Change the node and the status goes back to *not yet rehearsed* until the new node has passed its own rehearsal (changing only the cadence keeps the result); a rehearsal still running for the old node when you change it is not recorded. Results recorded by versions before this rule could not be tied to a node, so after upgrading every standby reads *not yet rehearsed* once and is rehearsed again on its normal sweep.
+
 The **Recovery** page then shows a per-service standby status: *proven* on its fallback node (and how fresh that proof is), *failing*, or *not configured*. A configured-but-failing standby also adds a warning line to the runbook and raises an alert at drill severity — a silent failover gap is exactly what you don't want to discover mid-incident.
 
 Standby readiness is surfaced everywhere the rest of your DR proof already is:

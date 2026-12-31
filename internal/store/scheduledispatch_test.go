@@ -238,3 +238,59 @@ func TestACatalogFromBeforeGainsTheRecordWhenItIsOpened(t *testing.T) {
 		t.Errorf("the schedule fires on the upgraded catalog: %+v", window)
 	}
 }
+
+// FIX-024: a window fires, and a starting point is set, only on the schedule as
+// the tick read it.
+
+const planSavedSince = `{"name":"Nightly","targets":[]}`
+
+func TestAWindowDoesNotFireOnAScheduleSwitchedOffOrChangedSinceItWasRead(t *testing.T) {
+	changes := map[string]Schedule{
+		"switched off": {ID: firedScheduleID, OptionsJSON: planAsItStood, Cron: "0 3 * * *", Enabled: false, LastRun: baselineBefore},
+		"saved since":  {ID: firedScheduleID, OptionsJSON: planSavedSince, Cron: "0 3 * * *", Enabled: true, LastRun: baselineBefore},
+	}
+	for name, saved := range changes {
+		st := scheduleAtBaseline(t)
+		if err := st.UpsertSchedule(&saved); err != nil {
+			t.Fatal(err)
+		}
+
+		fired, err := st.FireSchedule(theWindow())
+
+		if err != nil || fired {
+			t.Errorf("%s: fired=%v err=%v, want nothing fired", name, fired, err)
+		}
+		if row, _ := st.GetSchedule(firedScheduleID); row.LastRun != baselineBefore {
+			t.Errorf("%s: the baseline moved to %d", name, row.LastRun)
+		}
+		if owing := mustOwe(t, st); len(owing) != 0 {
+			t.Errorf("%s: a window is owed", name)
+		}
+	}
+}
+
+func TestAStartingPointIsSetOnlyOnTheScheduleThatWasRead(t *testing.T) {
+	st := tStore(t)
+	read := &Schedule{ID: firedScheduleID, OptionsJSON: planAsItStood, Cron: "0 3 * * *", Enabled: true}
+
+	if set, err := st.BaselineSchedule(read, firedAtSecond, nextWindowAt); err != nil || set {
+		t.Fatalf("a schedule that is not in the catalog must not be created: set=%v err=%v", set, err)
+	}
+	if rows, _ := st.ListSchedules(); len(rows) != 0 {
+		t.Fatal("a row was written for a schedule that does not exist")
+	}
+
+	if err := st.UpsertSchedule(read); err != nil {
+		t.Fatal(err)
+	}
+	if set, err := st.BaselineSchedule(read, firedAtSecond, nextWindowAt); err != nil || !set {
+		t.Fatalf("the schedule as read must get its starting point: set=%v err=%v", set, err)
+	}
+	row, _ := st.GetSchedule(firedScheduleID)
+	if row.LastRun != firedAtSecond || row.NextRun != nextWindowAt || row.OptionsJSON != planAsItStood {
+		t.Errorf("only the times change: %+v", row)
+	}
+	if set, _ := st.BaselineSchedule(read, firedAtSecond+1, nextWindowAt); set {
+		t.Error("a schedule that already has a starting point must keep it")
+	}
+}

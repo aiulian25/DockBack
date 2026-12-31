@@ -130,9 +130,9 @@ func (k *ComposeChecker) run(ctx context.Context, mounts []mount.Mount, files ma
 	// Confined like every helper, so without a network: a file that includes
 	// something remote is reported as one Compose could not resolve, and the
 	// check fetches nothing that a file out of a backup names.
-	created, err := k.c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, k.c,
 		&container.Config{Image: composeCLIRef, Cmd: []string{"sleep", composeCheckLifetime}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Mounts: mounts}), nil, nil, "")
+		confineHelper(&container.HostConfig{Mounts: mounts}))
 	if err != nil {
 		return nil, fmt.Errorf("compose check sidecar: %w", err)
 	}

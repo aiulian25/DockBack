@@ -1,26 +1,35 @@
 # Volumes-only or database-only
 
-A backup can hold both volume/bind data and a database dump. Depending on what went wrong, you may want to restore only one of them.
+A backup can hold volume/bind data, a database dump, or both. Depending on what went wrong, you may want to bring back only the database or only the files. This page says where that choice is made.
 
-## What each option does
+## What a restore does with each kind of backup
 
-- **Volumes** — restores the container's volume/bind **files** from `volumes.tar`. The container is stopped for a consistent write, the data is unpacked via a sidecar, then it's started again.
-- **Database** — re-imports the **consistent dump**. The engine is stopped, its data directory is wiped so it re-initializes fresh, then the dump is imported over a local connection. This guarantees healthy, consistent data rather than copied raw files.
+There is no switch in the restore drawer for "volumes" or "database". What a restore does is decided by what the backup holds:
 
-## Choosing
+- A **database container's** backup is restored from its **consistent dump**: the engine is stopped, its data directory is wiped so it starts fresh, and the dump is imported over a local connection. The raw data files are not copied back.
+- An **application container's** backup has its volume and bind **files** restored from `volumes.tar`: the container is stopped for a consistent write, the data is unpacked through a helper container, and it is started again.
+- An application that **bundles its own database server** in the same container gets both together, files and dump, because either half alone leaves it unusable.
+- An **app-native** backup is restored through the application's own **importer** (see *App-native exports*).
 
-In the restore drawer, restore proceeds according to the backup's contents:
+## Restoring only the database, or only the files
 
-- A **database** container is restored from its dump (never from raw files).
-- An **app** container has its **files/volumes** restored.
-- App-native backups are restored via the application's own **importer** (see *App-native exports*).
+Applications usually keep the two in **separate containers** of one stack, a database service and an application service, and each has its own backup. That is where the choice is made:
 
-If a backup contains both, you can restore the database and the files together, or target just what you need.
+- A bad data migration corrupted the database, but the uploaded files are fine → restore the **database service** only.
+- Files were deleted or corrupted, but the database is healthy → restore the **application service** only.
 
-## When to use partial restore
+Two ways to do it:
 
-- A bad data migration corrupted the database, but the uploaded files are fine → restore **database** only.
-- Files were deleted or corrupted, but the database is healthy → restore **volumes** only.
+1. **Stack restore, some services.** On the stack's restore page untick the services you do not want. The ones left out are not stopped, restarted or written to. See *One-click stack restore*.
+2. **One container's backup.** On the **Backups** page open that container's backup and restore it. Only that container is touched.
+
+An application whose services only make sense together (Immich is one) cannot be split this way: its rows stay ticked, and the server refuses a subset.
+
+Inside **one** container's backup there is nothing to choose between. A single backup that holds both files and a dump belongs to an application with a bundled database, and those are restored together.
+
+**Files only** on the stack restore page is something else again: it puts back the stack's compose file, `.env`, project files and missing single-file binds, and touches no service and no data.
+
+> **For API callers.** The restore request has `volumes` and `database` fields, and the web UI always sends both as true. The combinations are not independent switches: with `database` true a backup that holds a dump is restored from the dump whatever `volumes` says, and with `database` false the same backup has only its captured files written back, which for a database container means its raw data files and not a consistent dump. Leave both true unless you know which of these you are asking for.
 
 For a container that no longer exists at all, DockBack recreates it first — see *Disaster recovery*.
 

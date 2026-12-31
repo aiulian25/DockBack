@@ -5,8 +5,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Search, Copy, Check, BookOpen, CalendarClock, CloudUpload, HardDrive, Rocket, RotateCcw, Server, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Search, BookOpen, CalendarClock, CloudUpload, HardDrive, Rocket, RotateCcw, Server, ShieldCheck, type LucideIcon } from "lucide-react";
 import { categories, DocArticle } from "../docs/manifest";
+import CopyButton from "../components/CopyButton";
+import { headingAnchor, plainText } from "../lib/headingAnchor";
 
 // Category icons, keyed by the manifest's `icon:` names. A star-import of
 // lucide-react here used to drag all 1,545 icon modules into the bundle
@@ -21,25 +23,22 @@ const docIcons: Record<string, LucideIcon> = {
 // commands and compose files are trivially copy-pasteable.
 function CodeBlock({ children }: { children?: React.ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    const text = ref.current?.innerText ?? "";
-    navigator.clipboard?.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
   return (
     <div className="group relative">
-      <button
-        onClick={copy}
-        className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded border border-outline-variant bg-surface-high/90 px-2 py-1 text-[11px] text-on-surface-variant opacity-0 transition-opacity hover:text-on-surface group-hover:opacity-100"
-      >
-        {copied ? <><Check size={12} className="text-success" /> Copied</> : <><Copy size={12} /> Copy</>}
-      </button>
+      <CopyButton text={() => ref.current?.innerText ?? ""} className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded border border-outline-variant bg-surface-high/90 px-2 py-1 text-[11px] text-on-surface-variant opacity-0 transition-opacity hover:text-on-surface group-hover:opacity-100" />
       <pre ref={ref}>{children}</pre>
     </div>
   );
 }
+
+// A section heading that a link inside the article can jump to. Without an id a
+// link such as (#removing-a-cluster) pointed at nothing and did nothing.
+function anchored(Heading: "h2" | "h3") {
+  return function AnchoredHeading({ children }: { children?: React.ReactNode }) {
+    return <Heading id={headingAnchor(plainText(children))}>{children}</Heading>;
+  };
+}
+const articleParts = { pre: CodeBlock, h2: anchored("h2"), h3: anchored("h3") };
 
 // Markdown bodies load ON DEMAND (perf Fix 3): the lazy glob keeps ~220 KB of
 // docs content out of the route chunk — each article fetches its own tiny
@@ -175,7 +174,7 @@ export default function Docs() {
                 <div className="h-3 w-4/5 rounded bg-surface-highest" />
               </div>
             ) : (
-              <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ pre: CodeBlock }}>{body}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={articleParts}>{body}</ReactMarkdown>
             )}
           </div>
         </article>

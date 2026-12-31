@@ -7,8 +7,12 @@ import { api, Passkey, PasskeyStatus, StepUpError } from "../api";
 import { browserName, makePasskey, passkeysSupported } from "../lib/passkey";
 import { Button, Card, Input } from "./ui";
 import StepUpPrompt from "./StepUpPrompt";
+import ReadFailedNotice from "./ReadFailedNotice";
+import { useReading } from "../hooks/useReading";
 
 const NAME_MAX = 64;
+const BACKED_UP_LABEL = "backed up";
+const BACKED_UP_HINT = "When it was added or last used, this passkey reported that its password manager holds a backup. DockBack can't check that it is on your other devices.";
 
 function when(unix: number): string {
   return new Date(unix * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
@@ -55,7 +59,7 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Passkey; onChanged: () =>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="truncate font-medium">{passkey.name}</span>
-              {passkey.synced && <span className="rounded bg-surface-high px-1.5 py-0.5 text-[10px] uppercase text-on-surface-variant">synced</span>}
+              {passkey.synced && <span title={BACKED_UP_HINT} className="rounded bg-surface-high px-1.5 py-0.5 text-[10px] uppercase text-on-surface-variant">{BACKED_UP_LABEL}</span>}
             </div>
             <div className="text-xs text-on-surface-variant">
               Added {when(passkey.created_at)} · {passkey.last_used_at ? `last used ${when(passkey.last_used_at)}` : "not used yet"}
@@ -80,14 +84,17 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Passkey; onChanged: () =>
   );
 }
 
+const PASSKEYS_NAME = "your passkeys";
+
+const readPasskeys = () => api.listPasskeys();
+
 export default function PasskeysCard() {
-  const [state, setState] = useState<(PasskeyStatus & { passkeys: Passkey[] }) | null>(null);
+  const { value: state, failed: readFailed, load } = useReading(readPasskeys);
   const [busy, setBusy] = useState(false);
   const [stepUp, setStepUp] = useState<{ totp: boolean; err: string } | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const load = () => api.listPasskeys().then(setState).catch(() => setState(null));
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [load]);
 
   const add = async (password?: string, code?: string) => {
     setBusy(true); setMsg(null);
@@ -116,7 +123,8 @@ export default function PasskeysCard() {
         computer or password manager; DockBack keeps only its public key.
       </p>
 
-      {state === null && <div className="text-sm text-on-surface-variant">Loading…</div>}
+      {readFailed && <ReadFailedNotice what={PASSKEYS_NAME} stale={state !== null} onRetry={load} />}
+      {state === null && !readFailed && <div className="text-sm text-on-surface-variant">Loading…</div>}
       {state && !state.usable && <div className="rounded bg-surface-high px-3 py-2 text-sm text-on-surface-variant">{state.reason}</div>}
       {state?.usable && !atPublicAddress(state) && (
         <div className="rounded bg-surface-high px-3 py-2 text-sm text-on-surface-variant">

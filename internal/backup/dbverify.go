@@ -61,13 +61,24 @@ var mysqlDumpInsertRe = regexp.MustCompile("^\\s*INSERT INTO `")
 type DumpExpect struct {
 	PrimaryKeys int
 	ForeignKeys int
-	Complete    bool  // pg_dump's "…dump complete" trailer was seen
-	Bytes       int64 // how much of the dump we actually streamed
+	// Complete means every section the stream opened also ran to its completion
+	// marker. A Postgres stream can hold several: a cluster dump wraps one dump
+	// per database, and a selection of databases is the globals followed by one
+	// dump each. A marker seen for an earlier section says nothing about a later
+	// one, so a section that opens puts this back to false until it closes too.
+	Complete bool
+	Bytes    int64 // how much of the dump we actually streamed
 	// HeaderSeen means pg_dump's opening banner went past. Paired with Complete
 	// it is what distinguishes "this is a pg_dump that was CUT SHORT" from "this
 	// isn't a pg_dump at all" — without it, a dump truncated BEFORE its first
 	// constraint looks identical to a MySQL dump or a binary archive (F87).
 	HeaderSeen bool
+	// DatabaseSections is how many single-database Postgres dumps in the stream
+	// ran from their opening banner to their completion marker. Where capture
+	// knows how many databases it asked for, the two are compared: a stream cut
+	// cleanly between two databases closes every section it opened and is still
+	// short.
+	DatabaseSections int
 	// SHA256 of the dump bytes exactly as written. Recorded at capture so the
 	// stored dump can be re-checked later without decrypting it twice, and so
 	// bit-rot in storage is caught by a scrub rather than at restore.
@@ -101,9 +112,17 @@ type DumpExpect struct {
 	// Keys-VolatileKeys is real loss, anything between that and Keys is a TTL
 	// doing its job.
 	//
-	// Zero on a backup taken before this was recorded, which the verdict reads as
-	// "unknown" rather than "none volatile" — see redisImportVerdict.
+	// Zero means "none carried a TTL" only when VolatileKnown says the count was
+	// taken; otherwise it is unknown — see redisImportVerdict.
 	VolatileKeys int64
+	// VolatileKnown says VolatileKeys is a measured fact about the snapshot: the
+	// count was read, it is consistent with Keys, and the key counts read before
+	// and after the snapshot agreed. A measured zero is then a zero.
+	VolatileKnown bool
+	// KeysUnsteady says the key counts read before and after the snapshot
+	// differed: keys were being written, removed or expiring while it was taken,
+	// so neither reading describes the snapshot exactly.
+	KeysUnsteady bool
 }
 
 // Truncated reports a dump that began as a pg_dump and did not finish.
@@ -137,6 +156,9 @@ type DumpTally struct {
 	// engine selects which dialect's structure to look for. Empty behaves as
 	// Postgres, so every pre-F99 caller is unchanged.
 	engine string
+	// pg follows which Postgres sections are open and whether the stream is
+	// inside table data, where a line is a row, not a banner.
+	pg pgSections
 }
 
 // NewDumpTally returns a tally ready to receive a Postgres dump stream.
@@ -197,7 +219,7 @@ func (d *DumpTally) line(b []byte) {
 		// Binary streams: size and checksum only. Scanning them for text would
 		// find coincidences, not structure.
 	default:
-		pgDumpScan(s, &d.exp)
+		d.pg.scan(s, &d.exp)
 	}
 }
 
@@ -226,8 +248,37 @@ func mysqlDumpScan(s string, e *DumpExpect) {
 	}
 }
 
-// pgDumpScan tallies one line of a pg_dump/pg_dumpall stream.
-func pgDumpScan(s string, e *DumpExpect) {
+// The banners pg_dump and pg_dumpall write, each on a line of its own.
+const (
+	pgDatabaseDumpOpens  = "-- PostgreSQL database dump"
+	pgDatabaseDumpCloses = "-- PostgreSQL database dump complete"
+	pgClusterDumpOpens   = "-- PostgreSQL database cluster dump"
+	pgClusterDumpCloses  = "-- PostgreSQL database cluster dump complete"
+	// pgCopyDataEnds is the line that ends a COPY block's rows.
+	pgCopyDataEnds = `\.`
+)
+
+// pgCopyOpensRe matches the statement that begins a block of table rows.
+var pgCopyOpensRe = regexp.MustCompile(`^COPY .* FROM stdin;\s*$`)
+
+// pgSections follows a Postgres dump's sections as its lines go past (LIFE-E).
+//
+// The completion marker used to be a single latch: once any section had closed,
+// the whole stream counted as complete, so a stream holding one finished
+// database and the first lines of the next was stored as a good backup. Each
+// section is now followed for itself, the cluster envelope apart from the
+// databases inside it.
+type pgSections struct {
+	clusterOpen  bool
+	databaseOpen bool
+	// inTableData is true between a COPY statement and the line that ends its
+	// rows. A row can hold any text, a banner included, so banners are only
+	// recognised outside it.
+	inTableData bool
+}
+
+// scan tallies one line of a pg_dump/pg_dumpall stream.
+func (sections *pgSections) scan(s string, e *DumpExpect) {
 	if m := pgDumpConstraintRe.FindStringSubmatch(s); m != nil {
 		if m[1] == "PRIMARY KEY" {
 			e.PrimaryKeys++
@@ -236,16 +287,32 @@ func pgDumpScan(s string, e *DumpExpect) {
 		}
 		return
 	}
-	// pg_dump:    "-- PostgreSQL database dump complete"
-	// pg_dumpall: "-- PostgreSQL database cluster dump complete"
-	// The opening banner is the same line without "complete".
-	if strings.Contains(s, "PostgreSQL database") && strings.Contains(s, "dump") {
-		if strings.Contains(s, "dump complete") {
-			e.Complete = true
-		} else {
-			e.HeaderSeen = true
-		}
+	if sections.inTableData {
+		sections.inTableData = strings.TrimRight(s, "\r") != pgCopyDataEnds
+		return
 	}
+	if pgCopyOpensRe.MatchString(s) {
+		sections.inTableData = true
+		return
+	}
+	switch strings.TrimSpace(s) {
+	case pgClusterDumpOpens:
+		e.HeaderSeen = true
+		sections.clusterOpen = true
+	case pgClusterDumpCloses:
+		sections.clusterOpen = false
+	case pgDatabaseDumpOpens:
+		e.HeaderSeen = true
+		sections.databaseOpen = true
+	case pgDatabaseDumpCloses:
+		if sections.databaseOpen {
+			e.DatabaseSections++
+		}
+		sections.databaseOpen = false
+	default:
+		return
+	}
+	e.Complete = !sections.clusterOpen && !sections.databaseOpen
 }
 
 // Expect returns the tally, flushing any final line that had no trailing newline
@@ -486,21 +553,29 @@ func VerifyImportCounts(engine string, exp DumpExpect, actual int64) error {
 // written for is real and silent: an RDB that does not load leaves an EMPTY,
 // perfectly healthy Redis and a restore reported as successful.
 //
-// So the count is split by what CAN expire, which capture now records:
+// So the count is split by what CAN expire, which capture records:
 //
 //		persistent = keys - volatile   (keys with no TTL; these cannot expire)
 //
-//	  - restored < persistent  → FAILURE. Keys that could not have expired are
-//	    missing, so something really was lost.
-//	  - persistent <= restored < keys → normal. TTLs did their job; reported so
-//	    the numbers are not a surprise, never failed.
+//	  - restored < persistent  → FAILURE. Fewer keys are present than were
+//	    captured without an expiry, so something really was lost. This holds for
+//	    a measured volatile count of zero too: then every key was persistent.
+//	  - persistent <= restored < keys → reported, never failed. That is what
+//	    expiry alone would leave. A count cannot show that the keys present are
+//	    the persistent ones, and the note says so instead of claiming it.
+//	  - nothing restored and every captured key carried an expiry → reported as a
+//	    warning, never failed. An empty Redis is what all of them expiring looks
+//	    like, and it is also what a snapshot that did not load looks like. The
+//	    count cannot tell them apart, and refusing a recovery over a cache that
+//	    emptied itself would be guessing in the wrong direction.
 //	  - restored >= keys → nothing to say.
 //
-// Without a recorded volatile count (a backup taken before this existed) the
-// split cannot be made, so the only claim left is the unambiguous one: a
-// completely empty Redis where keys were captured is a failure, and any other
-// shortfall is reported and allowed. An unknown must not be resolved by guessing
-// in the direction that refuses a recovery.
+// The split is used only when it is a measured fact about the snapshot
+// (VolatileKnown). Without one, because the backup predates the recording or the
+// counts moved while the snapshot was taken, the only claim left is the
+// unambiguous one: a completely empty Redis where keys were captured is a
+// failure, and any other shortfall is reported and allowed. An unknown must not
+// be resolved by guessing in the direction that refuses a recovery.
 func redisImportVerdict(exp DumpExpect, actual int64) (fail error, note string) {
 	if exp.Keys <= 0 {
 		return nil, "" // nothing recorded, or a genuinely empty Redis
@@ -508,20 +583,34 @@ func redisImportVerdict(exp DumpExpect, actual int64) (fail error, note string) 
 	if actual >= exp.Keys {
 		return nil, ""
 	}
-	if exp.VolatileKeys <= 0 {
-		if actual == 0 {
-			return fmt.Errorf("the restored Redis is EMPTY but %d key(s) were captured — the snapshot did not load; do NOT rely on this restore", exp.Keys), ""
-		}
-		return nil, fmt.Sprintf("Redis came back with %d of the %d key(s) captured. That is normal for a cache or task broker — Redis drops keys whose time-to-live has passed as it loads a snapshot — and this backup predates the recording that would let DockBack tell that apart from real loss. Nothing else in the restore depends on it",
-			actual, exp.Keys)
+	if !exp.VolatileKnown {
+		return redisVerdictWithoutASplit(exp, actual)
 	}
 	persistent := exp.Keys - exp.VolatileKeys
 	if actual < persistent {
-		return fmt.Errorf("the restored Redis has %d key(s) but %d were captured WITHOUT an expiry and cannot have expired on their own — %d key(s) are genuinely missing; do NOT rely on this restore",
+		return fmt.Errorf("the restored Redis has %d key(s) but %d were captured WITHOUT an expiry and cannot have expired on their own — at least %d key(s) are genuinely missing; do NOT rely on this restore",
 			actual, persistent, persistent-actual), ""
 	}
-	return nil, fmt.Sprintf("Redis came back with %d of the %d key(s) captured — %d of those carried an expiry, and Redis drops the ones whose time has passed as it loads a snapshot. All %d key(s) that could not expire are present, so nothing was lost",
+	if actual == 0 {
+		return nil, fmt.Sprintf("Redis came back EMPTY. All %d key(s) captured carried an expiry, so this is what the restore looks like when every one of them has since expired — and it is also what a snapshot that did not load looks like. A key count cannot tell the two apart. If this Redis holds anything you need, check it before relying on this restore",
+			exp.Keys)
+	}
+	return nil, fmt.Sprintf("Redis came back with %d of the %d key(s) captured — %d of those carried an expiry, and Redis drops the ones whose time has passed as it loads a snapshot. At least as many keys are present as the %d captured without an expiry, which is what expiry alone would leave. A count cannot show that they are the same keys",
 		actual, exp.Keys, exp.VolatileKeys, persistent)
+}
+
+// redisVerdictWithoutASplit judges a shortfall when how many keys could expire is
+// not a known fact about the snapshot.
+func redisVerdictWithoutASplit(exp DumpExpect, actual int64) (fail error, note string) {
+	if actual == 0 {
+		return fmt.Errorf("the restored Redis is EMPTY but %d key(s) were captured — the snapshot did not load; do NOT rely on this restore", exp.Keys), ""
+	}
+	why := "this backup does not record how many of its keys carried an expiry (it predates that recording, or the count could not be read)"
+	if exp.KeysUnsteady {
+		why = "keys were being written, removed or expiring while this backup was taken, so the counts recorded with it do not describe the snapshot exactly"
+	}
+	return nil, fmt.Sprintf("Redis came back with %d of the %d key(s) captured. That is normal for a cache or task broker — Redis drops keys whose time-to-live has passed as it loads a snapshot — and %s, so DockBack cannot tell that apart from real loss. If this Redis holds anything you need, check it",
+		actual, exp.Keys, why)
 }
 
 // VerifyImportCompleteness compares what the dump declared against what the

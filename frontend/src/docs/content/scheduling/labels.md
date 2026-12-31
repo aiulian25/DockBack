@@ -33,7 +33,7 @@ services:
 
 - **Labels win.** For every field a label sets, the container detail page shows a read-only **"Managed by labels"** banner and disables that control — so the UI and the labels can't drift. Fields the labels *don't* set stay editable and inherit the global policy as usual.
 - **Idempotent.** DockBack only writes stored policy when the labels actually change, so a busy fleet doesn't churn the database on every refresh.
-- **Removing a label reverts it.** Delete a `dockback.*` label (and let the inventory refresh), and DockBack undoes exactly what that label had set — the container returns to inheriting defaults. Removing `dockback.enable=true` also removes the container from label-managed schedule coverage.
+- **Removing a label reverts it.** Delete a `dockback.*` label (and let the inventory refresh), and DockBack undoes exactly what that label had set — the container returns to inheriting defaults. This holds for one label at a time too: remove only `dockback.pause-mode` and the pause mode goes back to the inherited one while the other labels keep what they set. Removing `dockback.enable=true` also removes the container from label-managed schedule coverage, and changing `dockback.schedule` from one named schedule to another moves the container instead of leaving it in both. A value you set by hand for a field no label owns is left alone.
 - **Garbage is ignored.** A typo'd value (e.g. `dockback.enable: yes-please`) is skipped rather than breaking discovery — that one field is simply left unset.
 
 ## Notes & limits

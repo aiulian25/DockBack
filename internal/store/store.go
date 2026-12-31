@@ -13,8 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -225,7 +223,8 @@ CREATE TABLE IF NOT EXISTS queued_jobs (
   seq        INTEGER NOT NULL DEFAULT 0,
   not_before INTEGER NOT NULL DEFAULT 0, -- unix seconds; jittered start floor
   created_at INTEGER NOT NULL,
-  schedule_id TEXT NOT NULL DEFAULT ''   -- the schedule that queued it; '' when none did
+  schedule_id TEXT NOT NULL DEFAULT '',  -- the schedule that queued it; '' when none did
+  held        INTEGER NOT NULL DEFAULT 0 -- 1 = came with a restored application backup: not started until somebody asks
 );
 
 CREATE TABLE IF NOT EXISTS schedules (
@@ -322,6 +321,7 @@ CREATE TABLE IF NOT EXISTS standby (
   last_ok       INTEGER NOT NULL DEFAULT 0,
   last_detail   TEXT NOT NULL DEFAULT '',
   boot_ms       INTEGER NOT NULL DEFAULT 0,
+  assignment    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(node_id, target)
 );
 
@@ -460,6 +460,18 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
+	// backfill runs a statement an upgrade depends on (FIX-066). Its error used
+	// to be discarded, so an upgrade whose backfill was refused started as if it
+	// had worked and left rows the rest of the app could not make sense of.
+	// Every one of them is safe to run again, so a failed start can be retried.
+	backfill := func(what, statement string, args ...any) {
+		if failed != nil {
+			return
+		}
+		if _, err := s.db.Exec(statement, args...); err != nil {
+			failed = fmt.Errorf("%s: %w", what, err)
+		}
+	}
 	addColumn("backups", "locations", "TEXT NOT NULL DEFAULT '[]'")
 	addColumn("backups", "last_verified_at", "INTEGER NOT NULL DEFAULT 0") // PLAN §9.4 scrub
 	// F2: pin a backup ("keep forever" — exempt from all pruning) + a free-text label.
@@ -481,7 +493,7 @@ func (s *Store) migrate() error {
 	// become "sign out THAT one". Empty on rows that predate this.
 	addColumn("sessions", "ip", "TEXT NOT NULL DEFAULT ''")
 	addColumn("sessions", "user_agent", "TEXT NOT NULL DEFAULT ''")
-	s.db.Exec(`UPDATE sessions SET last_seen=created_at WHERE last_seen=0`)
+	backfill("measuring existing sessions from their creation", `UPDATE sessions SET last_seen=created_at WHERE last_seen=0`)
 	// F65: optional API-token expiry. 0 = never expires (every pre-existing
 	// token keeps working unchanged).
 	addColumn("api_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0")
@@ -505,25 +517,59 @@ func (s *Store) migrate() error {
 	// SO-5: the schedule that queued a backup. A row from before this existed reads
 	// as queued by no schedule, so nothing is held back on its account.
 	addColumn("queued_jobs", "schedule_id", "TEXT NOT NULL DEFAULT ''")
+	addColumn("queued_jobs", "held", "INTEGER NOT NULL DEFAULT 0")
+	// FIX-025: a standby's result belongs to one pairing of container and fallback
+	// node. Results recorded before pairings were named cannot be shown to belong
+	// to the node now set (the node could be changed and the result kept), so they
+	// are set aside once and the standby reads "not yet rehearsed" until it is.
+	addColumn("standby", "assignment", "INTEGER NOT NULL DEFAULT 0")
+	backfill("setting aside standby results that predate their fallback node being recorded",
+		`UPDATE standby SET assignment=?, last_run=0, last_ok=0, boot_ms=0,
+			last_detail=CASE WHEN last_run>0 THEN ? ELSE '' END WHERE assignment=0`,
+		time.Now().UnixNano(), standbyProofPredatesBinding)
 	// A row written before op_id existed carries its operation as the first part
 	// of its id.
-	s.db.Exec(`UPDATE workload_holds SET op_id=substr(id, 1, instr(id, ':')-1) WHERE op_id='' AND instr(id, ':')>1`)
+	backfill("recovering the operation of holds left by an earlier version",
+		`UPDATE workload_holds SET op_id=substr(id, 1, instr(id, ':')-1) WHERE op_id='' AND instr(id, ':')>1`)
 
 	// restore_drills was re-keyed from (node_id, stack) to per-backup (backup_id).
 	// Drill results are ephemeral point-in-time proofs (regenerated on the next
 	// run), so an old-schema table is simply dropped and recreated.
-	if s.hasColumn("restore_drills", "stack") {
-		s.db.Exec(`DROP TABLE IF EXISTS restore_drills`)
-		s.db.Exec(`CREATE TABLE restore_drills (backup_id TEXT PRIMARY KEY, ok INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '', ran_at INTEGER NOT NULL)`)
+	if failed == nil && s.hasColumn("restore_drills", "stack") {
+		if err := s.rekeyRestoreDrills(); err != nil {
+			failed = fmt.Errorf("re-keying restore drill results: %w", err)
+		}
 	}
-
-	// F104: adopt the cluster names already typed into node rows, so an upgrade
-	// lands with the clusters the fleet was using rather than an empty registry.
-	s.seedClusters()
 	if failed != nil {
 		return failed
 	}
+	// F104: adopt the cluster names already typed into node rows, so an upgrade
+	// lands with the clusters the fleet was using rather than an empty registry.
+	if err := s.seedClusters(); err != nil {
+		return fmt.Errorf("adopting the cluster names nodes already use: %w", err)
+	}
+	if err := s.reconcileClusterIdentity(); err != nil {
+		return fmt.Errorf("bringing each cluster's members and policy under one name: %w", err)
+	}
 	return s.indexOffsitePending()
+}
+
+// rekeyRestoreDrills replaces the old-schema drill table with the per-backup
+// one. The drop and the create are one transaction: done apart, a failure
+// between them left no drill table at all.
+func (s *Store) rekeyRestoreDrills() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS restore_drills`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE TABLE restore_drills (backup_id TEXT PRIMARY KEY, ok INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '', ran_at INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // hasColumn reports whether a table has a given column (used by migrations).
@@ -621,31 +667,6 @@ func CheckSnapshot(path string) error {
 	}
 	if err := db.QueryRow("SELECT count(*) FROM backups").Scan(&n); err != nil {
 		return fmt.Errorf("backups table unreadable: %w", err)
-	}
-	return nil
-}
-
-// ApplyPendingRestore swaps in a staged restore database (written as
-// <dataDir>/restore.db by the restore handler) on startup, BEFORE the store is
-// opened — the only safe moment to replace the live DB file. A staged file that
-// fails validation is set aside (.bad) rather than applied, so a bad restore
-// never prevents the app from starting.
-func ApplyPendingRestore(dataDir string) error {
-	pending := filepath.Join(dataDir, "restore.db")
-	if _, err := os.Stat(pending); err != nil {
-		return nil // nothing staged
-	}
-	if err := ValidateDBFile(pending); err != nil {
-		_ = os.Rename(pending, pending+".bad")
-		return fmt.Errorf("staged restore invalid, ignored: %w", err)
-	}
-	live := filepath.Join(dataDir, "dockback.db")
-	// Drop the old WAL/SHM so SQLite doesn't reconcile them against the new file.
-	for _, suf := range []string{"-wal", "-shm"} {
-		_ = os.Remove(live + suf)
-	}
-	if err := os.Rename(pending, live); err != nil {
-		return fmt.Errorf("apply restore: %w", err)
 	}
 	return nil
 }
@@ -1362,14 +1383,6 @@ func (s *Store) GetNode(id string) (*Node, error) {
 	return n, err
 }
 
-// DeleteNode permanently removes a node row (hard delete). Used by the tombstone
-// purge sweep once the undo window has elapsed; the interactive "forget node"
-// path uses SoftDeleteNode so the removal is reversible within a short window.
-func (s *Store) DeleteNode(id string) error {
-	_, err := s.db.Exec(`DELETE FROM nodes WHERE id=?`, id)
-	return err
-}
-
 // SoftDeleteNode tombstones a node: it is hidden from ListNodes immediately and
 // durably (survives a refresh/restart), but its row + sealed secret are retained
 // so RestoreNode can bring it back within the undo window (never touches the
@@ -1385,38 +1398,16 @@ func (s *Store) RestoreNode(id string) error {
 	return err
 }
 
-// PurgeNodeData removes every per-node and per-container setting and policy
-// override tied to a node — used when a forgotten node is finally purged, so no
-// stored preference, credential-derived, or override data survives it. Backups
-// and their artifacts (which also touch external storage) and schedule targets
-// are handled at the API layer.
-func (s *Store) PurgeNodeData(nodeID string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
+// NodeForgotten reports whether a node is in its forget-undo window: its row is
+// still there and is marked deleted. False for a node that is in use and for
+// one that no longer exists.
+func (s *Store) NodeForgotten(id string) (bool, error) {
+	var deletedAt int64
+	err := s.db.QueryRow(`SELECT deleted_at FROM nodes WHERE id=?`, id).Scan(&deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	defer tx.Rollback()
-	// Policy overrides: the node scope itself + every container scope under it.
-	if _, err := tx.Exec(`DELETE FROM policy_overrides WHERE scope=? OR scope LIKE ?`,
-		NodeScope(nodeID), "container:"+nodeID+"/%"); err != nil {
-		return err
-	}
-	// Per-node / per-container settings across every subsystem that keys by node
-	// (pause mode, remembered backup options, hooks, export profiles, mount
-	// selections, and missing-target bookkeeping).
-	for _, like := range []string{
-		"pause:" + nodeID + ":%",
-		"backupopts:" + nodeID + ":%",
-		"hooks:" + nodeID + ":%",
-		"export:" + nodeID + ":%",
-		"mounts." + nodeID + ".%",
-		"schedule.missing_since:" + nodeID + "/%",
-	} {
-		if _, err := tx.Exec(`DELETE FROM settings WHERE key LIKE ?`, like); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return deletedAt > 0, err
 }
 
 // ListDeletedNodesBefore returns the ids of nodes tombstoned at or before cutoff
@@ -1534,12 +1525,6 @@ func (s *Store) ListNodeInventories() ([]*NodeInventoryRow, error) {
 	return out, rows.Err()
 }
 
-// DeleteNodeInventory drops a node's cached inventory (on node removal).
-func (s *Store) DeleteNodeInventory(nodeID string) error {
-	_, err := s.db.Exec(`DELETE FROM node_inventory WHERE node_id=?`, nodeID)
-	return err
-}
-
 // ---------------- Policy overrides (PLAN §4.13 per-node inheritance) --------
 
 // NodeScope builds the policy_overrides key for a node.
@@ -1645,12 +1630,6 @@ func (s *Store) GetNodeEvents(nodeID, day string) (total, today int, err error) 
 	return total, today, err
 }
 
-// DeleteNodeEvents drops a node's event counters (on node removal).
-func (s *Store) DeleteNodeEvents(nodeID string) error {
-	_, err := s.db.Exec(`DELETE FROM node_events WHERE node_id=?`, nodeID)
-	return err
-}
-
 // ---------------- Durable backup queue (PLAN §4.13/§9.10) ----------------
 
 // QueuedJobRow is one persisted queued backup, restored on restart.
@@ -1700,10 +1679,15 @@ func (s *Store) DeleteQueuedJob(id string) error {
 	return err
 }
 
-// ListQueuedJobs returns all persisted queued jobs (FIFO by seq) for resume.
+// ListQueuedJobs returns the persisted queued jobs that may start (FIFO by seq),
+// for resume. A job held for review is not among them (ListHeldQueuedJobs).
 func (s *Store) ListQueuedJobs() ([]*QueuedJobRow, error) {
+	return s.queuedJobs(queuedJobMayStart)
+}
+
+func (s *Store) queuedJobs(held int) ([]*QueuedJobRow, error) {
 	rows, err := s.db.Query(`SELECT id, node_id, node_name, opts_json, priority, seq, not_before, schedule_id, created_at
-		FROM queued_jobs ORDER BY seq`)
+		FROM queued_jobs WHERE held=? ORDER BY seq`, held)
 	if err != nil {
 		return nil, err
 	}
@@ -1767,6 +1751,10 @@ type Backup struct {
 	// one as a chain ancestor. Computed by the full-row endpoint, never stored —
 	// the drawer's "baseline of N deltas" chip and the delete guard's warning.
 	ChainDependents int `json:"chain_dependents,omitempty"`
+	// ChainIssue says why ChainDependents cannot be relied on: the recorded
+	// parents of this target's backups do not form a chain. Empty when they do.
+	// Computed for the full-row endpoint, not stored.
+	ChainIssue string `json:"chain_issue,omitempty"`
 }
 
 // BackupSummary is the list-row digest (perf Fix 8). Fields mirror exactly what
@@ -1885,16 +1873,20 @@ type BackupCapture struct {
 	LocationsJSON string
 	CompletedAt   int64
 	DurationMs    int64
+	// Suspect is why the tripwire flagged this capture, "" when it did not. It is
+	// saved with the capture itself, so a flagged backup can never be listed
+	// without the mark that holds its target's retention (FIX-107).
+	Suspect string
 }
 
 // PublishBackupCapture turns a row into a stored backup. The verdict is not a
 // capture's to write: it belongs to whoever reads the archive back.
 func (s *Store) PublishBackupCapture(id string, capture BackupCapture) error {
 	result, err := s.db.Exec(`UPDATE backups SET status=?, size_bytes=?, cipher_sha256=?, storage_key=?,
-		manifest_json=?, locations=?, completed_at=?, duration_ms=?
+		manifest_json=?, locations=?, completed_at=?, duration_ms=?, suspect=?
 		WHERE id=? AND status<>?`,
 		backupStatusSuccess, capture.SizeBytes, capture.CipherSHA256, capture.StorageKey,
-		capture.ManifestJSON, capture.LocationsJSON, capture.CompletedAt, capture.DurationMs,
+		capture.ManifestJSON, capture.LocationsJSON, capture.CompletedAt, capture.DurationMs, capture.Suspect,
 		id, BackupStatusDeleting)
 	return oneBackupSaved(result, err)
 }
@@ -2042,8 +2034,18 @@ func (s *Store) SetBackupPin(id string, pinned bool) error {
 	if pinned {
 		v = 1
 	}
-	_, err := s.db.Exec(`UPDATE backups SET pinned=? WHERE id=?`, v, id)
-	return err
+	res, err := s.db.Exec(`UPDATE backups SET pinned=? WHERE id=?`, v, id)
+	if err != nil {
+		return err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetBackupLabel sets a backup's free-text label (F2). An empty string clears it.
@@ -2067,22 +2069,41 @@ func (s *Store) SetBackupStorageKey(id, key string) error {
 	return err
 }
 
-// SetBackupSuspect stamps the tripwire reason on a backup row (F69) — the delta
-// looked like a mass-change event. The run itself still succeeds.
-func (s *Store) SetBackupSuspect(id, reason string) error {
-	_, err := s.db.Exec(`UPDATE backups SET suspect=? WHERE id=?`, reason, id)
-	return err
+// TargetSuspect is why the newest flagged backup of a (node, target) was flagged,
+// "" when none is. A flagged backup holds its target's retention on its own, so
+// the hold does not rest on a second write having succeeded (FIX-107).
+func (s *Store) TargetSuspect(nodeID, target string) (string, error) {
+	var reason string
+	err := s.db.QueryRow(`SELECT suspect FROM backups WHERE node_id=? AND target_name=? AND suspect<>''
+		ORDER BY created_at DESC LIMIT 1`, nodeID, target).Scan(&reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return reason, err
 }
 
-// ClearBackupSuspects resets the suspect flag on every row of a (node, target)
-// after the operator reviewed the event (F69). Returns how many were cleared.
-func (s *Store) ClearBackupSuspects(nodeID, target string) (int64, error) {
-	res, err := s.db.Exec(`UPDATE backups SET suspect='' WHERE node_id=? AND target_name=? AND suspect<>''`, nodeID, target)
+// ClearTargetHold ends a reviewed tripwire hold: it removes the hold setting and
+// resets the suspect flag on the target's backups as one unit, so a failure
+// leaves the target held exactly as it was rather than half released (FIX-107).
+// Returns how many backups were reset.
+func (s *Store) ClearTargetHold(nodeID, target, holdKey string) (int64, error) {
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM settings WHERE key=?`, holdKey); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE backups SET suspect='' WHERE node_id=? AND target_name=? AND suspect<>''`, nodeID, target)
+	if err != nil {
+		return 0, err
+	}
+	reset, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return reset, tx.Commit()
 }
 
 // BackupInterruptedByRestart marks a backup cut short by DockBack stopping. Such a
@@ -2588,6 +2609,27 @@ func (s *Store) BackupParentMap(nodeID, target string) (map[string]string, error
 	return pm, rows.Err()
 }
 
+// TargetsBackedUpSince is the names of a node's targets that have a successful
+// backup made at or after since. Bounded by time and not by a number of rows, so
+// a busy node's catalog is read as far back as the question reaches.
+func (s *Store) TargetsBackedUpSince(nodeID string, since int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT target_name FROM backups
+		WHERE node_id=? AND status='success' AND target_name<>'' AND created_at>=? ORDER BY target_name`, nodeID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var targets []string
+	for rows.Next() {
+		var target string
+		if err := rows.Scan(&target); err != nil {
+			return nil, err
+		}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
 // ListBackupManifestFields returns a target's successful backups, newest first,
 // with ManifestJSON cut down to the named top-level manifest fields; a field a
 // manifest does not carry comes back as null. Besides that only id, verified,
@@ -2623,31 +2665,6 @@ func (s *Store) ListBackupManifestFields(nodeID, target string, fields []string)
 	for rows.Next() {
 		b := &Backup{NodeID: nodeID, TargetName: target}
 		if err := rows.Scan(&b.ID, &b.Verified, &b.VerificationJSON, &b.CreatedAt, &b.ManifestJSON); err != nil {
-			return nil, err
-		}
-		out = append(out, b)
-	}
-	return out, rows.Err()
-}
-
-// ListBackupScrubInfo projects exactly what scrub-batch selection reads —
-// id, node_id, status, locations, last_verified_at, created_at (perf Fix 7).
-// Every other field is zero; the few selected backups are re-fetched in full
-// before verification runs.
-func (s *Store) ListBackupScrubInfo(limit int) ([]*Backup, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	rows, err := s.db.Query(`SELECT id, node_id, status, locations, last_verified_at, created_at
-		FROM backups ORDER BY created_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []*Backup{}
-	for rows.Next() {
-		b := &Backup{}
-		if err := rows.Scan(&b.ID, &b.NodeID, &b.Status, &b.LocationsJSON, &b.LastVerifiedAt, &b.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -2846,15 +2863,37 @@ type RunLogLine struct {
 	Msg   string `json:"msg"`
 }
 
-// AppendRunLog appends one line to a run's persisted log. The sequence number is
-// assigned atomically as MAX(seq)+1 for this backup id in a single statement, so
-// concurrent appenders (e.g. an interleaved mirror) can't collide on the PK.
+const (
+	// RunLogKeep is how many of a run's newest lines a trim leaves.
+	RunLogKeep = 2000
+	// runLogTrimEvery is how often a log is trimmed, counted in lines of that one
+	// log. The count is the log's own sequence number, so no log can go without
+	// its trim because another one was busier.
+	runLogTrimEvery = 256
+	// RunLogCeiling is the most lines one run's log holds at any moment: what a
+	// trim leaves, plus the lines written before the next one.
+	RunLogCeiling = RunLogKeep + runLogTrimEvery - 1
+)
+
+// AppendRunLog appends one line to a run's persisted log and keeps that log
+// within RunLogCeiling. The sequence number is assigned atomically as MAX(seq)+1
+// for this backup id in a single statement, so concurrent appenders (e.g. an
+// interleaved mirror) can't collide on the PK. Trimming never renumbers: the
+// lines that remain keep their sequence numbers.
 func (s *Store) AppendRunLog(backupID, level, msg string) error {
-	_, err := s.db.Exec(
+	var sequence int64
+	err := s.db.QueryRow(
 		`INSERT INTO run_logs(backup_id, seq, ts, level, msg)
-		 VALUES(?, (SELECT COALESCE(MAX(seq),0)+1 FROM run_logs WHERE backup_id=?), ?, ?, ?)`,
-		backupID, backupID, now(), level, msg)
-	return err
+		 VALUES(?, (SELECT COALESCE(MAX(seq),0)+1 FROM run_logs WHERE backup_id=?), ?, ?, ?)
+		 RETURNING seq`,
+		backupID, backupID, now(), level, msg).Scan(&sequence)
+	if err != nil {
+		return err
+	}
+	if sequence%runLogTrimEvery != 0 {
+		return nil
+	}
+	return s.trimRunLog(backupID, RunLogKeep)
 }
 
 // GetRunLog returns a run's persisted log lines in order (oldest first).
@@ -2875,9 +2914,9 @@ func (s *Store) GetRunLog(backupID string) ([]RunLogLine, error) {
 	return out, rows.Err()
 }
 
-// TrimRunLog keeps only the newest maxLines lines of a run's log (by seq),
+// trimRunLog keeps only the newest maxLines lines of a run's log (by seq),
 // bounding unbounded growth for very chatty runs.
-func (s *Store) TrimRunLog(backupID string, maxLines int) error {
+func (s *Store) trimRunLog(backupID string, maxLines int) error {
 	if maxLines <= 0 {
 		return nil
 	}
@@ -2886,6 +2925,35 @@ func (s *Store) TrimRunLog(backupID string, maxLines int) error {
 			SELECT COALESCE(MAX(seq),0)-? FROM run_logs WHERE backup_id=?)`,
 		backupID, maxLines, backupID)
 	return err
+}
+
+// TrimOversizedRunLogs brings logs that are over RunLogCeiling back to
+// RunLogKeep lines, at most limit logs per call. A log is trimmed as it is
+// written; this is for the ones that grew past the ceiling before that was so
+// and are no longer being written to. It returns how many it trimmed.
+func (s *Store) TrimOversizedRunLogs(limit int) (int, error) {
+	rows, err := s.db.Query(`SELECT backup_id FROM run_logs GROUP BY backup_id HAVING COUNT(*) > ? LIMIT ?`, RunLogCeiling, limit)
+	if err != nil {
+		return 0, err
+	}
+	var oversized []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		oversized = append(oversized, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	for trimmed, id := range oversized {
+		if err := s.trimRunLog(id, RunLogKeep); err != nil {
+			return trimmed, err
+		}
+	}
+	return len(oversized), nil
 }
 
 // ---------------- Audit (PLAN §3.6) ----------------
@@ -3263,6 +3331,57 @@ func (s *Store) GetSchedule(id string) (*Schedule, error) {
 func (s *Store) DeleteSchedule(id string) error {
 	_, err := s.db.Exec(`DELETE FROM schedules WHERE id=?`, id)
 	return err
+}
+
+// legacyScheduleSettledKey records that the single schedule of early versions
+// has been dealt with: imported as a named schedule, or found not to need it.
+// Once set, an empty schedules table means the operator emptied it (FIX-036).
+const legacyScheduleSettledKey = "schedules.legacy_settled"
+
+// LegacyScheduleSettled reports whether the early single schedule has been
+// dealt with, so that a start never imports it a second time.
+func (s *Store) LegacyScheduleSettled() bool {
+	settled, _ := s.GetSetting(legacyScheduleSettledKey, "")
+	return settled != ""
+}
+
+// SettleLegacySchedule records that the early single schedule is dealt with,
+// and, when imported is given, adds it as a named schedule in the same
+// transaction: either both are written or neither, so a start that fails
+// half-way imports again next time and one that succeeded never does. The
+// schedule is added only to an empty table. added says whether it was.
+func (s *Store) SettleLegacySchedule(imported *Schedule, how string) (added bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var existing int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM schedules`).Scan(&existing); err != nil {
+		return false, err
+	}
+	if imported != nil && existing == 0 {
+		if _, err := tx.Exec(`INSERT INTO schedules(id, node_id, target_name, cron, options_json, enabled, last_run, next_run)
+			VALUES(?,'','',?,?,?,?,?)`,
+			imported.ID, imported.Cron, imported.OptionsJSON, enabledColumn(imported.Enabled), imported.LastRun, imported.NextRun); err != nil {
+			return false, err
+		}
+		added = true
+	}
+	if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, legacyScheduleSettledKey, how); err != nil {
+		return false, err
+	}
+	return added, tx.Commit()
+}
+
+// AuditHas reports whether the audit trail holds an entry of that action.
+func (s *Store) AuditHas(action string) (bool, error) {
+	var found int
+	err := s.db.QueryRow(`SELECT 1 FROM audit WHERE action=? LIMIT 1`, action).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // ---------------- Destinations (external backup storage, PLAN §4.9) ----------------
@@ -3643,15 +3762,31 @@ type Standby struct {
 	LastOK       bool   `json:"last_ok"`
 	LastDetail   string `json:"last_detail"`
 	BootMs       int64  `json:"boot_ms"`
+	// Assignment names this pairing of a container with a fallback node. It
+	// changes when the node does and when the standby is removed and set up
+	// again, so a result is recorded only for the pairing that was rehearsed.
+	Assignment int64 `json:"-"`
 }
 
-// SetStandby creates or updates a container's standby config, preserving any
-// previously recorded result (last_run/ok/detail/boot_ms) so re-saving the config
-// doesn't erase the last proof.
+// standbyProofPredatesBinding is what a rehearsal result recorded before FIX-025
+// is replaced with: it cannot be shown to belong to the fallback node now set.
+const standbyProofPredatesBinding = "Recorded before a rehearsal was tied to its fallback node; not counted until it is rehearsed again."
+
+// SetStandby creates or updates a container's standby config. A change of
+// cadence keeps the last result. A change of fallback node does not (FIX-025):
+// the result is proof about the node it ran on, and the new node has not been
+// rehearsed, so the row goes back to "not yet rehearsed" and becomes a new
+// assignment, which a rehearsal still running for the old one cannot write to.
 func (s *Store) SetStandby(nodeID, target, standbyNode string, intervalDays int) error {
-	_, err := s.db.Exec(`INSERT INTO standby(node_id,target,standby_node,interval_days) VALUES(?,?,?,?)
-		ON CONFLICT(node_id,target) DO UPDATE SET standby_node=excluded.standby_node, interval_days=excluded.interval_days`,
-		nodeID, target, standbyNode, intervalDays)
+	_, err := s.db.Exec(`INSERT INTO standby(node_id,target,standby_node,interval_days,assignment) VALUES(?,?,?,?,?)
+		ON CONFLICT(node_id,target) DO UPDATE SET interval_days=excluded.interval_days,
+			last_run=CASE WHEN standby.standby_node=excluded.standby_node THEN standby.last_run ELSE 0 END,
+			last_ok=CASE WHEN standby.standby_node=excluded.standby_node THEN standby.last_ok ELSE 0 END,
+			last_detail=CASE WHEN standby.standby_node=excluded.standby_node THEN standby.last_detail ELSE '' END,
+			boot_ms=CASE WHEN standby.standby_node=excluded.standby_node THEN standby.boot_ms ELSE 0 END,
+			assignment=CASE WHEN standby.standby_node=excluded.standby_node THEN standby.assignment ELSE excluded.assignment END,
+			standby_node=excluded.standby_node`,
+		nodeID, target, standbyNode, intervalDays, time.Now().UnixNano())
 	return err
 }
 
@@ -3665,9 +3800,9 @@ func (s *Store) DeleteStandby(nodeID, target string) error {
 func (s *Store) GetStandby(nodeID, target string) (*Standby, error) {
 	sb := &Standby{NodeID: nodeID, Target: target}
 	var okv int
-	err := s.db.QueryRow(`SELECT standby_node, interval_days, last_run, last_ok, last_detail, boot_ms
+	err := s.db.QueryRow(`SELECT standby_node, interval_days, last_run, last_ok, last_detail, boot_ms, assignment
 		FROM standby WHERE node_id=? AND target=?`, nodeID, target).
-		Scan(&sb.StandbyNode, &sb.IntervalDays, &sb.LastRun, &okv, &sb.LastDetail, &sb.BootMs)
+		Scan(&sb.StandbyNode, &sb.IntervalDays, &sb.LastRun, &okv, &sb.LastDetail, &sb.BootMs, &sb.Assignment)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -3677,7 +3812,7 @@ func (s *Store) GetStandby(nodeID, target string) (*Standby, error) {
 
 // ListStandby returns every configured standby rehearsal (for the loop + runbook).
 func (s *Store) ListStandby() ([]*Standby, error) {
-	rows, err := s.db.Query(`SELECT node_id, target, standby_node, interval_days, last_run, last_ok, last_detail, boot_ms FROM standby`)
+	rows, err := s.db.Query(`SELECT node_id, target, standby_node, interval_days, last_run, last_ok, last_detail, boot_ms, assignment FROM standby`)
 	if err != nil {
 		return nil, err
 	}
@@ -3686,7 +3821,7 @@ func (s *Store) ListStandby() ([]*Standby, error) {
 	for rows.Next() {
 		sb := &Standby{}
 		var okv int
-		if err := rows.Scan(&sb.NodeID, &sb.Target, &sb.StandbyNode, &sb.IntervalDays, &sb.LastRun, &okv, &sb.LastDetail, &sb.BootMs); err != nil {
+		if err := rows.Scan(&sb.NodeID, &sb.Target, &sb.StandbyNode, &sb.IntervalDays, &sb.LastRun, &okv, &sb.LastDetail, &sb.BootMs, &sb.Assignment); err != nil {
 			return nil, err
 		}
 		sb.LastOK = okv == 1
@@ -3696,16 +3831,23 @@ func (s *Store) ListStandby() ([]*Standby, error) {
 }
 
 // RecordStandbyResult stores the outcome of a rehearsal (a point-in-time proof —
-// only the newest matters). A no-op INSERT-side keeps it robust if the config row
-// was deleted mid-run.
-func (s *Store) RecordStandbyResult(nodeID, target string, ok bool, bootMs int64, detail string, ranAt int64) error {
+// only the newest matters) on the assignment that was rehearsed. recorded is
+// false, and nothing is written, when that assignment is no longer the one set:
+// the fallback node was changed, or the standby was removed (and perhaps set up
+// again) while the rehearsal ran. Its result says nothing about what is set now.
+func (s *Store) RecordStandbyResult(rehearsed *Standby, ok bool, bootMs int64, detail string, ranAt int64) (recorded bool, err error) {
 	okv := 0
 	if ok {
 		okv = 1
 	}
-	_, err := s.db.Exec(`UPDATE standby SET last_run=?, last_ok=?, boot_ms=?, last_detail=? WHERE node_id=? AND target=?`,
-		ranAt, okv, bootMs, detail, nodeID, target)
-	return err
+	written, err := s.db.Exec(`UPDATE standby SET last_run=?, last_ok=?, boot_ms=?, last_detail=?
+		WHERE node_id=? AND target=? AND assignment=?`,
+		ranAt, okv, bootMs, detail, rehearsed.NodeID, rehearsed.Target, rehearsed.Assignment)
+	if err != nil {
+		return false, err
+	}
+	rows, err := written.RowsAffected()
+	return rows == 1, err
 }
 
 // GetSetting reads a setting, returning def if absent.

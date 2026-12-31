@@ -3,6 +3,8 @@ package dockercli
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +97,30 @@ func confineLooker(hostConfig *container.HostConfig) *container.HostConfig {
 	confined := confineHelper(hostConfig)
 	confined.CapAdd = nil
 	return confined
+}
+
+// helperCreateTimeout bounds a create that no longer ends with its caller.
+const helperCreateTimeout = 30 * time.Second
+
+// createHelper creates a helper container and leaves none behind when the
+// caller's context ends while the daemon is creating it. A create abandoned in
+// flight returns no ID while the daemon finishes it anyway, so nothing could
+// remove that container; this one runs to its answer and removes what it made.
+func createHelper(ctx context.Context, c *client.Client, config *container.Config, hostConfig *container.HostConfig) (container.CreateResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return container.CreateResponse{}, err
+	}
+	untilAnswered, cancel := context.WithTimeout(context.WithoutCancel(ctx), helperCreateTimeout)
+	defer cancel()
+	created, err := c.ContainerCreate(untilAnswered, config, hostConfig, nil, nil, "")
+	if err != nil {
+		return container.CreateResponse{}, err
+	}
+	if endedMeanwhile := ctx.Err(); endedMeanwhile != nil {
+		_ = removeContainer(c, created.ID)
+		return container.CreateResponse{}, endedMeanwhile
+	}
+	return created, nil
 }
 
 // RemoveOrphanSidecars force-removes the leftover DockBack sidecar containers on
@@ -245,7 +272,7 @@ func ExecStreamEnv(ctx context.Context, c *client.Client, id string, cmd, env []
 	defer att.Close()
 
 	var stderr bytes.Buffer
-	if _, err := stdcopy.StdCopy(w, &stderr, keepAliveReader{r: att.Reader, keepAlive: keepAlive}); err != nil {
+	if err := readAttached(ctx, att.Close, keepAliveReader{r: att.Reader, keepAlive: keepAlive}, w, &stderr); err != nil {
 		return fmt.Errorf("exec read: %w", err)
 	}
 	insp, err := c.ContainerExecInspect(ctx, resp.ID)
@@ -253,7 +280,7 @@ func ExecStreamEnv(ctx context.Context, c *client.Client, id string, cmd, env []
 		return fmt.Errorf("exec inspect: %w", err)
 	}
 	if insp.ExitCode != 0 {
-		return fmt.Errorf("command %q exited %d: %s", commandForError(cmd), insp.ExitCode, strings.TrimSpace(stderr.String()))
+		return &ExitError{Command: commandForError(cmd), Code: insp.ExitCode, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	return nil
 }
@@ -312,6 +339,52 @@ func (t *tailWriter) String() string {
 	return "…(earlier output dropped)…\n" + string(t.buf)
 }
 
+// dockerFrameHeaderLen is the header Docker puts before each piece of an exec's
+// multiplexed output: the stream it belongs to, three zero bytes, and the
+// length of the piece as a big-endian uint32.
+const dockerFrameHeaderLen = 8
+
+// wholeFrames passes an exec's multiplexed output through and turns an end in
+// the middle of a frame into io.ErrUnexpectedEOF. The demultiplexer reads such
+// an end as the ordinary end of the output, so a connection that dropped
+// part-way through looked the same as a command that had finished speaking.
+type wholeFrames struct {
+	r       io.Reader
+	header  [dockerFrameHeaderLen]byte
+	inHead  int // bytes of the current header read so far
+	payload int // bytes of the current frame's payload still to come
+}
+
+func (w *wholeFrames) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	w.follow(p[:n])
+	midFrame := w.inHead > 0 || w.payload > 0
+	if err == io.EOF && midFrame {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// follow tracks where in a frame the stream stands after these bytes.
+func (w *wholeFrames) follow(read []byte) {
+	for len(read) > 0 {
+		if w.payload > 0 {
+			taken := min(w.payload, len(read))
+			w.payload -= taken
+			read = read[taken:]
+			continue
+		}
+		taken := copy(w.header[w.inHead:], read)
+		w.inHead += taken
+		read = read[taken:]
+		if w.inHead < dockerFrameHeaderLen {
+			return
+		}
+		w.payload = int(binary.BigEndian.Uint32(w.header[4:]))
+		w.inHead = 0
+	}
+}
+
 // execStream is the half-closable byte stream an exec attach hands back: stdin
 // goes in through Write, the multiplexed output comes out of Output, and Close
 // is the ONLY thing that unblocks a read — a hijacked connection does not watch
@@ -334,23 +407,36 @@ type execStream struct {
 // restarted. Same shape as the sqlite overlay sidecar further down this file.
 func streamExecIO(ctx context.Context, s execStream, stdin io.Reader, out io.Writer) error {
 	drained := make(chan struct{})
-	go func() { _, _ = stdcopy.StdCopy(out, out, s.Output); close(drained) }()
+	// How the output ended: read by the caller only after drained is closed.
+	var drainErr error
+	go func() { _, drainErr = stdcopy.StdCopy(out, out, &wholeFrames{r: s.Output}); close(drained) }()
 
 	// Closing the connection is what ends the drain; waiting for it afterwards
 	// means the caller can read `out` without racing the goroutine.
+	closeStream := sync.OnceFunc(s.Close)
 	stop := func() {
-		s.Close()
+		closeStream()
 		<-drained
 	}
 
-	if _, err := io.Copy(s.Write, stdin); err != nil {
+	// A command that stops reading its stdin blocks this write, and the select
+	// below is never reached: the cancellation has to close the stream itself.
+	if err := writeAttached(ctx, closeStream, s.Write, stdin); err != nil {
 		stop()
+		if cancelled := ctx.Err(); cancelled != nil {
+			return cancelled
+		}
 		return fmt.Errorf("writing stdin: %w", err)
 	}
 	_ = s.CloseWrite()
 
 	select {
 	case <-drained:
+		// Output that broke off is not output that ended: whatever the command
+		// said after that point was never read, so it cannot be called clean.
+		if drainErr != nil {
+			return fmt.Errorf("reading the command's output: %w", drainErr)
+		}
 		return nil
 	case <-ctx.Done():
 		stop()
@@ -372,6 +458,14 @@ func ExecStdin(ctx context.Context, c *client.Client, id string, cmd []string, r
 // statement and still exit 0 — so the import path must read what the client
 // actually said to know whether every statement applied.
 func ExecStdinCapture(ctx context.Context, c *client.Client, id string, cmd []string, r io.Reader) (string, error) {
+	return ExecStdinObserved(ctx, c, id, cmd, r, io.Discard)
+}
+
+// ExecStdinObserved is ExecStdinCapture that also hands every byte of the
+// command's output to observer, in order, as it arrives (FIX-058). What it
+// returns is only the end of a long output; a caller that has to judge all of
+// it, such as a database import, must do so through observer.
+func ExecStdinObserved(ctx context.Context, c *client.Client, id string, cmd []string, r io.Reader, observer io.Writer) (string, error) {
 	// Either direction counts as progress: a dump being written in and whatever
 	// the client says back are both proof the command is alive.
 	ctx, keepAlive, stop := idleContext(ctx, execIdleTimeout)
@@ -397,7 +491,7 @@ func ExecStdinCapture(ctx context.Context, c *client.Client, id string, cmd []st
 		Write: att.Conn, Output: keepAliveReader{r: att.Reader, keepAlive: keepAlive},
 		CloseWrite: att.CloseWrite, Close: att.Close,
 	}
-	if err := streamExecIO(ctx, stream, keepAliveReader{r: r, keepAlive: keepAlive}, out); err != nil {
+	if err := streamExecIO(ctx, stream, keepAliveReader{r: r, keepAlive: keepAlive}, io.MultiWriter(out, observer)); err != nil {
 		// Whatever the client managed to say usually explains why: returning it
 		// lets the caller classify a broken import instead of only reporting that
 		// the pipe went away.
@@ -433,7 +527,9 @@ func ExecHook(ctx context.Context, c *client.Client, id string, cmd []string, us
 	}
 	defer att.Close()
 	var out bytes.Buffer
-	_, _ = stdcopy.StdCopy(&out, &out, att.Reader)
+	if err := readAttached(ctx, att.Close, att.Reader, &out, &out); err != nil && ctx.Err() != nil {
+		return out.Bytes(), fmt.Errorf("exec read: %w", err)
+	}
 	insp, err := c.ContainerExecInspect(ctx, resp.ID)
 	if err != nil {
 		return out.Bytes(), err
@@ -442,6 +538,19 @@ func ExecHook(ctx context.Context, c *client.Client, id string, cmd []string, us
 		return out.Bytes(), fmt.Errorf("exit %d: %s", insp.ExitCode, strings.TrimSpace(out.String()))
 	}
 	return out.Bytes(), nil
+}
+
+// ExitError is a command that ran in the container and exited non-zero. Every
+// other error from an exec means the command could not be run or followed, and
+// says nothing about what it would have answered.
+type ExitError struct {
+	Command string
+	Code    int
+	Stderr  string
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("command %q exited %d: %s", e.Command, e.Code, e.Stderr)
 }
 
 // ExecCapture runs cmd and returns its stdout buffered in memory.
@@ -635,9 +744,9 @@ func runMountProbe(ctx context.Context, c *client.Client, targetID string, paths
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", mountProbeScript(paths, withSizes)}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig, nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("mount probe sidecar create: %w", err)
 	}
@@ -735,9 +844,9 @@ func DetectSQLiteFiles(ctx context.Context, c *client.Client, targetID string, m
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig, nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite detect sidecar create: %w", err)
 	}
@@ -938,9 +1047,9 @@ func SnapshotSQLite(ctx context.Context, c *client.Client, targetID string, dbPa
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sh", "-c", script.String()}, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig, nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite snapshot sidecar create: %w", err)
 	}
@@ -1073,13 +1182,13 @@ func OverlaySQLiteRestore(ctx context.Context, c *client.Client, targetID string
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{
 			Image: sidecarRef(), Cmd: []string{"sh", "-c", script},
 			OpenStdin: true, StdinOnce: true, AttachStdin: true, AttachStdout: true, AttachStderr: true,
 			Labels: sidecarLabels(),
 		},
-		hostConfig, nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite overlay sidecar create: %w", err)
 	}
@@ -1328,10 +1437,9 @@ func TarVolumesExcluding(ctx context.Context, c *client.Client, targetID string,
 	if err != nil {
 		return nil, err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: args, AttachStdout: true, AttachStderr: true, Labels: sidecarLabels()},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return nil, fmt.Errorf("sidecar create: %w", err)
 	}
@@ -1422,7 +1530,7 @@ func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarS
 	if err != nil {
 		return err
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{
 			Image:     sidecarRef(),
 			Cmd:       []string{"tar", "-xf", "-", "-C", "/"},
@@ -1434,8 +1542,7 @@ func UntarToVolumes(ctx context.Context, c *client.Client, targetID string, tarS
 			AttachStdin: true, AttachStdout: true, AttachStderr: true,
 			Labels: sidecarLabels(),
 		},
-		hostConfig,
-		nil, nil, "")
+		hostConfig)
 	if err != nil {
 		return fmt.Errorf("restore sidecar create: %w", err)
 	}
@@ -1512,15 +1619,58 @@ func ensureImage(ctx context.Context, c *client.Client, ref string) error {
 	return pullImage(ctx, c, ref)
 }
 
-// pullImage pulls a single reference and drains the progress stream.
+// pullImage pulls a single reference and returns nil only once the daemon has
+// the image. A pull answers 200 and reports a refusal inside its progress stream,
+// so the stream is read for an error, a stream that breaks off is a failure, and
+// the image is looked up afterwards instead of being taken on trust.
 func pullImage(ctx context.Context, c *client.Client, ref string) error {
 	rc, err := c.ImagePull(ctx, ref, image.PullOptions{})
 	if err != nil {
 		return fmt.Errorf("pull %s: %w", ref, err)
 	}
 	defer rc.Close()
-	_, _ = io.Copy(io.Discard, rc) // drain to completion
+	if err := pullStreamOutcome(rc); err != nil {
+		return fmt.Errorf("pull %s: %w", ref, err)
+	}
+	if _, _, err := c.ImageInspectWithRaw(ctx, ref); err != nil {
+		return fmt.Errorf("pull %s: the pull reported no error, and the image is still not on this host: %w", ref, err)
+	}
 	return nil
+}
+
+// pullProgress is one message of a pull's progress stream. Only a failure is of
+// interest here; the daemon sends it in either or both of these fields.
+type pullProgress struct {
+	Error       string `json:"error"`
+	ErrorDetail struct {
+		Message string `json:"message"`
+	} `json:"errorDetail"`
+}
+
+func (p pullProgress) failure() string {
+	if p.ErrorDetail.Message != "" {
+		return p.ErrorDetail.Message
+	}
+	return p.Error
+}
+
+// pullStreamOutcome reads a pull's progress stream to its end and returns the
+// failure it reported, or the reason it could not be read to the end.
+func pullStreamOutcome(stream io.Reader) error {
+	messages := json.NewDecoder(stream)
+	for {
+		var progress pullProgress
+		err := messages.Decode(&progress)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("the progress stream broke off: %w", err)
+		}
+		if reported := progress.failure(); reported != "" {
+			return errors.New(reported)
+		}
+	}
 }
 
 // ensureImageAvailable makes sure at least one of the given references resolves

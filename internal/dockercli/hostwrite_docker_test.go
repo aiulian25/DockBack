@@ -254,3 +254,148 @@ func TestARebuiltStackFolderIsOwnedByItsOwnRuleNotByTheFolderAboveIt(t *testing.
 		t.Errorf("the stack beside it was changed: %q", got)
 	}
 }
+
+const ownComposeName = "deploy.yml"
+
+func stackFileHolds(t *testing.T, stackDir, name, want string) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(stackDir, name))
+	if err != nil {
+		t.Fatalf("reading %s: %v", name, err)
+	}
+	if string(got) != want {
+		t.Fatalf("%s holds %q, want %q", name, got, want)
+	}
+}
+
+func displacedCopies(t *testing.T, stackDir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(stackDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copies []string
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), displacedSuffix) {
+			copies = append(copies, entry.Name())
+		}
+	}
+	return copies
+}
+
+// A stack deployed from a compose file with a name of its own (-f deploy.yml)
+// is restored by the same rules as one with a standard name. The second run
+// used to try a fresh write over the file the first run made and fail.
+func TestAStackWithItsOwnComposeNameConvergesOnRerun(t *testing.T) {
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	stackDir := filepath.Join(t.TempDir(), "ownname")
+	owner := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	recorded := []byte("services: {app: {image: alpine}}\n")
+
+	first, err := ReconstructStackDirWithEnv(ctx, c, stackDir, ownComposeName, recorded, nil, owner, ReplaceExisting)
+	if err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if first.Unchanged || filepath.Base(first.Path) != ownComposeName {
+		t.Fatalf("first write: %+v", first)
+	}
+	stackFileHolds(t, stackDir, ownComposeName, string(recorded))
+
+	for attempt := 2; attempt <= 3; attempt++ {
+		again, err := ReconstructStackDirWithEnv(ctx, c, stackDir, ownComposeName, recorded, nil, owner, ReplaceExisting)
+		if err != nil {
+			t.Fatalf("run %d of an identical restore failed: %v", attempt, err)
+		}
+		if !again.Unchanged || again.Displaced != "" {
+			t.Fatalf("run %d must change nothing, got %+v", attempt, again)
+		}
+	}
+	if copies := displacedCopies(t, stackDir); len(copies) != 0 {
+		t.Fatalf("identical reruns left copies behind: %v", copies)
+	}
+}
+
+func TestAChangedFileUnderItsOwnNameFollowsTheWritePolicy(t *testing.T) {
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	owner := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	recorded := "services: {app: {image: alpine}}\n"
+	edited := "services: {app: {image: alpine, restart: always}}\n"
+	stackWithAnEditedFile := func(name string) string {
+		stackDir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(stackDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stackDir, ownComposeName), []byte(edited), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return stackDir
+	}
+
+	replaced := stackWithAnEditedFile("replace")
+	result, err := ReconstructStackDirWithEnv(ctx, c, replaced, ownComposeName, []byte(recorded), nil, owner, ReplaceExisting)
+	if err != nil {
+		t.Fatalf("a full restore over a changed file: %v", err)
+	}
+	stackFileHolds(t, replaced, ownComposeName, recorded)
+	copies := displacedCopies(t, replaced)
+	if result.Displaced == "" || len(copies) != 1 {
+		t.Fatalf("the changed file must be renamed aside once, got %+v and %v", result, copies)
+	}
+	stackFileHolds(t, replaced, copies[0], edited)
+
+	kept := stackWithAnEditedFile("keep")
+	result, err = ReconstructStackDirWithEnv(ctx, c, kept, ownComposeName, []byte(recorded), nil, owner, KeepExisting)
+	if err != nil {
+		t.Fatalf("a files-only restore beside a changed file: %v", err)
+	}
+	stackFileHolds(t, kept, ownComposeName, edited)
+	if !slices.Contains(result.Kept, filepath.Join(kept, ownComposeName)) || len(displacedCopies(t, kept)) != 0 {
+		t.Fatalf("a files-only restore must leave the file and say it kept it, got %+v", result)
+	}
+}
+
+// Two compose files in one folder: the restore still writes the one the stack
+// runs from, and says which one a plain `docker compose` would read instead.
+func TestAFolderWithTwoComposeFilesNamesTheOneComposeReads(t *testing.T) {
+	c := dockerForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	owner := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	recorded := []byte("services: {app: {image: alpine}}\n")
+	cases := []struct {
+		folder, recordedName, otherName string
+	}{
+		{"ownandstandard", ownComposeName, "docker-compose.yml"},
+		{"twostandard", "docker-compose.yml", "compose.yaml"},
+	}
+	for _, tc := range cases {
+		stackDir := filepath.Join(t.TempDir(), tc.folder)
+		if err := os.MkdirAll(stackDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		other := "services: {other: {image: busybox}}\n"
+		if err := os.WriteFile(filepath.Join(stackDir, tc.otherName), []byte(other), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stackDir, tc.recordedName), recorded, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		result, err := ReconstructStackDirWithEnv(ctx, c, stackDir, tc.recordedName, recorded, nil, owner, ReplaceExisting)
+
+		if err != nil {
+			t.Fatalf("%s: %v", tc.folder, err)
+		}
+		if !result.Unchanged || filepath.Base(result.Path) != tc.recordedName {
+			t.Fatalf("%s: the recorded file is identical and must be left, got %+v", tc.folder, result)
+		}
+		if result.PlainComposeReads != filepath.Join(stackDir, tc.otherName) {
+			t.Fatalf("%s: a plain docker compose reads %s; reported %q", tc.folder, tc.otherName, result.PlainComposeReads)
+		}
+		stackFileHolds(t, stackDir, tc.otherName, other)
+	}
+}

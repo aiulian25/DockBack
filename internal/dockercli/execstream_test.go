@@ -238,3 +238,44 @@ func TestTailWriterKeepsTheEndAndSaysWhenItDropped(t *testing.T) {
 		t.Errorf("retained %d bytes, want at most %d", len(w.buf), w.limit)
 	}
 }
+
+// FIX-058: the observer is handed every byte, in order, however little of the
+// output the tail keeps; and an output that ends in the middle of a frame is an
+// error, not the end of the command.
+func TestStreamExecIOObservesEverythingTheTailDrops(t *testing.T) {
+	const early = "ERROR:  relation \"orders\" does not exist\n"
+	body := strings.Repeat("ALTER TABLE\n", maxExecOutputTail/len("ALTER TABLE\n")+100)
+	output := append(dockerFrame(2, early), dockerFrame(1, body)...)
+	tail := &tailWriter{limit: maxExecOutputTail}
+	var observed strings.Builder
+	s := execStream{Write: io.Discard, Output: bytes.NewReader(output), CloseWrite: func() error { return nil }, Close: func() {}}
+
+	if err := streamExecIO(context.Background(), s, strings.NewReader(""), io.MultiWriter(tail, &observed)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(tail.String(), "orders") {
+		t.Fatal("the fixture must be long enough for the tail to drop the early line")
+	}
+	if observed.String() != early+body {
+		t.Errorf("the observer must see every byte in order: got %d bytes, want %d", observed.Len(), len(early)+len(body))
+	}
+}
+
+func TestStreamExecIOReportsOutputThatEndsMidFrame(t *testing.T) {
+	whole := dockerFrame(1, "SET\n")
+	cases := map[string][]byte{
+		"inside a payload": whole[:len(whole)-2],
+		"inside a header":  append(append([]byte{}, whole...), 1, 0, 0),
+	}
+	for name, output := range cases {
+		s := execStream{Write: io.Discard, Output: bytes.NewReader(output), CloseWrite: func() error { return nil }, Close: func() {}}
+		err := streamExecIO(context.Background(), s, strings.NewReader(""), io.Discard)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s: want an unexpected end, got %v", name, err)
+		}
+	}
+	s := execStream{Write: io.Discard, Output: bytes.NewReader(whole), CloseWrite: func() error { return nil }, Close: func() {}}
+	if err := streamExecIO(context.Background(), s, strings.NewReader(""), io.Discard); err != nil {
+		t.Errorf("output that ends between frames is the ordinary end: %v", err)
+	}
+}

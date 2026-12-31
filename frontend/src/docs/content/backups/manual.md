@@ -1,6 +1,6 @@
 # Run a manual backup (every option)
 
-Open a container's **detail page** (Dashboard → node → container, or Servers → node → container). The **Run Manual Backup** panel on the right has every option.
+Open a container's **detail page** (Dashboard → node → container, or Servers → node → container) and press **Back up now**. That opens the container's backup page, whose first tab runs a backup and has every option. The other tabs hold what is remembered for this container: its schedule and retention, its protection, its restore settings and its hooks.
 
 ## Options
 

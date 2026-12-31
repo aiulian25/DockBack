@@ -42,15 +42,3 @@ func TestNodeEventsIncrAndRollover(t *testing.T) {
 		t.Fatalf("other node = %d/%d, want 0/0", total, today)
 	}
 }
-
-func TestNodeEventsDelete(t *testing.T) {
-	st := tStore(t)
-	_ = st.IncrNodeEvents("n1", "2026-06-30")
-	if err := st.DeleteNodeEvents("n1"); err != nil {
-		t.Fatal(err)
-	}
-	total, _, _ := st.GetNodeEvents("n1", "2026-06-30")
-	if total != 0 {
-		t.Fatalf("after delete total=%d, want 0", total)
-	}
-}

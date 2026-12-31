@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"dockback/internal/storage"
@@ -18,6 +19,16 @@ import (
 // Only the ones that actually exist are copied (a sealed-manifest destination
 // has .enc, a readable one has .json + .sig, etc.).
 var migrateSidecarSuffixes = []string{".manifest.json", ".manifest.json.sig", ".manifest.json.enc", ".verification.json"}
+
+// ErrVersionedLayoutMove says a backup was left where it is because one of its
+// copies is recorded with the exact object version that holds its bytes
+// (FIX-081). A move writes a new object, which the store gives a new version,
+// and the catalog would go on naming the old one under the new key: a version
+// that does not exist there. The read of that copy would then fail, or on a
+// bucket that reuses ids fetch something else. Until a move can record the
+// version its own write was given, such a backup is not moved. It is not a
+// failure: the backup is exactly as it was.
+var ErrVersionedLayoutMove = errors.New("a copy of this backup is pinned to an object version, which a move to another key would not carry over, so it stays where it is")
 
 // MigrateBackupLayout moves one backup from b.StorageKey to newKey on every
 // location holding data. A live WORM (object-locked) copy skips the WHOLE
@@ -40,6 +51,23 @@ func (e *Engine) MigrateBackupLayout(ctx context.Context, b *store.Backup, newKe
 		return false, false, lerr
 	}
 	defer release()
+	// The row as the catalog holds it now that the backup is taken, not as the
+	// caller read it: a copy recorded since, or a key already changed, decides
+	// what may be moved.
+	current, gerr := e.Store.GetBackup(b.ID)
+	if gerr != nil {
+		return false, false, gerr
+	}
+	*b = *current
+	if b.StorageKey == "" || newKey == b.StorageKey {
+		return false, false, nil
+	}
+	if e.hasLiveImmutable(b) {
+		return false, true, nil
+	}
+	if e.hasVersionedCopy(b) {
+		return false, false, ErrVersionedLayoutMove
+	}
 
 	type target struct {
 		loc Location
@@ -103,6 +131,17 @@ func (e *Engine) MigrateBackupLayout(ctx context.Context, b *store.Backup, newKe
 		}
 	}
 	return true, false, nil
+}
+
+// hasVersionedCopy says whether any copy that holds data is recorded with the
+// object version its bytes are in.
+func (e *Engine) hasVersionedCopy(b *store.Backup) bool {
+	for _, loc := range e.locations(b) {
+		if !noData(loc.Status) && loc.VersionID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // copyObject streams oldKey → newKey on one backend and verifies the new

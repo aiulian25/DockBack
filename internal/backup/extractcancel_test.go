@@ -32,6 +32,13 @@ func archiveWithEntries(t *testing.T) (*Engine, *store.Backup) {
 // incompressible one is what leaves a reader that stops early with data still to come.
 func archiveWithPayload(t *testing.T, payload []byte) (*Engine, *store.Backup) {
 	t.Helper()
+	return archiveStaging(t, payload, nil)
+}
+
+// archiveStaging builds that backup with further files staged beside the payload,
+// named as a capture stages them in its work folder.
+func archiveStaging(t *testing.T, payload []byte, staged map[string]string) (*Engine, *store.Backup) {
+	t.Helper()
 	be, err := storage.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +68,16 @@ func archiveWithPayload(t *testing.T, payload []byte) (*Engine, *store.Backup) {
 	}
 	if err := os.WriteFile(filepath.Join(work, "config", "inspect.json"), []byte(`{"Name":"/app"}`), 0o600); err != nil {
 		t.Fatal(err)
+	}
+
+	for name, body := range staged {
+		file := filepath.Join(work, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	man := &Manifest{Version: ManifestVersion, BackupID: "b1", TargetName: "app",
@@ -108,16 +125,39 @@ func TestExtractEntryHonoursCancellation(t *testing.T) {
 
 // The whole-archive pass that reads the captured compose files had the same
 // defect and the same fix.
+//
+// TEST-C: this used an archive with no compose file in it and asked for no
+// result from the cancelled read and from the live one, so a read that walked
+// the whole archive either way passed. The archive now carries a compose file,
+// the live read has to return it, and the bytes each read pulled from the
+// destination are counted.
 func TestOriginalComposeReadHonoursCancellation(t *testing.T) {
-	e, b := archiveWithEntries(t)
+	const (
+		composeName = "docker-compose.yml"
+		composeBody = "services:\n  app:\n    image: example-app:1\n"
+	)
+	e, b := archiveStaging(t, bytes.Repeat([]byte("payload-"), 512*1024), map[string]string{
+		filepath.Join("original-compose", composeName): composeBody,
+	})
+	counted := &countingBackend{Backend: e.Storage}
+	e.Storage = counted
 
+	live := e.originalComposeFromArchive(context.Background(), b, "")
+	if string(live[composeName]) != composeBody {
+		t.Fatalf("a live read must return the compose file the archive carries, got %q", live)
+	}
+	readByTheLiveRun := counted.read
+	if readByTheLiveRun == 0 {
+		t.Fatal("fixture: the live read was not counted, so the cancelled one cannot be compared with it")
+	}
+
+	counted.read = 0
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if got := e.originalComposeFromArchive(ctx, b, ""); len(got) != 0 {
-		t.Errorf("a cancelled restore must not keep walking the archive, got %d file(s)", len(got))
+		t.Errorf("a cancelled restore must not return what it should not have read, got %d file(s)", len(got))
 	}
-	// And it still reads normally when the run is live (this backup has none).
-	if got := e.originalComposeFromArchive(context.Background(), b, ""); len(got) != 0 {
-		t.Errorf("this backup carries no original compose files, got %d", len(got))
+	if counted.read >= readByTheLiveRun {
+		t.Errorf("the cancelled read pulled %d bytes, as many as a live one (%d): it walked the archive", counted.read, readByTheLiveRun)
 	}
 }

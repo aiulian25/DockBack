@@ -2,6 +2,10 @@ package backup
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 
 	"dockback/internal/store"
@@ -186,5 +190,138 @@ func TestResolveStackDir(t *testing.T) {
 		if got := ResolveStackDir(c.workingDir, c.svc, c.base, c.fromPath, c.toPath); got != c.w {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.w)
 		}
+	}
+}
+
+// FIX-029. The preview and the restore order a stack by the same dependencies.
+// Where the restore would have to open an archive to learn them, the preview
+// says its order is provisional instead of showing another order as final.
+
+func orderOf(t *testing.T, rows []*store.Backup, project string) []string {
+	t.Helper()
+	plan, _, err := planStackFrom(rows, project, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := make([]string, 0, len(plan))
+	for _, entry := range plan {
+		order = append(order, entry.Service)
+	}
+	return order
+}
+
+// restoreOrderOf is the order the restore reaches for the same rows, as far as
+// it can without an archive.
+func restoreOrderOf(t *testing.T, rows []*store.Backup, project string) []string {
+	t.Helper()
+	byService, err := selectStackServicesFrom(rows, project, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillDependsOnFromManifests(byService)
+	order := []string{}
+	for _, service := range topoOrder(byService) {
+		order = append(order, service.service)
+	}
+	return order
+}
+
+func TestThePreviewUsesTheComposeDependenciesRecordedWithTheBackup(t *testing.T) {
+	declared := map[string][]string{"alpha": {"zulu"}}
+	rows := []*store.Backup{
+		mkPlanBackup("a1", "site", "alpha", "app:1", "", 2000, Manifest{HasOriginalCompose: true, ComposeDependsOn: declared}),
+		mkPlanBackup("z1", "site", "zulu", "app:1", "", 1900, Manifest{HasOriginalCompose: true, ComposeDependsOn: declared}),
+	}
+
+	preview := orderOf(t, rows, "site")
+
+	if strings.Join(preview, ",") != "zulu,alpha" {
+		t.Fatalf("alpha depends on zulu, so zulu is first: %v", preview)
+	}
+	if restore := restoreOrderOf(t, rows, "site"); strings.Join(restore, ",") != strings.Join(preview, ",") {
+		t.Errorf("preview %v and restore %v must agree", preview, restore)
+	}
+	if note := stackOrderNoteFrom(rows, "site", ""); note != "" {
+		t.Errorf("an order both sides reach from the manifests is not provisional: %q", note)
+	}
+}
+
+func TestThePreviewSaysWhenOnlyTheArchiveKnowsTheOrder(t *testing.T) {
+	rows := []*store.Backup{
+		mkPlanBackup("a1", "site", "alpha", "app:1", "", 2000, Manifest{HasOriginalCompose: true}),
+		mkPlanBackup("z1", "site", "zulu", "app:1", "", 1900, Manifest{HasOriginalCompose: true}),
+	}
+
+	if note := stackOrderNoteFrom(rows, "site", ""); note != StackOrderProvisional {
+		t.Fatalf("earlier backups hold the compose file only inside the archive: %q", note)
+	}
+	if preview := orderOf(t, rows, "site"); strings.Join(preview, ",") != "alpha,zulu" {
+		t.Errorf("the provisional order is the one by name: %v", preview)
+	}
+}
+
+func TestAnOrderThatNeedsNoArchiveIsFinal(t *testing.T) {
+	cases := map[string][]*store.Backup{
+		"dependency labels are present": {
+			mkPlanBackup("a1", "site", "alpha", "app:1", "", 2000, Manifest{DependsOn: []string{"zulu"}, HasOriginalCompose: true}),
+			mkPlanBackup("z1", "site", "zulu", "app:1", "", 1900, Manifest{HasOriginalCompose: true}),
+		},
+		"no compose file was captured at all": {
+			mkPlanBackup("a1", "site", "alpha", "app:1", "", 2000, Manifest{}),
+			mkPlanBackup("z1", "site", "zulu", "app:1", "", 1900, Manifest{}),
+		},
+		"a stack of one service": {
+			mkPlanBackup("a1", "site", "alpha", "app:1", "", 2000, Manifest{HasOriginalCompose: true}),
+		},
+	}
+	for name, rows := range cases {
+		if note := stackOrderNoteFrom(rows, "site", ""); note != "" {
+			t.Errorf("%s: the restore opens no archive for its order, so the preview is final: %q", name, note)
+		}
+		if preview, restore := orderOf(t, rows, "site"), restoreOrderOf(t, rows, "site"); strings.Join(preview, ",") != strings.Join(restore, ",") {
+			t.Errorf("%s: preview %v, restore %v", name, preview, restore)
+		}
+	}
+}
+
+func TestADependencyCycleInTheComposeFileStillGivesOneOrder(t *testing.T) {
+	declared := map[string][]string{"alpha": {"zulu"}, "zulu": {"alpha"}}
+	rows := []*store.Backup{
+		mkPlanBackup("a1", "site", "alpha", "app:1", "", 2000, Manifest{ComposeDependsOn: declared}),
+		mkPlanBackup("z1", "site", "zulu", "app:1", "", 1900, Manifest{ComposeDependsOn: declared}),
+	}
+
+	preview, restore := orderOf(t, rows, "site"), restoreOrderOf(t, rows, "site")
+	if len(preview) != 2 || strings.Join(preview, ",") != strings.Join(restore, ",") {
+		t.Errorf("a cycle must not drop a service or split the two orders: preview %v, restore %v", preview, restore)
+	}
+}
+
+func TestCaptureRecordsWhatTheComposeFilesDeclare(t *testing.T) {
+	work := t.TempDir()
+	folder := filepath.Join(work, "config", "original-compose")
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"docker-compose.yml": "services:\n  alpha:\n    image: app\n    depends_on: [zulu]\n  zulu:\n    image: db\n",
+		"override.yml":       "services:\n  alpha:\n    depends_on:\n      cache:\n        condition: service_healthy\n",
+		stackEnvArchiveName:  "SECRET=1\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	declared := composeDependenciesIn(work)
+
+	alpha := declared["alpha"]
+	sort.Strings(alpha)
+	if strings.Join(alpha, ",") != "cache,zulu" || len(declared) != 1 {
+		t.Errorf("declared = %v", declared)
+	}
+	if composeDependenciesIn(t.TempDir()) != nil {
+		t.Error("no captured compose file means nothing is recorded")
 	}
 }

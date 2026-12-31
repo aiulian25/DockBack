@@ -33,9 +33,9 @@ func TestVerifyTOTP_RoundTrip(t *testing.T) {
 	if !VerifyTOTP(secret, code) {
 		t.Fatal("current code should verify")
 	}
-	if VerifyTOTP(secret, "000000") && code != "000000" {
-		t.Fatal("a wrong code should not verify")
-	}
+	// What a wrong code does is checked on a clock that stands still, in
+	// TestACodeIsAcceptedForItsOwnStepAndTheOnesBesideIt: here "000000" could be
+	// the code of the step before or after this one, which are accepted too.
 	if VerifyTOTP(secret, "12345") { // wrong length
 		t.Fatal("malformed code must be rejected")
 	}

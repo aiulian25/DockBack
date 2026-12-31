@@ -87,6 +87,42 @@ func needsConfigReplay(man *Manifest) bool {
 	return composeN > 1 || envN > 1
 }
 
+// rootEnvName is the environment file Compose reads from a project's folder
+// when it is not told of another.
+const rootEnvName = ".env"
+
+// capturedEnvIsRootEnv says whether the one environment file a backup holds in
+// its stack env slot is the project's own root .env (FIX-017). A backup of a
+// project started with a single named file, say env/deploy.env, keeps that file
+// in the same slot, and the restore used to write it to the root .env as well
+// as to its own path: a .env the project never had, which changes what Compose
+// interpolates the next time it is run without that flag. Such a file is put
+// back at its recorded path only.
+//
+// A backup that recorded no environment input predates the record, and its slot
+// was always the root .env. With several inputs each has its own archive member
+// and configReplayOwnsDefaultEnv decides the root slot.
+func capturedEnvIsRootEnv(man *Manifest) bool {
+	if man == nil {
+		return true
+	}
+	var envs []ConfigInput
+	for _, input := range man.ConfigInputs {
+		if input.Kind == "env" {
+			envs = append(envs, input)
+		}
+	}
+	if len(envs) != 1 {
+		return true
+	}
+	only := envs[0]
+	if only.Source == "" && only.Relative == "" {
+		return true
+	}
+	rel, local := configInputRelative(man, only)
+	return local && rel == rootEnvName
+}
+
 // When .env is one of several explicit inputs, the legacy writer must not put
 // its generated merged .env in that slot before the ordered replay reaches it.
 func configReplayOwnsDefaultEnv(man *Manifest) bool {

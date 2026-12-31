@@ -246,18 +246,14 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	// A rollback never touches the gate: it runs INSIDE the restore that holds
 	// it, and privGate is a plain mutex, so taking it again would park this
 	// goroutine forever rather than fail (see Engine.privGate). It inherits the
-	// installed key instead of installing its own.
-	if opts.PrivateKey != "" && !opts.rollback {
+	// installed key instead of installing its own. The same holds for a member
+	// of a stack restore (FIX-016): the stack holds the gate for its whole run,
+	// so the key is there for what the stack reads outside any member too.
+	if opts.PrivateKey != "" && !opts.rollback && !opts.stackMember {
 		// F209: the gate serializes key-bearing restores; the key itself is stored
 		// atomically so THIS goroutine can read it back (archiveKey, Verify) without
 		// re-entering the gate it already holds. See Engine.privGate.
-		e.privGate.Lock()
-		key := opts.PrivateKey
-		e.restorePriv.Store(&key)
-		defer func() {
-			e.restorePriv.Store(nil)
-			e.privGate.Unlock()
-		}()
+		defer e.holdRestoreKey(opts.PrivateKey)()
 	}
 	// Step 23: files-only changes no container and restores no volume, so the
 	// verdicts below, which guard data, do not apply to it.
@@ -398,7 +394,11 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 	// snapshot fails — never destroy data without a rollback point.
 	var snapID string                              // pre-restore safety snapshot id ("" = none taken) — the rollback point for the F4 health gate
 	if opts.Snapshot && !opts.rollback && !clone { // a clone overwrites nothing, so there's nothing to snapshot
-		if _, ierr := cli.ContainerInspect(ctx, opts.TargetID); ierr == nil {
+		present, perr := targetPresent(ctx, cli, opts.TargetID, b.TargetName)
+		if perr != nil {
+			return perr
+		}
+		if present {
 			snapNode := opts.NodeID
 			if n, nerr := e.Store.GetNode(opts.NodeID); nerr == nil && n.Name != "" {
 				snapNode = n.Name
@@ -420,6 +420,9 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 			})
 			if serr != nil {
 				return fmt.Errorf("pre-restore safety snapshot failed; aborting to avoid an unreversible overwrite: %w", serr)
+			}
+			if uerr := e.requireUsableSnapshot(sid); uerr != nil {
+				return uerr
 			}
 			snapID = sid
 			// The only way back from this restore, so it is held like the backup
@@ -606,8 +609,8 @@ func (e *Engine) Restore(ctx context.Context, opts RestoreOptions) error {
 			if err != nil {
 				return fmt.Errorf("planning persistent Redis storage: %w", err)
 			}
-			for _, w := range e.ensureRecordedVolumes(ctx, cli, man, detachedVolume) {
-				e.logf(b.ID, "WARN", "Volume: %s", w)
+			if verr := e.requireRecordedVolumes(ctx, cli, b, man, detachedVolume); verr != nil {
+				return verr
 			}
 			// A bind whose root is a FILE is written to the host now, before the
 			// container exists — it cannot be restored afterwards through its own
@@ -2466,6 +2469,10 @@ func (e *Engine) logStackFolder(logID string, res *dockercli.HostReconstructResu
 		e.logf(logID, "INFO", "Wrote the reconstructed compose file to %s.%s", res.Path, kept)
 		e.logf(logID, "WARN", "This backup holds no original compose file, so that one is rebuilt from the containers' AS-RESTORED configuration — env_file, profiles and comments are not in it. Read it before you rely on it.")
 	}
+	if res.PlainComposeReads != "" {
+		e.logf(logID, "WARN", "This folder holds more than one compose file. The stack runs from %s, but a plain `docker compose` here reads %s instead. Start it with `docker compose -f %s up -d`, or remove the file you do not use.",
+			res.Path, res.PlainComposeReads, path.Base(res.Path))
+	}
 	if layout.PrimaryOriginal && slices.Contains(res.Beside, path.Join(res.Dir, reconstructionComposeName)) {
 		flags := "-f " + reconstructionComposeName
 		if layout.ComparisonEnv != "" {
@@ -2610,9 +2617,14 @@ func (e *Engine) reconstructHostStack(ctx context.Context, cli *client.Client, b
 	}
 
 	composeBytes, generatedEnv, movedSecrets := splitComposeSecrets(composeBytes)
-	originalEnv := e.stackEnvFromArchive(ctx, b, opts.Source, b.ID,
-		opts.RemapFromIP, opts.RemapToIP, opts.RemapFromDomain, opts.RemapToDomain,
-		opts.RemapFromPath, opts.RemapToPath)
+	// A named environment file goes back at its own path, through the input
+	// replay below, and is not the project's .env.
+	var originalEnv []byte
+	if capturedEnvIsRootEnv(man) {
+		originalEnv = e.stackEnvFromArchive(ctx, b, opts.Source, b.ID,
+			opts.RemapFromIP, opts.RemapToIP, opts.RemapFromDomain, opts.RemapToDomain,
+			opts.RemapFromPath, opts.RemapToPath)
+	}
 
 	e.logf(b.ID, "INFO", "Reconstructing on-host stack layout at %s", stackDir)
 	// F230: who the folder belongs to when Docker has just created it.
@@ -2664,10 +2676,12 @@ func (e *Engine) logFolderOwner(logID string, res *dockercli.HostReconstructResu
 }
 
 // hostWritePolicy is how a restore treats the stack folder's files that are
-// already there: a full restore puts back what the stack ran from, a files-only
-// restore changes nothing that exists.
-func hostWritePolicy(filesOnly bool) dockercli.HostWritePolicy {
-	if filesOnly {
+// already there: a restore of the whole stack puts back what the stack ran
+// from, and one that promises to leave existing files alone changes nothing
+// that exists. That promise is made by a files-only restore and by a restore
+// of only part of a project (stackKeepsExistingFiles).
+func hostWritePolicy(keepsExistingFiles bool) dockercli.HostWritePolicy {
+	if keepsExistingFiles {
 		return dockercli.KeepExisting
 	}
 	return dockercli.ReplaceExisting
@@ -2741,8 +2755,19 @@ func (e *Engine) restoreAppExport(ctx context.Context, cli *client.Client, b *st
 		return fmt.Errorf("export archive not found in backup")
 	}
 
-	e.logf(b.ID, "INFO", "Importing via %s: %s", ae.Tool, strings.Join(ae.ImportCmd, " "))
-	iout, ierr := dockercli.ExecHook(ctx, cli, opts.TargetID, ae.ImportCmd, "", "")
+	if err := e.importAppExport(ctx, cli, b.ID, ae, opts.TargetID); err != nil {
+		return err
+	}
+	e.logf(b.ID, "INFO", "App-native restore complete — %s data imported", ae.Tool)
+	return nil
+}
+
+// importAppExport runs the recipe's import and then its check, both as the user
+// the recipe names (CAP-G). They used to run as the container's default user
+// whatever the recipe said, while the export had run as the named one.
+func (e *Engine) importAppExport(ctx context.Context, cli *client.Client, logID string, ae *AppExportRef, targetID string) error {
+	e.logf(logID, "INFO", "Importing via %s%s: %s", ae.Tool, asUserNote(ae.User), strings.Join(ae.ImportCmd, " "))
+	iout, ierr := dockercli.ExecHook(ctx, cli, targetID, ae.ImportCmd, ae.User, "")
 	if ierr != nil {
 		return fmt.Errorf("app import: %w", ierr)
 	}
@@ -2758,7 +2783,7 @@ func (e *Engine) restoreAppExport(ctx context.Context, cli *client.Client, b *st
 	// that currently work. Saying what was seen costs nothing and is the half
 	// that is actually justified.
 	if crash := ClassifyAppImportOutput(string(iout)); len(crash) > 0 {
-		e.logf(b.ID, "WARN", "The %s importer exited successfully, but its output looks like something crashed part-way through: %s. "+
+		e.logf(logID, "WARN", "The %s importer exited successfully, but its output looks like something crashed part-way through: %s. "+
 			"The restore is continuing — check the application's contents before relying on it",
 			ae.Tool, strings.Join(crash, " | "))
 	}
@@ -2770,15 +2795,23 @@ func (e *Engine) restoreAppExport(ctx context.Context, cli *client.Client, b *st
 	// inconsistent data, that turns the importer's word into the application's.
 	// A failure here fails the restore, so the health gate's rollback applies.
 	if len(ae.VerifyCmd) > 0 {
-		e.logf(b.ID, "INFO", "Verifying the imported data with the application's own check: %s", strings.Join(ae.VerifyCmd, " "))
-		if out, verr := dockercli.ExecHook(ctx, cli, opts.TargetID, ae.VerifyCmd, "", ""); verr != nil {
-			e.logf(b.ID, "ERR", "The application rejected its own imported data: %v — %s", verr, short(strings.TrimSpace(string(out))))
+		e.logf(logID, "INFO", "Verifying the imported data with the application's own check: %s", strings.Join(ae.VerifyCmd, " "))
+		if out, verr := dockercli.ExecHook(ctx, cli, targetID, ae.VerifyCmd, ae.User, ""); verr != nil {
+			e.logf(logID, "ERR", "The application rejected its own imported data: %v — %s", verr, short(strings.TrimSpace(string(out))))
 			return fmt.Errorf("post-import verification failed: %w", verr)
 		}
-		e.logf(b.ID, "INFO", "The application confirmed the imported data is consistent")
+		e.logf(logID, "INFO", "The application confirmed the imported data is consistent")
 	}
-	e.logf(b.ID, "INFO", "App-native restore complete — %s data imported", ae.Tool)
 	return nil
+}
+
+// asUserNote words the user an import runs as for the run log, and says
+// nothing when the recipe names none.
+func asUserNote(user string) string {
+	if user == "" {
+		return ""
+	}
+	return " as " + user
 }
 
 // laysVolumeGenerations says whether a restore goes through restoreFiles with
@@ -2973,6 +3006,14 @@ func (e *Engine) restoreFiles(ctx context.Context, cli *client.Client, b *store.
 	}
 	insp, ierr := cli.ContainerInspect(ctx, opts.TargetID)
 	wasRunning := ierr == nil && insp.State != nil && insp.State.Running
+	// FIX-076: data is only written under a container known to be stopped. An
+	// inspect that failed, or answered without a state, used to read as "not
+	// running", which skipped the stop and extracted under a live application.
+	if opts.Volumes {
+		if _, serr := knownWriterState(insp, ierr, b.TargetName); serr != nil {
+			return serr
+		}
+	}
 	// What the backup holds where this container mounts something no helper is
 	// given is not restored, and no check below looks for it (withheldmounts.go).
 	left, man := e.leavingOut(b, man, insp.Mounts)
@@ -3390,14 +3431,27 @@ func criticalTableVerdict(critical []CriticalTable, c dockercli.SQLiteRestoreChe
 	return failures, warnings
 }
 
+// requireRecordedVolumes is ensureRecordedVolumes for a restore that is about to
+// create a container or write a volume: a volume that could not be made or
+// matched stops it here, before anything is changed (FIX-061). It used to be a
+// warning, and the restore went on to mount the volume it had just refused:
+// Docker created a missing one as plain local disk, and a mismatched one had the
+// backup's data extracted into the wrong storage.
+func (e *Engine) requireRecordedVolumes(ctx context.Context, cli *client.Client, b *store.Backup, man *Manifest, detachedVolume string) error {
+	refusals := e.ensureRecordedVolumes(ctx, cli, man, detachedVolume)
+	if len(refusals) == 0 {
+		return nil
+	}
+	for _, refusal := range refusals {
+		e.logf(b.ID, "ERROR", "Volume: %s", refusal)
+	}
+	return fmt.Errorf("%s was not restored, and nothing was changed, because %d of its volumes cannot be used as recorded: %s",
+		b.TargetName, len(refusals), strings.Join(refusals, "; "))
+}
+
 // ensureRecordedVolumes creates each named volume with the driver options
-// recorded at backup time, returning a warning for any that could not be made
-// faithfully.
-//
-// It never fails the restore: a container that comes back with one volume on the
-// wrong backing store is recoverable once the operator is TOLD, whereas a
-// restore that refuses outright leaves them with nothing. The warnings are
-// deliberately loud for exactly that reason.
+// recorded at backup time, returning the reason for any that could not be made
+// faithfully or does not match.
 //
 // A clone is never given these — an isolated clone gets fresh anonymous volumes
 // and must not touch the original's storage.
@@ -3519,16 +3573,16 @@ func (e *Engine) restoreVolumeOnly(ctx context.Context, b *store.Backup, opts Re
 	// one without the com.docker.compose.* labels that project expects. Creating
 	// it here first makes that create a no-op.
 	//
-	// Warnings only: a refusal here (a redacted credential, a mismatched existing
-	// volume) is already reported by EnsureVolume's own error, and a volume
-	// restore that cannot honour the recorded backing store should say so rather
-	// than silently write somewhere else.
+	// A refusal here (a redacted credential, a mismatched existing volume, a node
+	// that would not say whether the volume exists) stops the restore: the write
+	// below would otherwise create a plain volume of that name, or extract into
+	// the storage that was just refused.
 	man := &Manifest{}
 	if b.ManifestJSON != "" {
 		_ = json.Unmarshal([]byte(b.ManifestJSON), man)
 	}
-	for _, w := range e.ensureRecordedVolumes(ctx, cli, man, "") {
-		e.logf(b.ID, "WARN", "%s", w)
+	if verr := e.requireRecordedVolumes(ctx, cli, b, man, ""); verr != nil {
+		return verr
 	}
 
 	found := false
@@ -3619,6 +3673,9 @@ func (e *Engine) snapshotVolumeBeforeOverwrite(ctx context.Context, cli *client.
 	sid, serr := e.Run(ctx, snapNode, preRestoreVolumeSnapshotOptions(opts.NodeID, vol))
 	if serr != nil {
 		return fmt.Errorf("pre-restore safety snapshot failed; aborting to avoid an unreversible overwrite: %w", serr)
+	}
+	if uerr := e.requireUsableSnapshot(sid); uerr != nil {
+		return uerr
 	}
 	// Named so the operator can find it: this path has no health gate and no
 	// automatic rollback, so restoring this snapshot by hand IS the undo.
@@ -4235,6 +4292,9 @@ func (e *Engine) ExtractOne(ctx context.Context, b *store.Backup, source, name s
 	// the first copy found (browse only offers files present as of this generation,
 	// so a hit always exists unless the chain is broken).
 	if man.Incremental && man.Parent != "" {
+		if held, herr := e.generationHoldsFile(ctx, b, man, source, want); herr != nil || !held {
+			return errors.Join(herr, entryNotHeld(held))
+		}
 		chain, cerr := e.resolveRestoreChain(b, man)
 		if cerr != nil {
 			return cerr
@@ -4269,6 +4329,38 @@ func (e *Engine) ExtractOne(ctx context.Context, b *store.Backup, source, name s
 		return ErrEntryNotFound
 	}
 	return nil
+}
+
+// generationHoldsFile says whether an incremental generation holds a regular file
+// at want, by its own file index (FIX-018). The index is the generation's whole
+// tree, so a file deleted in it, or replaced by a folder or a link, is not in it
+// even though older generations still store its bytes. The chain walk below a
+// read only looks for where the newest copy is stored, and without this check
+// it handed back a deleted file's old contents.
+//
+// A generation with no index has nothing to consult and is left to the walk.
+func (e *Engine) generationHoldsFile(ctx context.Context, b *store.Backup, man *Manifest, source, want string) (bool, error) {
+	if man.VolIndex == "" {
+		return true, nil
+	}
+	idx, err := e.loadVolIndex(ctx, b, source)
+	if err != nil {
+		return false, fmt.Errorf("read file index: %w", err)
+	}
+	for _, file := range idx.Entries {
+		if cleanEntryName(file.Path) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// entryNotHeld is ErrEntryNotFound for a file the generation does not hold.
+func entryNotHeld(held bool) error {
+	if held {
+		return nil
+	}
+	return ErrEntryNotFound
 }
 
 // extractFromMember streams the single volume file `want` out of a specific nested
@@ -4358,6 +4450,60 @@ func (e *Engine) extractEntry(ctx context.Context, b *store.Backup, source, name
 	return out, nil
 }
 
+// storedInspectMember is the container's inspect document, a member of the
+// archive itself. It is not a file of the captured volumes: those are inside
+// the nested volumes.tar, which is what ExtractOne reads.
+const storedInspectMember = "config/inspect.json"
+
+// maxStoredInspectBytes bounds what is read for one inspect document. A real
+// one is a few tens of kilobytes; this is far above that and far below a
+// payload read into memory by mistake.
+const maxStoredInspectBytes = 16 << 20
+
+// ErrNoStoredInspect means a backup holds no inspect document: it was made
+// without one, which is true of early backups and of a volume-only backup.
+var ErrNoStoredInspect = errors.New("this backup holds no stored container configuration")
+
+// StoredInspect returns the container configuration a backup was taken with
+// (FIX-030). The configuration checks used to ask for it with ExtractOne, which
+// looks only inside the captured volumes: they got "file not found" for every
+// backup, and a volume that happened to hold a file of that name would have
+// been read in its place.
+//
+// The archive is held for the read like any other reader's. ErrNoStoredInspect
+// says the backup has none; any other error says it could not be read, and the
+// caller must not take either for "nothing changed".
+func (e *Engine) StoredInspect(ctx context.Context, b *store.Backup, source string) ([]byte, error) {
+	release, err := e.leases.read(readerFileRead, b.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	var stored []byte
+	found := false
+	err = e.streamArchive(ctx, b, source, func(tr *tar.Reader, hdr *tar.Header) (bool, error) {
+		if strings.TrimPrefix(hdr.Name, "./") != storedInspectMember {
+			return true, nil
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, maxStoredInspectBytes+1))
+		if err != nil {
+			return false, err
+		}
+		if len(data) > maxStoredInspectBytes {
+			return false, fmt.Errorf("the stored container configuration is larger than %d bytes", maxStoredInspectBytes)
+		}
+		stored, found = data, true
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrNoStoredInspect
+	}
+	return stored, nil
+}
+
 // originalComposeArchivePrefix is where captureOriginalCompose's files live
 // inside the archive (layoutPath maps work/original-compose/* to it).
 const originalComposeArchivePrefix = "config/original-compose/"
@@ -4381,7 +4527,12 @@ func (e *Engine) putBackFileBinds(ctx context.Context, cli *client.Client, b *st
 		return false, nil
 	}
 	stopped := false
-	if info, ierr := cli.ContainerInspect(ctx, opts.TargetID); ierr == nil && info.State != nil && info.State.Running {
+	info, ierr := cli.ContainerInspect(ctx, opts.TargetID)
+	running, serr := knownWriterState(info, ierr, b.TargetName)
+	if serr != nil {
+		return false, serr
+	}
+	if running {
 		e.logf(b.ID, "INFO", "Stopping %s before writing its file binds", b.TargetName)
 		if serr := stopBeforeOverwrite(ctx, cli, opts.TargetID, b.TargetName); serr != nil {
 			return false, serr
@@ -4461,7 +4612,7 @@ func bindFileTarget(mounts []dockercli.BindMount, destination string) (string, b
 func fileBinds(man *Manifest) []VolumeRef {
 	var out []VolumeRef
 	for _, v := range man.Volumes {
-		if v.Kind == dockercli.MountKindFile && v.Archive != "" && v.Source != "" {
+		if hasItsOwnMember(v) && v.Source != "" {
 			out = append(out, v)
 		}
 	}
@@ -4771,8 +4922,12 @@ func (e *Engine) importDatabase(ctx context.Context, cli *client.Client, logID, 
 	// Tally what the dump DECLARES as it streams past (no extra pass), so the
 	// import can be checked against it afterwards.
 	scan := newDumpScannerFor(engine, r)
-	out, execErr := dockercli.ExecStdinCapture(ctx, cli, targetID, cmd, scan)
-	outcome := ClassifyImportOutput(engine, out)
+	// Classified as it streams, not from what is left of it afterwards: the exec
+	// keeps only the end of a long output, and a failure near the start of one
+	// used to be gone by the time it was read (FIX-058).
+	classifier := NewImportClassifier(engine)
+	_, execErr := dockercli.ExecStdinObserved(ctx, cli, targetID, cmd, scan, classifier)
+	outcome := classifier.Outcome()
 	if execErr != nil {
 		// Non-zero exit: report it, enriched with the classified detail when the
 		// client managed to say something useful before dying.
@@ -4782,8 +4937,8 @@ func (e *Engine) importDatabase(ctx context.Context, cli *client.Client, logID, 
 		return execErr
 	}
 	if !outcome.OK() {
-		e.logf(logID, "ERR", "Database import reported %d failing statement(s) despite a clean exit — the restored database is INCOMPLETE: %s", len(outcome.Fatal), outcome.Summary())
-		return fmt.Errorf("the %s dump did not fully apply (%d failing statement(s)): %s", engine, len(outcome.Fatal), outcome.Summary())
+		e.logf(logID, "ERR", "Database import reported %d failing statement(s) despite a clean exit — the restored database is INCOMPLETE: %s", outcome.Failed, outcome.Summary())
+		return fmt.Errorf("the %s dump did not fully apply (%d failing statement(s)): %s", engine, outcome.Failed, outcome.Summary())
 	}
 	if outcome.Benign > 0 {
 		e.logf(logID, "INFO", "Database import applied cleanly (%d harmless \"already exists\" notice(s) from the roles/globals preamble)", outcome.Benign)
@@ -4822,8 +4977,11 @@ func expectedFor(recorded *DBDump, streamed DumpExpect) DumpExpect {
 		Rows:        recorded.DumpRows,
 		Collections: recorded.DumpCollections,
 		Keys:        recorded.DumpKeys,
-		// F150: how many of those keys could expire on their own.
-		VolatileKeys: recorded.DumpVolatileKeys,
+		// F150: how many of those keys could expire on their own, and whether
+		// that number is a fact about the snapshot.
+		VolatileKeys:  recorded.DumpVolatileKeys,
+		VolatileKnown: recorded.volatileSplitKnown(),
+		KeysUnsteady:  recorded.DumpKeysUnsteady,
 		// A backup that recorded constraints but no completion marker cannot exist
 		// after F87 (capture refuses to store one), so a recorded dump is complete
 		// by construction. Carry the streamed observation anyway: if THIS read was

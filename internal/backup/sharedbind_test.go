@@ -98,7 +98,7 @@ func TestCoveredSources(t *testing.T) {
 	// mirroring the engine's real two-phase write.
 	mk := func(s *store.Store, id, target, status string, age time.Duration, manifest string) {
 		b := &store.Backup{
-			ID: id, NodeID: "n1", TargetName: target, Status: status,
+			ID: id, NodeID: "n1", TargetName: target, Status: status, Verified: verifiedOK,
 			ManifestJSON: manifest, CreatedAt: time.Now().Add(-age).Unix(),
 		}
 		if err := s.CreateBackup(b); err != nil {

@@ -104,9 +104,9 @@ func ReadHostFile(ctx context.Context, c *client.Client, hostPath string, maxByt
 // takes the file capabilities every helper has and a looking helper has not.
 func fileReaderCreator(c *client.Client) helperCreator {
 	return func(ctx context.Context, mounts []mount.Mount) (string, error) {
-		created, err := c.ContainerCreate(ctx,
+		created, err := createHelper(ctx, c,
 			&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", hostReadLifetime}, Labels: sidecarLabels()},
-			confineHelper(&container.HostConfig{Mounts: mounts}), nil, nil, "")
+			confineHelper(&container.HostConfig{Mounts: mounts}))
 		return created.ID, err
 	}
 }

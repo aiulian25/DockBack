@@ -662,46 +662,65 @@ func keepShortest(m map[string]time.Duration, key string, d time.Duration) {
 // if none exists, a new enabled daily "Protected containers" schedule). Returns
 // whether the container is now covered, whether a target was added, and whether a
 // schedule covering it is enabled.
-func (s *Server) scheduleProtect(nodeID, name string) (covered, added, enabled bool, scheduleID string) {
+//
+// "Covered" is the scheduler's own answer (scheduleCovers), asked about this
+// container (FIX-023). It used to be decided here by a rule of its own, under
+// which any target without a container name counted as the whole node: a
+// schedule for an unrelated compose project made every container on that node
+// look protected, and Protect answered "scheduled" for one that no run would
+// ever take. A schedule that is switched on is reported in preference to one
+// that is off. A change that could not be saved is an error: the container is
+// not covered, and saying it was is how it went without a backup.
+func (s *Server) scheduleProtect(nodeID string, c *dockercli.Container) (covered, added, enabled bool, scheduleID string, err error) {
 	rows, err := s.store.ListSchedules()
 	if err != nil {
-		return false, false, false, ""
+		return false, false, false, "", fmt.Errorf("reading the schedules: %w", err)
 	}
-	// Already covered by any schedule (whole-node or this name)?
+	ignored := s.ignoredOn(nodeID)
+	var coveringButOff *store.Schedule
 	for _, row := range rows {
-		sc := scheduleFromRow(row)
-		for _, t := range sc.Targets {
-			if t.NodeID != nodeID {
-				continue
-			}
-			if (t.ContainerName == "" && t.ContainerID == "") || t.ContainerName == name {
-				return true, false, row.Enabled, row.ID
-			}
+		if scheduleCovers(scheduleFromRow(row), nodeID, c, ignored) == "" {
+			continue
 		}
+		if row.Enabled {
+			return true, false, true, row.ID, nil
+		}
+		if coveringButOff == nil {
+			coveringButOff = row
+		}
+	}
+	if coveringButOff != nil {
+		return true, false, false, coveringButOff.ID, nil
 	}
 	// Not covered — append to an enabled schedule (else the first existing one).
 	target := firstEnabledSchedule(rows)
 	if target != nil {
 		sc := scheduleFromRow(target)
-		sc.Targets = append(sc.Targets, ScheduleTarget{NodeID: nodeID, ContainerName: name})
-		if newRow, e := sc.toRow(); e == nil {
-			newRow.LastRun = target.LastRun // keep its baseline
-			if s.store.UpsertSchedule(newRow) == nil {
-				return true, true, sc.Enabled, target.ID
-			}
+		sc.Targets = append(sc.Targets, ScheduleTarget{NodeID: nodeID, ContainerName: c.Name})
+		newRow, rowErr := sc.toRow()
+		if rowErr != nil {
+			return false, false, false, "", fmt.Errorf("adding %s to schedule %q: %w", c.Name, sc.Name, rowErr)
 		}
-		return true, false, target.Enabled, target.ID
+		newRow.LastRun = target.LastRun // keep its baseline
+		if saveErr := s.store.UpsertSchedule(newRow); saveErr != nil {
+			return false, false, false, "", fmt.Errorf("adding %s to schedule %q: %w", c.Name, sc.Name, saveErr)
+		}
+		return true, true, sc.Enabled, target.ID, nil
 	}
 	// No schedules at all — create one so protection actually automates.
 	sc := Schedule{
 		ID: randToken()[:12], Name: "Protected containers", Enabled: true,
 		Kind: "daily", Time: "03:00", Monthday: 1,
-		Targets: []ScheduleTarget{{NodeID: nodeID, ContainerName: name}},
+		Targets: []ScheduleTarget{{NodeID: nodeID, ContainerName: c.Name}},
 	}
-	if newRow, e := sc.toRow(); e == nil && s.store.UpsertSchedule(newRow) == nil {
-		return true, true, true, sc.ID
+	newRow, rowErr := sc.toRow()
+	if rowErr != nil {
+		return false, false, false, "", fmt.Errorf("creating a schedule for %s: %w", c.Name, rowErr)
 	}
-	return false, false, false, ""
+	if saveErr := s.store.UpsertSchedule(newRow); saveErr != nil {
+		return false, false, false, "", fmt.Errorf("creating a schedule for %s: %w", c.Name, saveErr)
+	}
+	return true, true, true, sc.ID, nil
 }
 
 // scheduleProtectStack ensures a whole compose PROJECT is a schedule target
@@ -795,7 +814,8 @@ func (s *Server) scheduleProtectStack(nodeID, project string, consistent bool, m
 				return true, true, sc.Enabled, target.ID, replaced
 			}
 		}
-		return true, false, target.Enabled, target.ID, replaced
+		// The target was not saved, so no schedule holds this stack (FIX-023).
+		return false, false, false, "", replaced
 	}
 	// No schedules at all — create one, so protection actually automates.
 	sc := Schedule{
@@ -824,34 +844,89 @@ func firstEnabledSchedule(rows []*store.Schedule) *store.Schedule {
 	return nil
 }
 
+// How the early single schedule was dealt with, as recorded beside the fact.
+const (
+	legacyScheduleImported       = "imported"
+	legacyScheduleAlreadyNamed   = "named schedules already present"
+	legacyScheduleDeletedByOwner = "not imported: the schedules were deleted by the operator"
+	scheduleDeleteAction         = "schedule.delete"
+	legacyScheduleName           = "Default"
+)
+
 // migrateSchedules seeds the schedules table from the legacy single global
 // schedule on first upgrade, so an existing install keeps automating backups
 // (now shown as a "Default" schedule). The legacy settings key is left readable
-// so a rollback still works. No-op once any schedule row exists.
+// so a rollback still works.
+//
+// It used to run whenever the table was empty, and an empty table is also what
+// deleting the last schedule leaves: the next start imported the old schedule
+// again and backups resumed that the operator had removed (FIX-036). The import
+// is now recorded with the schedule it adds, in one transaction, and never
+// repeated. An install that already has named schedules is recorded as dealt
+// with. One that reaches this version with no record, no named schedule and a
+// meaningful old schedule is either on its first upgrade or had its last
+// schedule deleted under a version that kept no record; the audit trail tells
+// them apart, because deleting a named schedule is audited and the old version
+// had no such action. Where it was deleted, nothing is imported, and the log
+// says so.
 func (s *Server) migrateSchedules() {
+	if s.store.LegacyScheduleSettled() {
+		return
+	}
 	rows, err := s.store.ListSchedules()
-	if err != nil || len(rows) > 0 {
-		return
-	}
-	sj, _ := s.store.GetSetting("schedule", "")
-	if sj == "" {
-		return
-	}
-	var sc Schedule
-	if json.Unmarshal([]byte(sj), &sc) != nil || len(sc.Targets) == 0 {
-		return // nothing meaningful to migrate
-	}
-	sc.ID = randToken()[:12]
-	sc.Name = "Default"
-	row, err := sc.toRow()
 	if err != nil {
 		return
 	}
-	// Carry over the legacy baseline so the migrated schedule doesn't fire a
-	// spurious catch-up on the first tick after upgrade.
-	lr, _ := s.store.GetSetting("schedule.last_run", "0")
-	row.LastRun, _ = strconv.ParseInt(lr, 10, 64)
-	if err := s.store.UpsertSchedule(row); err == nil {
-		log.Printf("startup: migrated legacy schedule to named schedule %q", sc.Name)
+	if len(rows) > 0 {
+		s.settleLegacySchedule(nil, legacyScheduleAlreadyNamed)
+		return
 	}
+	legacy, meaningful := s.legacyScheduleRow()
+	if !meaningful {
+		// Nothing to import now. Left unrecorded: a rollback to an early version
+		// can still set a schedule there, to be imported on the way back.
+		return
+	}
+	if deleted, err := s.store.AuditHas(scheduleDeleteAction); err != nil || deleted {
+		if err == nil {
+			log.Printf("startup: the earlier single schedule was NOT imported — named schedules were deleted here before, so an empty list is taken as intended. Create a schedule in Settings if backups should run automatically.")
+			s.settleLegacySchedule(nil, legacyScheduleDeletedByOwner)
+		}
+		return
+	}
+	if s.settleLegacySchedule(legacy, legacyScheduleImported) {
+		log.Printf("startup: migrated legacy schedule to named schedule %q", legacyScheduleName)
+	}
+}
+
+// legacyScheduleRow is the early single schedule as a named one, carrying its
+// baseline so that it does not fire a catch-up on the first tick after the
+// upgrade. meaningful is false when there is none, or it names no target.
+func (s *Server) legacyScheduleRow() (row *store.Schedule, meaningful bool) {
+	saved, _ := s.store.GetSetting("schedule", "")
+	if saved == "" {
+		return nil, false
+	}
+	var legacy Schedule
+	if json.Unmarshal([]byte(saved), &legacy) != nil || len(legacy.Targets) == 0 {
+		return nil, false
+	}
+	legacy.ID = randToken()[:12]
+	legacy.Name = legacyScheduleName
+	row, err := legacy.toRow()
+	if err != nil {
+		return nil, false
+	}
+	lastRun, _ := s.store.GetSetting("schedule.last_run", "0")
+	row.LastRun, _ = strconv.ParseInt(lastRun, 10, 64)
+	return row, true
+}
+
+func (s *Server) settleLegacySchedule(imported *store.Schedule, how string) (added bool) {
+	added, err := s.store.SettleLegacySchedule(imported, how)
+	if err != nil {
+		log.Printf("startup: the earlier single schedule could not be dealt with (%v) — tried again at the next start", err)
+		return false
+	}
+	return added
 }

@@ -84,7 +84,7 @@ So DockBack mounts the host tree **read-only** at `/hostfs` and runs `df` agains
 
 Each disk tile then shows **how much room is left**, the used/total split, and the free space per mount point. A disk with nothing mounted says so, which is a real answer for a spare or unformatted drive rather than a gap.
 
-Filesystems that do not belong to a listed disk — LVM volumes, software RAID, network mounts — are still reported in the machine's full filesystem list; they simply are not attributed to a physical drive.
+Filesystems on a block device that does not belong to a listed disk — LVM volumes, software RAID — are still reported in the machine's full filesystem list; they simply are not attributed to a physical drive. **Network mounts are not listed at all** (NFS, SMB/CIFS, SSHFS): only filesystems whose device is under `/dev` are read, so a share mounted on the host does not appear on this page and its free space is not shown here.
 
 **On the extra mount:** this does not widen what an attacker who compromised DockBack could do. DockBack already holds Docker API permission to create containers, so any host path could already be mounted by anything controlling it. What changes is what DockBack's own probe touches, so the mount is read-only, short-lived, unprivileged, and used for `statfs` alone. A host that refuses the mount still gets every other section of the page.
 
@@ -108,7 +108,7 @@ Because each reading starts a container on the host, the page is served **from c
 
 - Opening the page shows the **last recorded reading immediately**. If it is more than 15 seconds old, a refresh starts behind the scenes and the next poll picks it up.
 - The reading is **saved to disk**, so restarting DockBack doesn't send every node back to a slow first load.
-- The only time a request waits is the **very first** probe of a node that has never been read — and that wait is capped, after which it falls back to a background attempt.
+- **No request waits for a probe**, the very first one included. For a node that has never been read the page is answered at once as *scanning*, the probe runs in the background (it is given up after a fixed time budget), and the page polls until the reading arrives. See *The first scan* below.
 - The header says what you're looking at: *Live*, *As of 2 min ago*, or *Refreshing…*.
 - It refreshes only **while the page is visible** — switching tabs stops it.
 - Concurrent requests for one node are **collapsed into a single probe**, so three tabs cost one.

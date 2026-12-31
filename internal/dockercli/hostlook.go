@@ -138,7 +138,7 @@ func lookerConfig(image string) *container.Config {
 // lookerCreator creates helpers that only look at what they are given.
 func lookerCreator(c *client.Client) helperCreator {
 	return func(ctx context.Context, mounts []mount.Mount) (string, error) {
-		created, err := c.ContainerCreate(ctx, lookerConfig(sidecarRef()), confineLooker(&container.HostConfig{Mounts: mounts}), nil, nil, "")
+		created, err := createHelper(ctx, c, lookerConfig(sidecarRef()), confineLooker(&container.HostConfig{Mounts: mounts}))
 		return created.ID, err
 	}
 }

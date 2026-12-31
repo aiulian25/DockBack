@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"dockback/internal/appbackup"
 	"dockback/internal/notify"
+	"dockback/internal/store"
 	"dockback/internal/version"
 )
 
@@ -76,6 +78,13 @@ func (s *Server) appBackupDrillIntervalDays() int {
 // appBackupDrillTick runs the periodic app-backup integrity drill (F58) when it's
 // overdue. Invoked from the app-backup scheduler ticker, so it needs no new loop.
 func (s *Server) appBackupDrillTick() {
+	// Owned work for the same reason as appBackupTick: it records its result in
+	// the catalog, which shutdown is about to close.
+	end, admitted := s.admitWork()
+	if !admitted {
+		return
+	}
+	defer end()
 	days := s.appBackupDrillIntervalDays()
 	if days <= 0 {
 		return // drills disabled
@@ -103,6 +112,11 @@ func (s *Server) runAppBackupDrill() (ok bool, detail string) {
 	}
 	newest := list[0].File // List is newest-first
 	verr := appbackup.VerifyFile(s.appBackupDir(), newest, s.cfg.EncryptionKey, s.cfg.TmpDir)
+	// FIX-019: a database that restores is not yet an application that works.
+	// The credentials saved in it have to open with the key in use as well.
+	if verr == nil {
+		verr = settingsOpenWith(s.appBackupDir(), newest, s.cfg.TmpDir, s.cfg.EncryptionKey)
+	}
 	now := time.Now().Unix()
 	_ = s.store.SetSetting("appbackup.last_drill_at", strconv.FormatInt(now, 10))
 	if verr != nil {
@@ -295,8 +309,7 @@ func (s *Server) handleAppBackupRestoreLocal(w http.ResponseWriter, r *http.Requ
 	}
 	m, err := appbackup.RestoreFile(s.appBackupDir(), req.File, s.cfg.EncryptionKey, s.cfg.DataDir, s.cfg.TmpDir)
 	if err != nil {
-		_ = s.store.Audit(userFrom(r), "app.restore.failed", req.File, "ip="+s.clientIP(r)+" err="+err.Error())
-		errJSON(w, http.StatusBadRequest, err.Error())
+		s.refuseAppRestore(w, r, req.File, err)
 		return
 	}
 	s.finishRestore(w, r, req.File, m.CreatedAt, m.KeyFingerprint)
@@ -330,8 +343,7 @@ func (s *Server) handleAppBackupRestore(w http.ResponseWriter, r *http.Request) 
 
 	m, err := appbackup.Restore(f, s.cfg.EncryptionKey, s.cfg.DataDir, s.cfg.TmpDir)
 	if err != nil {
-		_ = s.store.Audit(userFrom(r), "app.restore.failed", "", "ip="+s.clientIP(r)+" err="+err.Error())
-		errJSON(w, http.StatusBadRequest, err.Error())
+		s.refuseAppRestore(w, r, "", err)
 		return
 	}
 	s.finishRestore(w, r, "(uploaded)", m.CreatedAt, m.KeyFingerprint)
@@ -391,9 +403,14 @@ func (s *Server) startAppBackupSchedule() {
 	go func() {
 		t := time.NewTicker(appBackupTickInterval)
 		defer t.Stop()
-		for range t.C {
-			s.appBackupTick(time.Now())
-			s.appBackupDrillTick() // F58: periodic integrity drill of the newest app-backup
+		for {
+			select {
+			case <-s.rootContext().Done():
+				return
+			case now := <-t.C:
+				s.appBackupTick(now)
+				s.appBackupDrillTick() // F58: periodic integrity drill of the newest app-backup
+			}
 		}
 	}()
 }
@@ -408,6 +425,17 @@ func (s *Server) clearPartialAppBackups() {
 }
 
 func (s *Server) appBackupTick(now time.Time) {
+	// Owned work, like the scheduler's tick and the offsite drain (FIX-039). The
+	// ticker had no stop and the tick no admission, so a tick that arrived after
+	// shutdown had begun still wrote a backup file and catalog settings while
+	// the process was closing them. Admitted, it is waited for; late, it does
+	// nothing and the change it would have covered is still pending at the next
+	// start.
+	end, admitted := s.admitWork()
+	if !admitted {
+		return
+	}
+	defer end()
 	a := s.loadAppBackupSchedule()
 	if !a.Enabled {
 		return
@@ -451,7 +479,9 @@ func (s *Server) runAppBackup(a appBackupSchedule) {
 	}
 
 	if a.PushExternal {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		// Under the lifecycle: shutdown cancels a push in flight, and the next
+		// scheduled backup pushes again.
+		ctx, cancel := context.WithTimeout(s.rootContext(), 30*time.Minute)
 		defer cancel()
 		fname, pushed, failed, perr := s.appExternalBackupCore(ctx)
 		switch {
@@ -553,6 +583,18 @@ func (s *Server) handleSetAppBackupSchedule(w http.ResponseWriter, r *http.Reque
 // finishRestore audits, responds, and schedules the restart that applies the
 // staged DB on startup. Running backups are interrupted and reconciled to
 // "failed" on restart, as with any restart.
+// refuseAppRestore answers a restore that was not staged, and records it. A
+// restore refused because a different one is already waiting for its restart is
+// a conflict, not a bad request: the archive was fine.
+func (s *Server) refuseAppRestore(w http.ResponseWriter, r *http.Request, source string, refusal error) {
+	_ = s.store.Audit(userFrom(r), "app.restore.failed", source, "ip="+s.clientIP(r)+" err="+refusal.Error())
+	status := http.StatusBadRequest
+	if errors.Is(refusal, store.ErrRestoreAlreadyStaged) {
+		status = http.StatusConflict
+	}
+	errJSON(w, status, refusal.Error())
+}
+
 func (s *Server) finishRestore(w http.ResponseWriter, r *http.Request, src string, createdAt int64, keyFP string) {
 	_ = s.store.Audit(userFrom(r), "app.restore.staged", src,
 		fmt.Sprintf("ip=%s backup_created=%d key_fp=%s", s.clientIP(r), createdAt, keyFP))

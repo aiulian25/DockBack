@@ -51,10 +51,13 @@ type insightsDrill struct {
 }
 
 type insightsDrills struct {
-	Total  int             `json:"total"`
-	Passed int             `json:"passed"`
-	Failed int             `json:"failed"`
-	Recent []insightsDrill `json:"recent"`
+	Total  int `json:"total"`
+	Passed int `json:"passed"`
+	Failed int `json:"failed"`
+	// Untested counts records of a pass that restored nothing: kept, and not
+	// counted as a drill (FIX-033).
+	Untested int             `json:"untested"`
+	Recent   []insightsDrill `json:"recent"`
 }
 
 type insightsRPOItem struct {
@@ -183,7 +186,15 @@ func (s *Server) handleInsights(w http.ResponseWriter, r *http.Request) {
 	// Slim projection (perf Fix 6): every consumer of `list` in this handler
 	// reads scalars only (day counts, byID target/stack/node for drills,
 	// topGrowthFromBackups size/time series) — never a JSON blob.
-	list, _ := s.store.ListBackupSummaries("", 5000)
+	// ponytail: the whole catalog's scalar rows are held for this one response
+	// (about 200 bytes a backup); aggregate in SQL if a catalog outgrows that.
+	// The newest 5,000 rows undercounted a busy month and hid older drill
+	// targets and growth (FIX-022).
+	list, lerr := collectFromCatalog(s.store, store.BackupSummaries, "", everyBackupOf)
+	if lerr != nil {
+		errJSON(w, http.StatusInternalServerError, "the backup catalog could not be read: "+lerr.Error())
+		return
+	}
 	cutoff30 := now.AddDate(0, 0, -30).Unix()
 	cutoff90 := now.AddDate(0, 0, -90).Unix()
 	dayMap := map[int64]*insightsDay{}
@@ -279,8 +290,9 @@ func (s *Server) handleInsights(w http.ResponseWriter, r *http.Request) {
 		return n
 	}
 
-	drills, _ := s.store.ListDrills()
-	di := insightsDrills{Recent: []insightsDrill{}}
+	recorded, _ := s.store.ListDrills()
+	drills, untested := testedDrills(recorded)
+	di := insightsDrills{Recent: []insightsDrill{}, Untested: untested}
 	for _, dr := range drills {
 		di.Total++
 		if dr.OK {
@@ -365,7 +377,13 @@ func (s *Server) handleContainerSizes(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	list, _ := s.store.ListBackups(id, 5000)
+	// Every backup of the node, scalars only: a container's history is not
+	// always among the node's newest 5,000 rows (FIX-022).
+	list, lerr := collectFromCatalog(s.store, store.BackupSummaries, id, everyBackupOf)
+	if lerr != nil {
+		errJSON(w, http.StatusInternalServerError, "the backup catalog could not be read: "+lerr.Error())
+		return
+	}
 	pts := []sizePoint{}
 	for _, b := range list {
 		if b.Status == "success" && b.TargetName == name {

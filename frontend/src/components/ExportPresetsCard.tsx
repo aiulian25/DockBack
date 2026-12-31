@@ -138,7 +138,7 @@ export default function ExportPresetsCard() {
           {field("Import command", "import_cmd", "tar -xf /export/data.tar -C /")}
           {/* F152: optional, and only useful when the command can actually fail. */}
           {field("Verify command (optional)", "verify_cmd", "the app's own consistency check, if it exits non-zero on a problem")}
-          {field("Run as user (optional)", "user", "www-data", false)}
+          {field("Run export, import and check as user (optional)", "user", "www-data", false)}
           <div className="flex flex-wrap gap-2 pt-1">
             <Button variant="secondary" onClick={save} disabled={busy || !draft.name.trim()}>
               {busy ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />} Save preset

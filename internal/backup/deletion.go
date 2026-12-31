@@ -78,21 +78,73 @@ func awaitingDeletion(loc Location, deletion CopyDeletion, now time.Time) Locati
 // on what happens to a copy that cannot be removed, and on when a backup may not
 // be deleted at all. Everything that decides that is checked here, because it must
 // bind every one of them: the hold, a run that has not finished, anything reading
-// the backup, and a newer incremental built on it (DBC-005). The last two are
-// judged with the backup already taken for the delete, so neither a reader nor a
-// dependent can arrive between the check and the removal.
+// the backup, and a newer incremental built on it (DBC-005). All of it is judged
+// on the row as the catalog holds it once the backup is taken for the delete, not
+// on the row the caller read earlier (FIX-010): a copy an offsite send finished in
+// between is deleted with the rest, and neither a reader nor a dependent can
+// arrive between the check and the removal. b is brought up to date. A row that
+// is gone by then is store.ErrNotFound.
 func (e *Engine) DeleteBackup(ctx context.Context, b *store.Backup) (BackupDeletion, error) {
+	return e.deleteBackup(ctx, b, nil)
+}
+
+// PruneOvertakenError says a backup retention chose to prune is no longer one it
+// may prune: it changed between the plan and the delete.
+type PruneOvertakenError struct{ Reason string }
+
+func (e *PruneOvertakenError) Error() string {
+	return "this backup changed after retention chose it (" + e.Reason + "), so it is kept"
+}
+
+const (
+	pruneOvertakenPinned    = "it was pinned"
+	pruneOvertakenImmutable = "a copy of it is now locked against deletion"
+)
+
+// pruneBackup is DeleteBackup for retention. A manual delete may remove a pinned
+// backup; retention may not, and its plan is older than the delete, so the pin
+// and the retention locks are read again with the backup taken (FIX-010).
+func (e *Engine) pruneBackup(ctx context.Context, b *store.Backup) (BackupDeletion, error) {
+	return e.deleteBackup(ctx, b, e.stillPrunable)
+}
+
+func (e *Engine) stillPrunable(current *store.Backup) error {
+	if current.Pinned {
+		return &PruneOvertakenError{Reason: pruneOvertakenPinned}
+	}
+	if e.hasLiveImmutable(current) {
+		return &PruneOvertakenError{Reason: pruneOvertakenImmutable}
+	}
+	return nil
+}
+
+// deleteBackup is DeleteBackup with one more refusal, permitted, judged on the
+// current row with the backup taken. nil permits everything.
+func (e *Engine) deleteBackup(ctx context.Context, b *store.Backup, permitted func(current *store.Backup) error) (BackupDeletion, error) {
 	if e.retentionHeld(b.NodeID, b.TargetName) {
 		return BackupDeletion{}, ErrTargetHeld
-	}
-	if b.Status == backupStatusRunning {
-		return BackupDeletion{}, ErrBackupRunning
 	}
 	release, err := e.leases.remove(b.ID)
 	if err != nil {
 		return BackupDeletion{}, err
 	}
 	defer release()
+	current, err := e.Store.GetBackup(b.ID)
+	if err != nil {
+		return BackupDeletion{}, err
+	}
+	*b = *current
+	if e.retentionHeld(b.NodeID, b.TargetName) {
+		return BackupDeletion{}, ErrTargetHeld
+	}
+	if b.Status == backupStatusRunning {
+		return BackupDeletion{}, ErrBackupRunning
+	}
+	if permitted != nil {
+		if err := permitted(b); err != nil {
+			return BackupDeletion{}, err
+		}
+	}
 	dependents, err := e.livingDependents(b)
 	if err != nil {
 		return BackupDeletion{}, err

@@ -10,6 +10,10 @@ Now DockBack knows which images bundle their own database. For Guacamole it runs
 
 The same applies to any image shaped this way, such as Uptime Kuma's embedded MariaDB.
 
+Only the database's own folder is left out. Everything else in the volume it sits in (for Guacamole, the rest of `/config`: settings, extensions, keys) is still captured as files, because no dump contains it.
+
+> **If you backed up an image like this with an earlier version, take a fresh backup.** Earlier versions could leave the whole volume out once the dump succeeded, so those archives hold the database dump and none of the application's other files from that volume. Open such a backup's contents to check; a new backup captures both.
+
 > If the dump can't be taken for any reason, the raw directory is captured as before. A torn copy beats no copy, so the exclusion only ever engages once there is a good dump to replace it.
 
 ## The dump *is* the credentials

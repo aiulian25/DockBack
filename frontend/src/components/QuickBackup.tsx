@@ -23,6 +23,7 @@ import {
   Check, AlertTriangle, ScrollText, Server as ServerIcon, X,
 } from "lucide-react";
 import { api, Container, Favorite, Node, Stack } from "../api";
+import { wholeInventory } from "../lib/containerInventory";
 import { Button, Modal } from "./ui";
 import BackupCloudIcon from "./BackupCloudIcon";
 
@@ -109,7 +110,7 @@ export default function QuickBackup() {
       const nodeIDs = Array.from(new Set(stale.map((f) => f.nodeId)));
       const byNode = new Map<string, Container[]>();
       await Promise.all(nodeIDs.map(async (nid) => {
-        try { byNode.set(nid, (await api.containersPage(nid, { page_size: 500 })).containers || []); }
+        try { byNode.set(nid, (await wholeInventory(nid)).containers || []); }
         catch { /* node down: leave its favorites as they are, and try again next session */ }
       }));
       let changed = false;
@@ -147,7 +148,7 @@ export default function QuickBackup() {
       // looks like an id is a favorite the migration has not reached yet (an
       // offline node, a menu never opened) — sent as an id, exactly as before,
       // so nothing regresses while it waits.
-      else if (legacyIDRef(f.ref)) await api.createBackup(f.nodeId, f.ref, false);
+      else if (legacyIDRef(f.ref)) await api.startSavedBackup(f.nodeId, f.ref);
       else await api.createBackupByName(f.nodeId, f.ref); // saved defaults (policy destinations, all mounts)
       setRunState((s) => ({ ...s, [k]: "started" }));
       setAnyStarted(true);
@@ -256,7 +257,7 @@ function FavoritesEditor({ open, current, onClose, onSave }: {
       try {
         const ns = await api.nodes();
         const per = await Promise.all(ns.map((n) =>
-          api.containersPage(n.id, { page_size: 500 })
+          wholeInventory(n.id)
             .then((p) => ({ node: n, containers: p.containers, stacks: p.stacks }))
             .catch(() => ({ node: n, containers: [] as Container[], stacks: [] as Stack[] })),
         ));

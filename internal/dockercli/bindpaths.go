@@ -325,9 +325,9 @@ func ensureHostPathBatch(ctx context.Context, c *client.Client, batch []hostEnsu
 		// goes in — the same behaviour the stack reconstruction already relies on.
 		binds = append(binds, bind.source+":"+hostEnsureMountPrefix+strconv.Itoa(i))
 	}
-	created, err := c.ContainerCreate(ctx,
+	created, err := createHelper(ctx, c,
 		&container.Config{Image: sidecarRef(), Cmd: []string{"sleep", "180"}, Labels: sidecarLabels()},
-		confineHelper(&container.HostConfig{Binds: binds}), nil, nil, "")
+		confineHelper(&container.HostConfig{Binds: binds}))
 	if err != nil {
 		return fmt.Errorf("bind-source sidecar create: %w", err)
 	}

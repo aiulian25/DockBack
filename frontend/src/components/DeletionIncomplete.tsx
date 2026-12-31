@@ -23,11 +23,17 @@ export default function DeletionIncomplete({ backup, nodeName, onClose, onChange
   const [pending, setPending] = useState<Pending>("");
   const [confirmingForget, setConfirmingForget] = useState(false);
 
+  // "Loading" that never ends hides that the read failed.
+  const [unread, setUnread] = useState(false);
+  const [readAttempt, setReadAttempt] = useState(0);
   useEffect(() => {
     let gone = false;
-    api.backup(backup.id).then((row) => { if (!gone) setFull(row); }).catch(() => {});
+    setUnread(false);
+    api.backup(backup.id)
+      .then((row) => { if (!gone) setFull(row); })
+      .catch(() => { if (!gone) setUnread(true); });
     return () => { gone = true; };
-  }, [backup.id]);
+  }, [backup.id, readAttempt]);
 
   const copies = full ? locations(full) : [];
   const busy = pending !== "";
@@ -87,7 +93,12 @@ export default function DeletionIncomplete({ backup, nodeName, onClose, onChange
         You deleted this backup of <span className="font-semibold">{backup.target_name}</span> on {nodeName}. Everything that could be removed is gone.
       </p>
       <p className="mt-3 text-sm font-medium text-on-surface">Still stored:</p>
-      {!full && <p className="mt-1 text-sm text-on-surface-variant">Loading…</p>}
+      {!full && !unread && <p className="mt-1 text-sm text-on-surface-variant">Loading…</p>}
+      {!full && unread && (
+        <p role="alert" className="mt-1 text-sm text-error">
+          Couldn't load which copies are still stored. <button className="underline" onClick={() => setReadAttempt((attempt) => attempt + 1)}>Try again</button>
+        </p>
+      )}
       <ul className="mt-1 flex flex-col gap-2 text-sm">
         {copies.map((copy) => (
           <li key={`${copy.kind}:${copy.dest_id || copy.name}`} className="rounded border border-outline-variant/60 bg-surface-lowest px-3 py-2">

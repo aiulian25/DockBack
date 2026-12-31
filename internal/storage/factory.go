@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -123,15 +124,97 @@ func Reachable(ctx context.Context, b Backend) error {
 	return err
 }
 
+const (
+	probeKeyPrefix = ".dockback-probe-"
+	// probeCleanupBudget bounds the removal of the marker. It is counted apart
+	// from the request, so a test that ran out of time reading still gets to
+	// remove what it wrote.
+	probeCleanupBudget = 10 * time.Second
+)
+
+// RetainedProbeError says the marker a probe wrote is still on the destination.
+// A destination that cannot delete cannot be pruned, so this is a failed test
+// even when the write and the read-back worked.
+type RetainedProbeError struct {
+	Key string
+	// Reason is why the marker is still there.
+	Reason error
+	// Earlier is what had already failed before the cleanup, if anything.
+	Earlier error
+}
+
+func (e *RetainedProbeError) Error() string {
+	left := fmt.Sprintf("the test object %q could not be removed and is still on the destination (%v); delete it by hand", e.Key, e.Reason)
+	if e.Earlier != nil {
+		return fmt.Sprintf("%v; also, %s", e.Earlier, left)
+	}
+	return "writing and reading back worked, but " + left + ". DockBack needs to delete to prune old backups"
+}
+
+func (e *RetainedProbeError) Unwrap() []error {
+	if e.Earlier == nil {
+		return []error{e.Reason}
+	}
+	return []error{e.Earlier, e.Reason}
+}
+
 // Probe verifies a backend works by writing, reading back, and deleting a tiny
 // marker object — a real round-trip, not just a connect (PLAN §4.4 pre-flight).
+// The delete is part of the result: a marker that is still there afterwards is a
+// RetainedProbeError.
 func Probe(ctx context.Context, b Backend) error {
-	key := fmt.Sprintf(".dockback-probe-%d", time.Now().UnixNano())
+	key := fmt.Sprintf("%s%d", probeKeyPrefix, time.Now().UnixNano())
 	payload := []byte("dockback-probe")
-	if _, err := b.Put(ctx, key, bytes.NewReader(payload)); err != nil {
+	versionID, err := putProbe(ctx, b, key, payload)
+	if err != nil {
 		return fmt.Errorf("write test failed: %w", err)
 	}
-	defer b.Delete(ctx, key)
+	readErr := readProbeBack(ctx, b, key, payload)
+	if left := removeProbe(ctx, b, key, versionID); left != nil {
+		return &RetainedProbeError{Key: key, Reason: left, Earlier: readErr}
+	}
+	return readErr
+}
+
+// putProbe writes the marker, keeping the version id a versioned bucket gives it.
+func putProbe(ctx context.Context, b Backend, key string, payload []byte) (string, error) {
+	versioned, keepsVersions := b.(Versioned)
+	if !keepsVersions {
+		_, err := b.Put(ctx, key, bytes.NewReader(payload))
+		return "", err
+	}
+	_, versionID, err := versioned.PutVersion(ctx, key, bytes.NewReader(payload))
+	return versionID, err
+}
+
+// removeProbe deletes the marker and confirms it is gone. On a bucket that keeps
+// versions a delete by key only hides the bytes behind a delete marker, so the
+// version that was written is the thing removed.
+func removeProbe(ctx context.Context, b Backend, key, versionID string) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeCleanupBudget)
+	defer cancel()
+	if err := deleteProbe(cleanup, b, key, versionID); err != nil {
+		return err
+	}
+	_, exists, err := b.Stat(cleanup, key)
+	if err != nil {
+		return fmt.Errorf("could not confirm the delete: %w", err)
+	}
+	if exists {
+		return errors.New("the destination accepted the delete and still has the object")
+	}
+	return nil
+}
+
+func deleteProbe(ctx context.Context, b Backend, key, versionID string) error {
+	versioned, keepsVersions := b.(Versioned)
+	if keepsVersions && versionID != "" {
+		return versioned.DeleteVersion(ctx, key, versionID)
+	}
+	return b.Delete(ctx, key)
+}
+
+func readProbeBack(ctx context.Context, b Backend, key string, payload []byte) error {
 	rc, err := b.Get(ctx, key)
 	if err != nil {
 		return fmt.Errorf("read-back failed: %w", err)

@@ -301,12 +301,21 @@ openssl rand -hex 32          # put the result in DOCKBACK_ENCRYPTION_KEY in .en
 # 3. Start — pulls the image, starts the socket-proxy + app
 docker compose up -d
 
-# 4. First-run admin password (only if you left it blank in .env)
+# 4. First-run admin password. One is generated, and printed here once, when
+#    DOCKBACK_ADMIN_PASSWORD in .env was left blank or was shorter than the
+#    minimum length (12 characters by default). A long enough one is used as
+#    given and nothing is printed.
 docker compose logs dockback | grep -i generated
 
 # 5. Open the UI
 #    http://127.0.0.1:28734
 ```
+
+> **The first password.** `DOCKBACK_ADMIN_PASSWORD` is read only when the admin
+> account is first created. Changing it afterwards does not change your
+> password: sign in and use **Settings → Security → Change Password**. A
+> generated password appears in the container log, so treat that log as a secret
+> and change the password once you are in.
 
 > **Clone the repo — don't copy only `docker-compose.yml`.** The compose applies a
 > custom seccomp profile via `deploy/seccomp.json`, so that file must sit next to
@@ -584,7 +593,7 @@ protects.
 | State | CPU | RAM |
 |---|---|---|
 | **Idle** (watching + scheduling) | ~0% | **~20 MB** total (app + socket-proxy) |
-| **Under load** (compress · encrypt · upload) | up to its 2‑vCPU cap while compressing | a few hundred MB, hard‑capped at 1 GiB |
+| **Under load** (compress · encrypt · upload) | as many cores as compression can use: CPU is not capped by default (uncomment `cpus:` in the compose file to cap it) | a few hundred MB, hard‑capped at 1 GiB |
 
 The idle figures were measured on 2026-11-03 against a fresh instance with the
 local node only and no backups yet, after it had settled (a moment after start it
@@ -672,7 +681,7 @@ existing series, so anything already summing them keeps working and gains a free
 |---|---|---|
 | `DOCKBACK_ENCRYPTION_KEY` | *(required)* | 64 hex chars (`openssl rand -hex 32`). |
 | `DOCKBACK_ADMIN_USER` | `admin` | Single admin username. |
-| `DOCKBACK_ADMIN_PASSWORD` | *(generated)* | Printed once on first run if blank. |
+| `DOCKBACK_ADMIN_PASSWORD` | *(generated)* | Read only when the admin account is first created. If blank, or shorter than the minimum length (12 characters by default), a password is generated and printed once in the container log. Changing it later has no effect: change the password in Settings → Security. |
 | `DOCKBACK_TRUST_PROXY` | `false` | Trust `X-Forwarded-Proto` from your reverse proxy. |
 | `DOCKBACK_TRUSTED_PROXIES` | *(empty)* | Source ranges whose forwarded headers are believed, e.g. `172.16.0.0/12`. List every proxy in the chain. Empty trusts callers on this machine or a private network only, never a public address, and DockBack alerts on it. An entry that does not parse refuses to start. |
 | `DOCKBACK_EGRESS_ALLOW` | *(empty)* | Optional default-deny outbound allow-list. |

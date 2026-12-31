@@ -33,6 +33,7 @@ const (
 	readerFileRead = "a file read"
 	readerRewrap   = "a key rotation"
 	readerKeyCheck = "a recovery key check"
+	readerPin      = "a pin change"
 	readerCapture  = "a backup that is being built from it"
 	readerArchive  = "a read of its archive"
 )
@@ -59,7 +60,8 @@ func (e *DependentsError) Error() string {
 // own (a reader, another removal, a dependent that goes first), not broken.
 func deleteDeferred(err error) bool {
 	var dependedOn *DependentsError
-	return errors.Is(err, ErrBackupBusy) || errors.As(err, &dependedOn)
+	var overtaken *PruneOvertakenError
+	return errors.Is(err, ErrBackupBusy) || errors.As(err, &dependedOn) || errors.As(err, &overtaken)
 }
 
 // archiveLeases is who holds which backup. Its zero value is ready to use.
@@ -213,5 +215,9 @@ func (e *Engine) livingDependents(b *store.Backup) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot verify incremental-chain dependents: %w", err)
 	}
-	return ChainDescendants(b.ID, parentOf), nil
+	dependents, err := ChainDescendants(b.ID, parentOf)
+	if err != nil {
+		return nil, fmt.Errorf("this backup is not deleted, because which backups depend on it cannot be established: %w", err)
+	}
+	return dependents, nil
 }

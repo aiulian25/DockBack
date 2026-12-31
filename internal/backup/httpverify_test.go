@@ -82,17 +82,20 @@ func TestRedirectVerdict(t *testing.T) {
 // re-rendered = CSRF accepted); HTTP 403 would mean CSRF rejected."
 func TestCSRFVerdict(t *testing.T) {
 	for _, tc := range []struct {
-		status       int
-		wantRejected bool
+		status int
+		want   loginAnswer
 	}{
-		{403, true},  // origin rejected — the clone renders but cannot be used
-		{200, false}, // form re-rendered: accepted
-		{302, false}, // redirected after the attempt: accepted
-		{401, false}, // wrong credentials, which is what was sent
-		{500, false}, // the app disliked it for its own reasons; not a verdict
+		{403, loginOriginRejected}, // origin rejected — the clone renders but cannot be used
+		{200, loginAccepted},       // form re-rendered: accepted
+		{302, loginAccepted},       // redirected after the attempt: accepted
+		{401, loginAccepted},       // wrong credentials, which is what was sent
+		{500, loginInconclusive},   // the app disliked it for its own reasons; not a verdict
+		{502, loginInconclusive},
+		{404, loginInconclusive},
+		{0, loginInconclusive},
 	} {
-		if got := csrfVerdict(tc.status); got != tc.wantRejected {
-			t.Errorf("status %d: rejected = %v, want %v", tc.status, got, tc.wantRejected)
+		if got := loginVerdict(tc.status); got != tc.want {
+			t.Errorf("status %d: verdict %d, want %d", tc.status, got, tc.want)
 		}
 	}
 

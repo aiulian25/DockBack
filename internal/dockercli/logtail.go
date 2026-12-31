@@ -1,8 +1,9 @@
 package dockercli
 
 import (
-	"bytes"
+	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"regexp"
 	"strconv"
@@ -25,23 +26,35 @@ import (
 // The container's own last words are the single most useful artefact at that
 // moment, so they are pulled into the run log and the alert instead.
 
-// maxLogTailBytes caps what is read back. Trimmed from the FRONT when it
+// maxLogTailBytes caps what is kept. Trimmed from the FRONT when it
 // overflows: a container that fails on startup says why in its final lines, so
 // the tail is the part worth keeping.
 const maxLogTailBytes = 8 << 10
 
+const (
+	logTailTimeout     = 20 * time.Second
+	lastDockerStreamID = 2
+	logTrimmedNote     = "…(earlier output trimmed)\n"
+	logCutShortNote    = "\n…(the log could not be read to its end: %v)"
+)
+
 // ContainerLogTail returns the last `lines` of a container's combined
 // stdout/stderr, demuxed from Docker's stream framing.
 //
+// The whole answer is read, through buffers that keep only its end. It used to
+// read the first 32 KiB and trim that, so with long lines the excerpt was the
+// start of the tail and the last line, the one that says why, was not in it.
+//
 // Best-effort by design — every caller is already on a failure path, and a
-// logs-read problem must never become the reported cause of that failure.
+// logs-read problem must never become the reported cause of that failure. A
+// read that ends early returns what arrived, with a closing line that says so.
 func ContainerLogTail(ctx context.Context, c *client.Client, id string, lines int) (string, error) {
 	if id == "" || lines <= 0 {
 		return "", nil
 	}
 	// Its own short deadline: the container may be unhealthy or wedged, and this
 	// runs while an operator is watching a restore fail.
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, logTailTimeout)
 	defer cancel()
 
 	rc, err := c.ContainerLogs(ctx, id, container.LogsOptions{
@@ -52,29 +65,57 @@ func ContainerLogTail(ctx context.Context, c *client.Client, id string, lines in
 	}
 	defer rc.Close()
 
-	// A container started with TTY has no stream framing, so StdCopy fails on it.
-	// Read once and demux only if the header is actually present.
-	raw, err := io.ReadAll(io.LimitReader(rc, 4*maxLogTailBytes))
-	if err != nil && len(raw) == 0 {
-		return "", err
+	kept, dropped, readErr := tailOfDockerLog(rc)
+	if readErr != nil && kept == "" {
+		return "", readErr
 	}
-	out := demuxDockerLog(raw)
-	return trimToTail(strings.TrimRight(out, "\n"), maxLogTailBytes), nil
+	excerpt := boundedTail(strings.TrimRight(kept, "\n"), dropped)
+	if readErr != nil {
+		excerpt += fmt.Sprintf(logCutShortNote, readErr)
+	}
+	return excerpt, nil
 }
 
-// demuxDockerLog strips Docker's 8-byte stream headers when present, and passes
-// TTY output (which has none) through unchanged.
-func demuxDockerLog(raw []byte) string {
-	// A framed stream starts with a stream byte of 0-2 followed by three zero
-	// bytes. Anything else is raw TTY output.
-	if len(raw) >= 8 && raw[0] <= 2 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 {
-		var out, errOut bytes.Buffer
-		if _, derr := stdcopy.StdCopy(&out, &errOut, bytes.NewReader(raw)); derr == nil {
-			// stderr last: a crash message is what the reader is looking for.
-			return out.String() + errOut.String()
-		}
+// boundedTail is the excerpt within the cap, announced as trimmed when the cap
+// or the buffers that read it left earlier output out.
+func boundedTail(kept string, dropped bool) string {
+	if len(kept) > maxLogTailBytes {
+		return trimToTail(kept, maxLogTailBytes)
 	}
-	return string(raw)
+	if dropped {
+		return fromFirstWholeLine(kept)
+	}
+	return kept
+}
+
+// tailOfDockerLog reads a log answer to its end and returns the end of it:
+// stdout's, then stderr's, since a crash message is what the reader is looking
+// for. A container started with a TTY has no stream framing, so the answer is
+// demuxed only when it begins with a frame header.
+//
+// dropped reports that earlier output did not fit and was left out. An answer
+// that ends in the middle of a frame is an error: the demultiplexer alone reads
+// such an end as the ordinary end of the log.
+func tailOfDockerLog(answer io.Reader) (kept string, dropped bool, err error) {
+	stream := bufio.NewReader(answer)
+	stdout := &tailWriter{limit: maxLogTailBytes}
+	if !beginsWithDockerFrame(stream) {
+		_, err = io.Copy(stdout, stream)
+		return string(stdout.buf), stdout.dropped, err
+	}
+	stderr := &tailWriter{limit: maxLogTailBytes}
+	_, err = stdcopy.StdCopy(stdout, stderr, &wholeFrames{r: stream})
+	return string(stdout.buf) + string(stderr.buf), stdout.dropped || stderr.dropped, err
+}
+
+// A framed stream starts with a stream byte of 0-2 followed by three zero
+// bytes. Anything else is raw TTY output.
+func beginsWithDockerFrame(stream *bufio.Reader) bool {
+	header, err := stream.Peek(dockerFrameHeaderLen)
+	if err != nil {
+		return false
+	}
+	return header[0] <= lastDockerStreamID && header[1] == 0 && header[2] == 0 && header[3] == 0
 }
 
 // trimToTail keeps the last max bytes, cutting at a line boundary so the excerpt
@@ -83,11 +124,16 @@ func trimToTail(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	s = s[len(s)-max:]
-	if i := strings.IndexByte(s, '\n'); i >= 0 && i < len(s)-1 {
-		s = s[i+1:]
+	return fromFirstWholeLine(s[len(s)-max:])
+}
+
+// fromFirstWholeLine drops the partial line a cut leaves at the start, and
+// says that earlier output was left out.
+func fromFirstWholeLine(cut string) string {
+	if i := strings.IndexByte(cut, '\n'); i >= 0 && i < len(cut)-1 {
+		cut = cut[i+1:]
 	}
-	return "…(earlier output trimmed)\n" + s
+	return logTrimmedNote + cut
 }
 
 // LastLines returns at most n trailing lines of s — used to keep an alert body

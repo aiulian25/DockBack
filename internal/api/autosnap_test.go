@@ -42,11 +42,15 @@ func TestAutosnapTargetsContainerEvent(t *testing.T) {
 		{ID: "cid-live", Name: "immich-server", Image: "immich/immich-server:v1.2"},
 	}
 
-	// Enabled container being destroyed → one target, preferring the live inv id.
+	// The name already belongs to another container: that one is what can still
+	// be captured, and it is marked as the replacement, not as the old version.
 	ev := dockercli.ChangeEvent{Type: "container", Action: "destroy", ID: "cid-old", Name: "immich-server"}
 	got := autosnapTargets(ev, enabled, inv, "n1")
 	if len(got) != 1 || got[0].Name != "immich-server" || got[0].ContainerID != "cid-live" {
 		t.Fatalf("want one target immich-server/cid-live, got %+v", got)
+	}
+	if got[0].Source != autosnapSourceReplaced || got[0].ObservedID != "cid-old" || got[0].Source.label() != autosnapLabelAfterChange {
+		t.Fatalf("a replacement must not be filed as the pre-change version: %+v", got[0])
 	}
 
 	// Same event on a DIFFERENT node (not enabled there) → no target.

@@ -15,17 +15,19 @@ import (
 // Backup-before-change: event-triggered protective snapshot (F7).
 //
 // DockBack already watches each node's Docker event stream to refresh its cached
-// inventory. This opt-in per-container feature reuses that same stream: when a
-// PROTECTED container is about to be recreated/updated/destroyed — a destructive
-// container lifecycle event (die/kill/stop/destroy) or an image pull of the image
-// it runs (the Watchtower "update incoming" signal) — DockBack enqueues an
-// immediate, labeled "auto: pre-change" snapshot so a bad `docker compose up -d`
-// or an auto-update always has a fresh, verified rollback point.
+// inventory. This opt-in per-container feature reuses that same stream: on a
+// destructive container lifecycle event (die/kill/stop/destroy) for a PROTECTED
+// container, or an image pull of the image it runs (the Watchtower "update
+// incoming" signal), DockBack enqueues an immediate labeled snapshot.
 //
-// It snapshots at the STOP/DIE/PULL moment (while the container and its named
-// volumes still exist) rather than at `destroy` (too late — the container is
-// already gone), and coalesces the burst of events from one recreate into a
-// single snapshot via a short per-container cooldown.
+// It is best effort. An event is a notification that Docker has already acted,
+// the snapshot waits its turn in the queue, and nothing holds the change back
+// meanwhile. So the snapshot names the container the event was about by its id:
+// it captures that container (label "auto: pre-change") or it fails. When the
+// name already belongs to a replacement, the replacement is what gets captured,
+// and it is labeled "auto: after change" so nobody takes it for the old version.
+// The burst of events from one recreate is coalesced into a single snapshot via
+// a short per-container cooldown.
 
 // autosnapSetting stores the enabled set as one JSON blob (node\x00name -> true),
 // mirroring how critical databases are stored, so the hot event path can check
@@ -69,10 +71,46 @@ func autosnapEventQualifies(ev dockercli.ChangeEvent) bool {
 	return false
 }
 
-// autosnapTarget identifies a container to protectively snapshot.
+// The labels an event-triggered snapshot is filed under. Both start with the
+// prefix retention counts automatic snapshots by.
+const (
+	autosnapLabelPreChange   = "auto: pre-change"
+	autosnapLabelAfterChange = "auto: after change"
+)
+
+// autosnapSource says which container an event-triggered snapshot captures,
+// relative to the one the event was about. The event arrives after Docker has
+// acted and the snapshot waits in a queue, so "before the change" is something
+// the snapshot attempts, not something it can promise.
+type autosnapSource int
+
+const (
+	// The container the event was about, by its own id: it is still the one
+	// listed under its name, or it runs an image that was just pulled and has not
+	// been replaced yet. The snapshot captures that container or fails.
+	autosnapSourceObserved autosnapSource = iota
+	// Nothing is listed under the name. The event's own container is tried; if
+	// Docker has already removed it, the snapshot fails and says so.
+	autosnapSourceUnlisted
+	// Another container already holds the name. What can be captured is the
+	// replacement, which is not the version the event was about.
+	autosnapSourceReplaced
+)
+
+func (source autosnapSource) label() string {
+	if source == autosnapSourceReplaced {
+		return autosnapLabelAfterChange
+	}
+	return autosnapLabelPreChange
+}
+
+// autosnapTarget identifies a container to protectively snapshot. ObservedID is
+// the container the event named; ContainerID is the one the snapshot captures.
 type autosnapTarget struct {
 	Name        string
 	ContainerID string
+	ObservedID  string
+	Source      autosnapSource
 }
 
 // autosnapTargets returns the containers a change event should snapshot: for a
@@ -83,35 +121,66 @@ func autosnapTargets(ev dockercli.ChangeEvent, enabled map[string]bool, containe
 	if !autosnapEventQualifies(ev) || len(enabled) == 0 {
 		return nil
 	}
+	if ev.Type == "container" {
+		return autosnapContainerTarget(ev, enabled, containers, nodeID)
+	}
 	var out []autosnapTarget
-	switch ev.Type {
-	case "container":
-		if ev.Name == "" || !enabled[autosnapKey(nodeID, ev.Name)] {
-			return nil
+	seen := map[string]bool{}
+	for _, c := range containers {
+		if c == nil || c.Name == "" || seen[c.Name] {
+			continue
 		}
-		// Prefer the live inventory id (stable/current); fall back to the event's
-		// own container id.
-		cid := ev.ID
-		for _, c := range containers {
-			if c != nil && c.Name == ev.Name && c.ID != "" {
-				cid = c.ID
-				break
-			}
-		}
-		out = append(out, autosnapTarget{Name: ev.Name, ContainerID: cid})
-	case "image":
-		seen := map[string]bool{}
-		for _, c := range containers {
-			if c == nil || c.Name == "" || seen[c.Name] {
-				continue
-			}
-			if imageMatches(c.Image, ev.Image) && enabled[autosnapKey(nodeID, c.Name)] {
-				seen[c.Name] = true
-				out = append(out, autosnapTarget{Name: c.Name, ContainerID: c.ID})
-			}
+		if imageMatches(c.Image, ev.Image) && enabled[autosnapKey(nodeID, c.Name)] {
+			seen[c.Name] = true
+			out = append(out, autosnapTarget{Name: c.Name, ContainerID: c.ID, ObservedID: c.ID, Source: autosnapSourceObserved})
 		}
 	}
 	return out
+}
+
+// autosnapContainerTarget decides what a container's own stop or removal event
+// can still capture. The event names one container by id; the name may by now
+// belong to its replacement, and a snapshot of that is not a rollback point for
+// the version that went away.
+func autosnapContainerTarget(ev dockercli.ChangeEvent, enabled map[string]bool, containers []*dockercli.Container, nodeID string) []autosnapTarget {
+	if ev.Name == "" || !enabled[autosnapKey(nodeID, ev.Name)] {
+		return nil
+	}
+	listedID := ""
+	for _, c := range containers {
+		if c != nil && c.Name == ev.Name && c.ID != "" {
+			listedID = c.ID
+			break
+		}
+	}
+	target := autosnapTarget{Name: ev.Name, ContainerID: ev.ID, ObservedID: ev.ID, Source: autosnapSourceObserved}
+	if listedID == "" {
+		target.Source = autosnapSourceUnlisted
+		return []autosnapTarget{target}
+	}
+	if listedID != ev.ID {
+		target.ContainerID = listedID
+		target.Source = autosnapSourceReplaced
+	}
+	return []autosnapTarget{target}
+}
+
+// autosnapQueuedNotice is the log line for a queued event-triggered snapshot. It
+// says which of the three cases this is, because only the first is a snapshot of
+// the version the event was about.
+func autosnapQueuedNotice(target autosnapTarget, nodeName string, ev dockercli.ChangeEvent) (level, message string) {
+	trigger := fmt.Sprintf("triggered by %s %s", ev.Type, ev.Action)
+	switch target.Source {
+	case autosnapSourceReplaced:
+		return "WARN", fmt.Sprintf("%q on %s had already been replaced when its %s event arrived, so the snapshot queued now captures the replacement and is labeled %q. It is not a rollback point for the previous version (%s)",
+			target.Name, nodeName, ev.Action, autosnapLabelAfterChange, trigger)
+	case autosnapSourceUnlisted:
+		return "WARN", fmt.Sprintf("Pre-change snapshot queued for %q on %s, but no container is listed under that name any more: the snapshot will fail if Docker has already removed it (%s)",
+			target.Name, nodeName, trigger)
+	default:
+		return "INFO", fmt.Sprintf("Pre-change snapshot queued for %q on %s (%s). It captures the container as it is when the snapshot runs",
+			target.Name, nodeName, trigger)
+	}
 }
 
 // imageRepo strips the tag and digest from an image reference, leaving the repo
@@ -176,10 +245,11 @@ func (s *Server) maybeAutosnap(nodeID string, ev dockercli.ChangeEvent) {
 		s.enqueueBackup(node.Name, backup.Options{
 			NodeID: nodeID, ContainerID: t.ContainerID, Compression: "balanced",
 			Destinations: dests, DestinationsExplicit: true,
-			Label:     "auto: pre-change",
+			Label:     t.Source.label(),
 			ForceFull: true, // a pre-change rollback point stays self-contained, never a delta (F61)
 		}, prioInteractive)
-		s.logSink("autosnap", "INFO", fmt.Sprintf("Pre-change snapshot queued for %q on %s (triggered by %s %s)", t.Name, node.Name, ev.Type, ev.Action))
+		level, notice := autosnapQueuedNotice(t, node.Name, ev)
+		s.logSink("autosnap", level, notice)
 	}
 }
 

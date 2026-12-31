@@ -94,6 +94,16 @@ func drillCandidates(all []*store.Backup, scope string) []*store.Backup {
 	return out
 }
 
+// drillCandidateSet is drillCandidates over the whole catalog, a page at a time
+// (FIX-022). The candidates of each page are judged again together, since the
+// newest of a target or of a week can be on any page.
+func (s *Server) drillCandidateSet(scope string) ([]*store.Backup, error) {
+	perPage, err := collectFromCatalog(s.store, store.BackupSummaries, "", func(page []*store.Backup) []*store.Backup {
+		return drillCandidates(page, scope)
+	})
+	return drillCandidates(perPage, scope), err
+}
+
 // startDrills launches the periodic restore-drill loop (PLAN §9.4).
 func (s *Server) startDrills() {
 	go func() {
@@ -115,11 +125,10 @@ func (s *Server) drillTick() {
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).Unix()
 	// Slim projection (perf Fix 7): candidate selection reads only
 	// node/target/status/created; the drilled backups are re-fetched in full.
-	all, err := s.store.ListBackupSummaries("", 100000)
+	candidates, err := s.drillCandidateSet(s.drillScope())
 	if err != nil {
 		return
 	}
-	candidates := drillCandidates(all, s.drillScope())
 	// Those overdue for a drill (never drilled, or older than cutoff), oldest first.
 	type due struct {
 		b     *store.Backup
@@ -277,10 +286,9 @@ func (s *Server) handleListDrills(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if ds == nil {
-		ds = []*store.Drill{}
-	}
-	writeJSON(w, http.StatusOK, ds)
+	// Only drills that tested something: the pages show an ok drill as proof.
+	tested, _ := testedDrills(ds)
+	writeJSON(w, http.StatusOK, tested)
 }
 
 // handleDrillBackup runs a restore drill for one backup on demand (PLAN §9.4),

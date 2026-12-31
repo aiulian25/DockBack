@@ -88,7 +88,7 @@ The project archive is capped at 64 MiB. Smaller files are captured first, so a 
 
 For a standalone `docker run` container, set the **`dockback.project-dir`** label to the absolute path of its deployment directory to include unmounted configuration and scripts beside its data. This is an explicit opt-in: only that directory is captured, with the same bind exclusions, ignore file and budget as a Compose project. Without that label, only Docker's recorded configuration and the selected mounts are captured.
 
-Every declared Compose and environment input is recorded in source order. Missing inputs are named explicitly. When a restore rebuilds the stack folder (full or files only), project-local inputs are restored at their recorded relative paths, including inputs captured separately from the project archive. For multiple or nested inputs, `DOCKBACK_COMPOSE_COMMAND.txt` records a manual command with every `-f` and `--env-file` in source order; DockBack does not execute it. Existing files are preserved, and differing input contents make the restore incomplete. Inputs outside the project root are retained in the archive where readable for manual extraction, and the plan names that remaining work.
+Every declared Compose and environment input is recorded in source order. Missing inputs are named explicitly. When a restore rebuilds the stack folder (full or files only), project-local inputs are restored at their recorded relative paths, including inputs captured separately from the project archive. For multiple or nested inputs, `DOCKBACK_COMPOSE_COMMAND.txt` records a manual command with every `-f` and `--env-file` in source order; DockBack does not execute it. A project started with a single named environment file, such as `env/deploy.env`, gets that file back at that path and nowhere else: DockBack does not also write it as the folder's `.env`, which the project never had and which would change what Compose reads the next time it runs without that flag. Existing files are preserved, and differing input contents make the restore incomplete. Inputs outside the project root are retained in the archive where readable for manual extraction, and the plan names that remaining work.
 
 ## Rebuild the on-host stack folder (compose file + directory)
 
@@ -139,6 +139,8 @@ Tick **Remap machine IP** in the restore panel to fix this as part of the restor
 The two IP fields are **prefilled** from the node addresses (when a node is addressed by IP) and you can edit either — useful when a node is reached by hostname, so its IP isn't known automatically. It's **opt-in** and precise:
 
 - Only **exact** matches of the source IP are changed — remapping `10.168.1.1` never touches `10.168.1.10`.
+- **IPv6 works the same way.** An address is matched as a whole in any spelling of it, inside URL brackets or not: remapping `2001:db8::1` changes `http://[2001:db8::1]:8080/` and never touches `2001:db8::1:2`, which is another machine.
+- **Between IPv4 and IPv6**, URL brackets follow the address: an IPv6 target gains them where it sits before a port or in a URL (`http://192.0.2.1:8080/` becomes `http://[2001:db8::2]:8080/`), and an IPv4 target loses them. A port binding and an extra-host entry take the bare address.
 - A port stays bound to a **specific interface** (the target's IP); DockBack never quietly widens a binding to all interfaces.
 - Every substitution is written to the restore log, so you can see exactly what changed.
 
@@ -189,7 +191,7 @@ To bring back a multi-container application (app + database + sidecars) in the c
 
 When you've lost or are rebuilding an entire host, the **Recovery** page has a **Restore entire node** button per node. It executes the runbook's computed order in one action: it recreates and restores **every** service on that node from its latest backup — **databases first** (each proven healthy before anything that depends on it starts), then the applications — snapshotting each service's current state first so a bad restore can roll back. Progress streams live on the page.
 
-**Rebuilding onto a different machine.** *Restore entire node* recreates everything back onto the node it belongs to — which is not much help when that node is the thing you lost. **Rebuild onto another node…** beside it opens the same plan with a target picker: choose any reachable node and the whole runbook executes there instead, in the same proven order, while the original node is left untouched.
+**Rebuilding onto a different machine.** *Restore entire node* recreates everything back onto the node it belongs to — which is not much help when that node is the thing you lost. **Rebuild onto another node…** beside it opens the same plan with a target picker: choose any reachable node and the whole runbook executes there instead, in the same proven order, while the original node is left untouched. The picker starts empty and the original node is not in it: nothing is sent until you choose where the rebuild goes. The services listed in the dialog are the ones that run, on the node the dialog names.
 
 It carries the cross-host options the stack dialog has always had, and for the same reasons: **reconstruct the stack folders** on the new host, **remap the machine IP** (both ends filled in from the two nodes' addresses when you leave them blank — if neither can be derived, the rebuild refuses rather than silently remapping nothing), and **remap the stack paths** to the new machine's layout. Each project's old base directory is read from *its own* recorded layout, because one machine's projects rarely share one; a project that records none keeps its paths rather than failing the rebuild.
 
@@ -272,7 +274,7 @@ The automatic check reports invalid files and compares the service configuration
 
 Anything Compose warns about, such as a variable that isn't set and would become blank, is quoted in the same line. The helper is the official Docker CLI image (a 67 MB download), pinned to one version for every machine. DockBack fetches it when it's needed and removes it again afterwards, unless the machine already had it. If it can't be fetched, the log says the files went unchecked, and the restore carries on.
 
-When the backup holds **no** original compose file (it couldn't be read at backup time), the reconstruction takes the compose file's name instead, but only if Docker Compose accepts it. One that Compose rejects goes beside the folder as `docker-compose.dockback.yml` for you to fix, and the compose file already there (if any) is left alone. A restore that covers only part of a project, because services were left out or have no backup, writes your own files and never a reconstruction of the part.
+When the backup holds **no** original compose file (it couldn't be read at backup time), the reconstruction takes the compose file's name instead, but only if Docker Compose accepts it. One that Compose rejects goes beside the folder as `docker-compose.dockback.yml` for you to fix, and the compose file already there (if any) is left alone. A restore that covers only part of a project, because services were left out or have no backup, puts back your own files where they are missing, leaves a file that is already in the folder as it is, and never writes a reconstruction of the part.
 
 ### What the reconstruction is
 
@@ -306,7 +308,7 @@ When a volume's options included a credential, the backup lists it under **Volum
 
 ### An existing volume is never modified
 
-If the volume already exists but with different options, the restore reports the difference and leaves it alone:
+If the volume already exists but with a different driver or different options, the restore reports the difference and stops before it changes anything:
 
 ```
 Volume: volume app_data exists with different driver options
@@ -314,6 +316,6 @@ Volume: volume app_data exists with different driver options
 — restoring into it would write to the wrong backing store
 ```
 
-Docker offers no way to change a volume's options, and silently reusing one backed by different storage is exactly the wrong-place failure being fixed. The restore continues so the rest of the container comes back; that warning is what tells you which volume needs attention.
+Docker offers no way to change a volume's options, and silently reusing one backed by different storage is exactly the wrong-place failure being fixed. So the container that mounts it is not recreated and none of its data is written: mounting the volume would put the backup's data on that other storage. The same applies when the node does not answer whether the volume exists, and when a volume's credential was withheld and you have not created it by hand yet. Fix or create the volume, then run the restore again. In a stack restore the message names the service; the others are not affected by this check.
 
 Backups taken before this feature recorded no options and restore exactly as they did before.

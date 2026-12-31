@@ -70,7 +70,7 @@ func labelsOfTheDrillsContainer(t *testing.T, recorded map[string]string) map[st
 		t.Fatal(err)
 	}
 
-	_, _, err = VerifyRestoreVolumes(context.Background(), daemonClient, imageTheDrillBoots, recordedInspect, nil, strings.NewReader(""))
+	_, _, err = VerifyRestoreVolumes(context.Background(), daemonClient, imageTheDrillBoots, recordedInspect, nil, strings.NewReader(""), nil)
 
 	if err == nil {
 		t.Fatal("fixture: the stand-in daemon refuses everything after the create, so the drill cannot have passed")

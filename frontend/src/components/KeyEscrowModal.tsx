@@ -11,6 +11,23 @@ import StepUpPrompt from "./StepUpPrompt";
 
 type RecoverInfo = { filename: string; sha256: string; release_url: string; available: boolean } | null;
 
+// What a recovery without DockBack needs beside the key, printed on the sheet.
+// A backup's own key is not in its archive where it can be read: it is in the
+// manifest beside it, so an archive copied alone cannot be opened.
+const RECOVERY_INPUTS = [
+  "WHAT TO KEEP FOR EACH BACKUP — copy the whole folder, not only the .dback:",
+  "  <backup>.dback                        the archive",
+  "  <backup>.dback.manifest.json          its manifest — REQUIRED: it holds the",
+  "     or <backup>.dback.manifest.json.enc   archive's own key, wrapped with the key above",
+  "  <backup>.dback.manifest.json.sig      the manifest's signature (readable form only)",
+  "  An incremental backup also needs every earlier generation it is built on,",
+  "  each with the same files.",
+  "Two kinds need no manifest: backups from before per-backup keys existed, and",
+  "DockBack's own application backups (dockback-config-*.dback).",
+  "A backup made in write-only mode needs the private key from the write-only",
+  "sheet as well.",
+];
+
 function recoverySheet(keyHex: string, fp: string, ephemeral: boolean, rec: RecoverInfo): string {
   return [
     "DockBack — Encryption Key Recovery Sheet",
@@ -40,8 +57,11 @@ function recoverySheet(keyHex: string, fp: string, ephemeral: boolean, rec: Reco
           "",
           "==================================================",
           "RECOVER WITHOUT DOCKBACK",
-          "You do not need DockBack — or Docker — to restore. With the key above, one",
-          "script decrypts any .dback backup on any machine with Python 3.",
+          "You do not need DockBack — or Docker — to restore. With the key above, the",
+          "files listed below and one script, a backup is recovered on any machine",
+          "with Python 3.",
+          "",
+          ...RECOVERY_INPUTS,
           "",
           "Download the recovery script:",
           "  " + rec.release_url,
@@ -52,6 +72,7 @@ function recoverySheet(keyHex: string, fp: string, ephemeral: boolean, rec: Reco
           "  check with:  sha256sum " + rec.filename,
           "",
           "Run:  python3 " + rec.filename + " --key <the master key above> --in <backup>.dback --out backup.tar",
+          "  (the manifest beside the archive is found by itself; --manifest names one elsewhere)",
         ]
       : []),
     "",
@@ -86,7 +107,7 @@ export default function KeyEscrowModal({ open, onClose, onAck }: { open: boolean
   const [woMsg, setWoMsg] = useState("");
 
   useEffect(() => {
-    if (!open) { setKeyHex(""); setConfirmed(false); setDownloaded(false); setErr(""); setKfPass(""); setKfMsg(""); setScriptSaved(false); setStepUp(null); setWoPriv(""); setWoSaved(false); setWoMsg(""); return; }
+    if (!open) { setConfirmingDiscard(false); setKeyHex(""); setConfirmed(false); setDownloaded(false); setErr(""); setKfPass(""); setKfMsg(""); setScriptSaved(false); setStepUp(null); setWoPriv(""); setWoSaved(false); setWoMsg(""); return; }
     api.writeOnlyStatus().then(setWo).catch(() => {});
     api.keyStatus().then((s) => {
       setEphemeral(s.ephemeral); setFp(s.fingerprint);
@@ -162,10 +183,16 @@ export default function KeyEscrowModal({ open, onClose, onAck }: { open: boolean
       "",
       "To restore with it:",
       "  - In DockBack: open the backup, paste this key in the restore panel.",
-      "  - Without DockBack:",
+      "  - Without DockBack (the manifest beside the archive is REQUIRED: it holds",
+      "    the archive's own key, sealed to this private key):",
       "      python3 dockback-recover.py --private-key @privkey.txt \\",
       "        --manifest <archive>.dback.manifest.json \\",
       "        --in <archive>.dback --out restored.tar",
+      "    If the manifest is the sealed form, <archive>.dback.manifest.json.enc,",
+      "    add  --key <master key>  as well: a sealed manifest is opened with the",
+      "    master key, so that restore needs both sheets.",
+      "    An incremental backup also needs every earlier generation it is built",
+      "    on, each with its own manifest.",
       "",
       "Store this separately from your master key sheet.",
     ].join("\n");
@@ -202,9 +229,19 @@ export default function KeyEscrowModal({ open, onClose, onAck }: { open: boolean
     setDownloaded(true);
   };
 
+  // The write-only private key is shown once: closing the dialog drops it and
+  // DockBack cannot show it again. Every way out asks first while the recovery
+  // sheet has not been downloaded; a copy made by hand is confirmed there.
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const onceOnlyKeyUnsaved = woPriv !== "" && !woSaved;
+  const requestClose = () => {
+    if (onceOnlyKeyUnsaved) { setConfirmingDiscard(true); return; }
+    onClose();
+  };
+
   const acknowledge = async () => {
     setBusy(true); setErr("");
-    try { await api.keyAcknowledge(); onAck?.(); onClose(); }
+    try { await api.keyAcknowledge(); onAck?.(); requestClose(); }
     catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -228,15 +265,23 @@ export default function KeyEscrowModal({ open, onClose, onAck }: { open: boolean
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="Back up your encryption key"
-      footer={
+    <Modal open={open} onClose={requestClose} title="Back up your encryption key"
+      footer={confirmingDiscard ? (
         <>
-          <Button variant="ghost" onClick={onClose}>Close</Button>
+          <p role="alert" className="mr-auto max-w-md text-sm text-on-surface">
+            The write-only private key on this screen is shown only once and its recovery sheet has not been downloaded. If you close now without a copy of it, every backup taken from now on cannot be restored.
+          </p>
+          <Button variant="primary" onClick={() => setConfirmingDiscard(false)}>Go back to the key</Button>
+          <Button variant="danger" onClick={onClose}>I have my own copy — close</Button>
+        </>
+      ) : (
+        <>
+          <Button variant="ghost" onClick={requestClose}>Close</Button>
           <Button variant="primary" disabled={!keyHex || !confirmed || busy} onClick={acknowledge}>
             {busy ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />} I've saved it
           </Button>
         </>
-      }
+      )}
     >
       <div className="space-y-4 text-sm">
         <div className="flex items-start gap-2 rounded border border-error/30 bg-error/10 p-3 text-error">

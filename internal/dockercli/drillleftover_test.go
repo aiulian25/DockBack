@@ -299,7 +299,7 @@ func (node *nodeDaemon) aBackupBeginsDuringTheDrill() *[]removal {
 // runAVolumeDrill runs a drill of an application's volumes against the node.
 func (node *nodeDaemon) runAVolumeDrill() {
 	node.t.Helper()
-	_, _, err := VerifyRestoreVolumes(context.Background(), node.client, imageTheDrillBoots, nil, nil, strings.NewReader(""))
+	_, _, err := VerifyRestoreVolumes(context.Background(), node.client, imageTheDrillBoots, nil, nil, strings.NewReader(""), nil)
 	if err == nil {
 		node.t.Fatal("fixture: the stand-in daemon refuses the drill's next step, so the drill cannot have passed")
 	}

@@ -139,3 +139,70 @@ func TestMigrateSkipsAbsentSidecars(t *testing.T) {
 		t.Error("the old archive should have been removed by phase 3")
 	}
 }
+
+// FIX-081. A copy recorded with the object version that holds its bytes is not
+// moved: the move's own write gets a new version, and the catalog would go on
+// naming the old one under the new key.
+func TestAVersionPinnedBackupIsLeftWhereItIs(t *testing.T) {
+	e, local, b, flatKey := migrateFixture(t, ".manifest.json")
+	ctx := context.Background()
+	b.LocationsJSON = `[{"kind":"local","name":"local","type":"local"},{"kind":"dest","dest_id":"d-s3","name":"bucket","type":"s3","version_id":"v1"}]`
+	if err := e.Store.UpdateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+	const newKey = "curio/blog/wordpress/2025-07-05_14-30-22.dback"
+
+	moved, worm, err := e.MigrateBackupLayout(ctx, b, newKey)
+
+	if !errors.Is(err, ErrVersionedLayoutMove) || moved || worm {
+		t.Fatalf("a version-pinned backup must be reported as left in place: moved=%v worm=%v err=%v", moved, worm, err)
+	}
+	row, gerr := e.Store.GetBackup(b.ID)
+	if gerr != nil || row.StorageKey != flatKey {
+		t.Errorf("the catalog must still name the old key: %q %v", row.StorageKey, gerr)
+	}
+	if _, present, _ := local.Stat(ctx, newKey); present {
+		t.Error("an object was written under the new key")
+	}
+	for _, suffix := range []string{"", ".manifest.json"} {
+		if _, present, serr := local.Stat(ctx, flatKey+suffix); !present || serr != nil {
+			t.Errorf("old object %q must be untouched: present=%v err=%v", flatKey+suffix, present, serr)
+		}
+	}
+}
+
+// A copy that never held data does not pin anything: its version, if it has
+// one on record, names nothing that could be read.
+func TestAVersionOnACopyWithoutDataDoesNotStopTheMove(t *testing.T) {
+	e, _, b, _ := migrateFixture(t, ".manifest.json")
+	b.LocationsJSON = `[{"kind":"local","name":"local","type":"local"},{"kind":"dest","dest_id":"d-s3","name":"bucket","type":"s3","status":"failed","version_id":"v1"}]`
+	if err := e.Store.UpdateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+
+	moved, _, err := e.MigrateBackupLayout(context.Background(), b, "curio/blog/wordpress/2025-07-05_14-30-22.dback")
+
+	if err != nil || !moved {
+		t.Errorf("only copies that hold data count: moved=%v err=%v", moved, err)
+	}
+}
+
+// The move decides on the row as the catalog holds it, not as its caller read it.
+func TestAMoveUsesTheRowAsItIsNow(t *testing.T) {
+	e, local, b, flatKey := migrateFixture(t, ".manifest.json")
+	ctx := context.Background()
+	readEarlier := *b
+	b.LocationsJSON = `[{"kind":"local","name":"local","type":"local"},{"kind":"dest","dest_id":"d-s3","name":"bucket","type":"s3","version_id":"v7"}]`
+	if err := e.Store.UpdateBackup(b); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := e.MigrateBackupLayout(ctx, &readEarlier, "curio/blog/wordpress/2025-07-05_14-30-22.dback")
+
+	if !errors.Is(err, ErrVersionedLayoutMove) {
+		t.Fatalf("a copy recorded since the caller read the row must be seen: %v", err)
+	}
+	if _, present, _ := local.Stat(ctx, flatKey); !present {
+		t.Error("the archive was moved on a stale row")
+	}
+}

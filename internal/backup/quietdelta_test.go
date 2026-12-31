@@ -234,7 +234,7 @@ func copyGenerationsOut(t *testing.T, e *Engine, generations ...*store.Backup) s
 
 // offlineChain has the offline tool resolve the chain that ends in tip from the
 // files in folder, and returns where the tool was told to write and what it said.
-func offlineChain(t *testing.T, e *Engine, folder string, tip *store.Backup) (recovered string, output []byte, err error) {
+func offlineChain(t *testing.T, e *Engine, folder string, tip *store.Backup, extraFlags ...string) (recovered string, output []byte, err error) {
 	t.Helper()
 	keyFile := filepath.Join(t.TempDir(), "master.key")
 	if writeErr := os.WriteFile(keyFile, []byte(hex.EncodeToString(e.Key)), 0o600); writeErr != nil {
@@ -243,6 +243,7 @@ func offlineChain(t *testing.T, e *Engine, folder string, tip *store.Backup) (re
 	recovered = filepath.Join(t.TempDir(), "recovered")
 	tool := exec.Command("python3", offlineToolPath, "--key", "@"+keyFile,
 		"--in", filepath.Join(folder, filepath.Base(tip.StorageKey)), "--apply-chain", folder, "--out", recovered)
+	tool.Args = append(tool.Args, extraFlags...)
 	output, err = tool.CombinedOutput()
 	return recovered, output, err
 }

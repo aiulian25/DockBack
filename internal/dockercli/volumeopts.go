@@ -146,15 +146,25 @@ func (e *VolumeOptionsMismatchError) Unwrap() error { return ErrVolumeOptionsMis
 // It never MUTATES an existing volume — Docker offers no way to, and silently
 // reusing one backed by different storage is the exact silent-wrong-place
 // failure being fixed. A mismatch is refused and named.
+//
+// Only the daemon saying "no such volume" is a volume to create (FIX-061). Any
+// other failure to inspect it used to read as absence, so a daemon that did not
+// answer got a create request for a volume that may exist with other storage
+// behind it. That is now an error, and nothing is created.
 func EnsureVolume(ctx context.Context, c *client.Client, name, driver string, opts, labels map[string]string) error {
 	if name == "" {
 		return nil
 	}
-	if existing, err := c.VolumeInspect(ctx, name); err == nil {
-		if diff := diffVolumeOptions(opts, existing.Options); len(diff) > 0 {
+	existing, err := c.VolumeInspect(ctx, name)
+	if err == nil {
+		diff := append(diffVolumeDriver(driver, existing.Driver), diffVolumeOptions(opts, existing.Options)...)
+		if len(diff) > 0 {
 			return &VolumeOptionsMismatchError{Name: name, Diff: diff}
 		}
 		return nil
+	}
+	if !client.IsErrNotFound(err) {
+		return fmt.Errorf("could not check whether volume %s exists, so it was neither created nor used: %w", name, err)
 	}
 	// A volume whose options were partially withheld cannot be recreated
 	// faithfully. Creating it with the credential missing would produce a volume
@@ -166,10 +176,20 @@ func EnsureVolume(ctx context.Context, c *client.Client, name, driver string, op
 			Diff: []string{"its options include a credential that DockBack deliberately does not store; create this volume by hand with its driver options before restoring"},
 		}
 	}
-	_, err := c.VolumeCreate(ctx, volume.CreateOptions{
+	_, err = c.VolumeCreate(ctx, volume.CreateOptions{
 		Name: name, Driver: driver, DriverOpts: opts, Labels: labels,
 	})
 	return err
+}
+
+// diffVolumeDriver reports a volume whose driver is not the recorded one: the
+// same options under another driver are another backing store. A backup that
+// recorded no driver has nothing to disagree about.
+func diffVolumeDriver(want, got string) []string {
+	if want == "" || want == got {
+		return nil
+	}
+	return []string{fmt.Sprintf("driver recorded as %q, host has %q", want, got)}
 }
 
 // diffVolumeOptions lists the recorded options an existing volume does not

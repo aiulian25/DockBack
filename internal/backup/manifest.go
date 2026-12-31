@@ -22,6 +22,13 @@ type Manifest struct {
 	Stack     string   `json:"stack,omitempty"`
 	Service   string   `json:"service,omitempty"`    // compose service name
 	DependsOn []string `json:"depends_on,omitempty"` // compose depends_on (for stack restore order)
+	// ComposeDependsOn is what the stack's own compose files declare, service by
+	// service, read at capture from the files that were captured (FIX-029). A
+	// container started by a tool that sets no depends_on label has nothing in
+	// DependsOn; a restore then orders the stack from this, and so does the
+	// preview of that restore, without either having to open an archive. Absent
+	// on earlier backups, whose restore reads the compose file from the archive.
+	ComposeDependsOn map[string][]string `json:"compose_depends_on,omitempty"`
 
 	// StackWorkingDir + ComposeFile record the container's ON-HOST compose project
 	// layout (from com.docker.compose.project.working_dir / .config_files), so a
@@ -690,8 +697,19 @@ type AppExportRef struct {
 	// itself, without depending on settings that may have changed — or on a
 	// DockBack instance existing at all.
 	VerifyCmd []string `json:"verify_cmd,omitempty"`
+	// User is the user the recipe names (CAP-G). The export ran as it, and the
+	// import and the check run as it too: a recipe is one job done by one
+	// identity, and an import run as the container's default user can fail on
+	// files the application's own account owns, or leave what it writes owned
+	// by somebody the application is not. Empty for a recipe that names none
+	// and for a backup made before this was recorded, which both mean the
+	// container's default user, as before.
+	User string `json:"user,omitempty"`
 	// Cleaned records that the export directory was emptied after this capture
-	// (F151), so the archive states that the plaintext copy did not linger.
+	// (F151). Since FIX-090 the directory is emptied only after the archive is
+	// stored and verified, which is after its own manifest is sealed: the field
+	// is set on the manifest of record in the catalog, and in the archive only
+	// for backups made before that.
 	Cleaned bool `json:"cleaned,omitempty"`
 }
 
@@ -856,6 +874,15 @@ type DBDump struct {
 	// a time-to-live doing its job. Absent on pre-F150 backups, which are judged
 	// by the weaker rule that only an entirely empty Redis is a failure.
 	DumpVolatileKeys int64 `json:"dump_volatile_keys,omitempty"`
+	// DumpVolatileKnown says DumpVolatileKeys was measured and describes the
+	// snapshot, so a zero means "no key carried a TTL" and not "unknown" (the
+	// zero itself is omitted from the JSON). Absent on backups taken before it
+	// was recorded: those are read as known only when the count is above zero.
+	DumpVolatileKnown bool `json:"dump_volatile_known,omitempty"`
+	// DumpKeysUnsteady says the key counts read before and after the snapshot
+	// differed, so the recorded counts do not describe the snapshot exactly and
+	// the volatile split is not used.
+	DumpKeysUnsteady bool `json:"dump_keys_unsteady,omitempty"`
 
 	// Databases, when non-empty, records that this is a PER-DATABASE subset dump
 	// (F8) of just these databases rather than the whole cluster — so restore
@@ -867,6 +894,18 @@ type DBDump struct {
 // hasDumpContract reports whether capture recorded a completeness expectation
 // for this dump (F87 for Postgres, F99 for the rest). Backups written before
 // those features have none, and fall back to the tally taken from the stream.
+// volatileSplitKnown reports whether this record's volatile count can be used as
+// a fact about the snapshot. A count that is negative or larger than the key
+// count is not one, whatever the marker says. A record from before the marker
+// existed is known only when its count is above zero: a zero there may be a
+// measured zero or a count that was never taken, and the two cannot be told apart.
+func (d DBDump) volatileSplitKnown() bool {
+	if d.DumpKeysUnsteady || d.DumpVolatileKeys < 0 || d.DumpVolatileKeys > d.DumpKeys {
+		return false
+	}
+	return d.DumpVolatileKnown || d.DumpVolatileKeys > 0
+}
+
 func (d DBDump) hasDumpContract() bool {
 	return d.DumpPrimaryKeys > 0 || d.DumpForeignKeys > 0 ||
 		d.DumpTables > 0 || d.DumpCollections > 0 || d.DumpKeys > 0
@@ -957,6 +996,10 @@ type SkippedMount struct {
 	// of a shared bind, not data loss. A skip with CoveredBy set is NOT counted
 	// as PARTIAL by the grade/runbook/digest, though it stays listed.
 	CoveredBy string `json:"covered_by,omitempty"`
+	// CoverLapsed is never stored. It is set on a manifest being shown when the
+	// owner that capture recorded no longer gives usable cover (CoverReview.Settle),
+	// and says who was named and why; CoveredBy is then empty.
+	CoverLapsed string `json:"-"`
 }
 
 // Finding severities. Three, deliberately: the register's P0–P3 levels rank

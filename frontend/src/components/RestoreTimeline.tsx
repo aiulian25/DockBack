@@ -10,7 +10,7 @@ import { useMemo, useState } from "react";
 import { failedCopies, goodCopies } from "../lib/backupRows";
 import { ShieldCheck, KeyRound, AlertTriangle, ArrowUpRight, CheckCircle2 } from "lucide-react";
 import { Backup, DrillStatus, fmtBytes } from "../api";
-import { INTEGRITY_VERIFIED_LABEL } from "../lib/verificationScope";
+import { conflictingEvidence, pointState, POINT_STATE_LABEL, type PointState } from "../lib/recoveryEvidence";
 
 // Geometry (px). Even index spacing (a filmstrip) rather than time-proportional
 // so clustered backups never overlap, while still reading oldest→newest L→R.
@@ -38,8 +38,6 @@ function versionLabel(image: string, digest: string): string {
   return sha ? sha.slice(0, 7) : "image";
 }
 
-type PointState = "key" | "degraded" | "drill-failed" | "drilled" | "verified" | "unverified";
-
 interface Pt {
   b: Backup;
   x: number;
@@ -47,37 +45,21 @@ interface Pt {
   digest: string;
   version: string;
   state: PointState;
+  conflict: string; // a passed drill beside a failed integrity check, said and not hidden
   bumped: boolean; // image digest differs from the previous (older) point
   delta: number;   // size_bytes change vs the previous point (0 for the first)
 }
 
-// State priority — worst/most-actionable wins, so a degraded or key-mismatch
-// point never hides behind a green "verified".
-function pointState(b: Backup, drill?: DrillStatus): PointState {
-  if (b.key_mismatch) return "key";
-  if (failedCopies(b).length > 0) return "degraded";
-  if (drill && !drill.ok) return "drill-failed";
-  if (drill && drill.ok) return "drilled";
-  if (b.verified === "verified") return "verified";
-  return "unverified";
-}
-
 const STATE_COLOR: Record<PointState, string> = {
   key: "text-error",
+  "integrity-failed": "text-error",
   degraded: "text-warning",
   "drill-failed": "text-error",
   drilled: "text-success",
   verified: "text-success",
   unverified: "text-on-surface-variant",
 };
-const STATE_LABEL: Record<PointState, string> = {
-  key: "Key mismatch — needs the original encryption key",
-  degraded: "Degraded — an offsite copy is missing",
-  "drill-failed": "Restore drill failed",
-  drilled: "Drill-proven restorable",
-  verified: INTEGRITY_VERIFIED_LABEL,
-  unverified: "Stored, not yet verified",
-};
+const STATE_LABEL = POINT_STATE_LABEL;
 
 export default function RestoreTimeline({ backups, drills, selectedId, onPick }: {
   backups: Backup[];
@@ -100,7 +82,7 @@ export default function RestoreTimeline({ backups, drills, selectedId, onPick }:
       const delta = i > 0 ? b.size_bytes - prevSize : 0;
       prevDigest = digest || prevDigest;
       prevSize = b.size_bytes;
-      return { b, x: PAD_X + i * STEP, image, digest, version: versionLabel(image, digest), state: pointState(b, drills?.[b.id]), bumped, delta };
+      return { b, x: PAD_X + i * STEP, image, digest, version: versionLabel(image, digest), state: pointState(b, drills?.[b.id]), conflict: conflictingEvidence(b, drills?.[b.id]), bumped, delta };
     });
   }, [backups, drills]);
 
@@ -204,6 +186,7 @@ function TimelineTip({ p, drill }: { p: Pt; drill?: DrillStatus }) {
   const failed = failedCopies(p.b).length;
   const stateIcon =
     p.state === "key" ? <KeyRound size={12} className="text-error" /> :
+    p.state === "integrity-failed" ? <AlertTriangle size={12} className="text-error" /> :
     p.state === "degraded" ? <AlertTriangle size={12} className="text-warning" /> :
     p.state === "drill-failed" ? <AlertTriangle size={12} className="text-error" /> :
     p.state === "drilled" ? <ShieldCheck size={12} className="text-success" /> :
@@ -216,6 +199,7 @@ function TimelineTip({ p, drill }: { p: Pt; drill?: DrillStatus }) {
     >
       <div className="font-semibold text-on-surface">{new Date(p.b.created_at * 1000).toLocaleString()}</div>
       <div className="mt-1 flex items-center gap-1.5">{stateIcon}<span className="text-on-surface-variant">{STATE_LABEL[p.state]}</span></div>
+      {p.conflict && <div className="mt-1 text-error">{p.conflict}</div>}
       {p.image && <div className="mt-1 truncate font-mono text-[11px] text-on-surface-variant" title={p.image}>{p.image}</div>}
       {p.bumped && <div className="mt-1 flex items-center gap-1 text-primary"><ArrowUpRight size={11} /> version changed to {p.version}</div>}
       <div className="mt-1 flex items-center justify-between text-on-surface-variant">

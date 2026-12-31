@@ -9,7 +9,6 @@ Each connected server appears as a card showing, at a glance:
 - A **container distribution** hero — the total container count, a health chip ("All containers healthy" or "N stopped"), and a colored bar + legend breaking the total into running / stopped / paused / restarting.
 - **CPU** and **Memory** ring gauges (live load and used memory).
 - An **inventory** grid: images, stacks (with a running/stopped/errored breakdown), volumes, and networks.
-- An **events** footer — a real running count of container/stack/volume/image/network activity DockBack has observed on that node (today, and total since it started watching). This is counted live from the node's Docker event stream, not the daemon's capped in-memory log.
 
 A green/red Wi-Fi indicator shows whether the node is currently reachable, and a status dot turns amber if any containers are unhealthy. Stats refresh in the background so the page stays responsive across many servers. The header shows an **All systems nominal** badge (or how many nodes are reachable) and a **Refresh** button.
 
@@ -26,7 +25,7 @@ Each node card flags containers that could be lost:
 
 Open the node to protect either kind: the node page's coverage banner lists them with a one-click **Protect** (smart defaults + a first backup), and a **Protect all (N)** that clears the whole list in one action.
 
-**Protect all counts actions, not containers.** A compose project is protected **once, as a stack** — one app-consistent schedule target for the whole project — rather than service by service, so a six-service stack is one of the N, not six. That is not just tidier: six separate container targets capture six separate moments, and an application whose database and files must agree cannot be restored from that. Standalone containers are protected individually as before. Anything that fails is named in the result; it is never reported as a clean sweep.
+**Protect all counts actions, not containers.** A compose project is protected **once, as a stack** — one app-consistent schedule target for the whole project — rather than service by service, so a six-service stack is one of the N, not six. That is not just tidier: six separate container targets capture six separate moments, and an application whose database and files must agree cannot be restored from that. Standalone containers are protected individually as before. The result names anything that failed, anything that ended on a schedule that is switched off (with a button to switch that schedule on, which is always your choice), and anything whose first backup did not start because another run was already under way; it is never reported as a clean sweep.
 
 **Ignoring what isn't worth a backup.** Some containers hold nothing you would miss — a model server whose models download again, a cache, a scratch tool. **Ignore** on a banner row, on a stack's row, or in a container's **⋮** menu leaves it out for good: no never-backed-up or stale warning, no alert or digest line, and **Full Server Backup** and whole-server schedules skip it. Ignoring a stack covers every service in it. A schedule that names the container or stack still backs it up, and so does a backup started from its own page. The node page's **Ignored** button, next to **Full Server Backup**, lists everything ignored on that server — including what has since been removed — with **Stop ignoring** to bring it back.
 
@@ -67,6 +66,8 @@ Pick a theme under **Settings → Appearance**: **Midnight** (the default deep b
 The **bell** in the top bar shows the number of **unacknowledged** warnings and criticals. DockBack now *persists* every alert-worthy event — a missed offsite copy, a destination filling up, a failed verification, the master key not confirmed backed up — so a warning is never lost, even when you have **no notification channel configured** or the app restarts.
 
 Click the bell (or open **Logs → Alerts**) to see them. Each row shows a severity chip, the title and message, and how long ago it fired, with an **Acknowledge** button (or **Acknowledge all**). Filter by severity or show only unacknowledged. A recurring condition that you've acknowledged **resurfaces** if it's still happening — so clearing the inbox never hides an ongoing problem — but it won't pile up duplicate rows while it stays unacknowledged.
+
+The bell says **all clear** only when the server has just answered that nothing is waiting. If the count cannot be read it shows a **?**, and a count that could not be refreshed keeps its last number with a **?** beside it. The same goes for the rest of the dashboard: when a server's backup coverage cannot be read, its **unprotected** and **no backup** tiles show **?** instead of 0, and a notice above the cards says what could not be refreshed, with **Try again**.
 
 The inbox complements your notification channels (Gotify, email, webhook, heartbeat): channels push alerts *out*, the inbox keeps a durable record *in* the app. Only warnings and criticals are stored; routine successes stay in the daily digest.
 

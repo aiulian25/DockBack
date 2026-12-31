@@ -214,6 +214,41 @@ func recovererHandler(next http.Handler) http.Handler {
 
 func (s *Server) recoverer(next http.Handler) http.Handler { return recovererHandler(next) }
 
+const (
+	apiPrefix             = "/api/"
+	unknownAPIPathMessage = "no such API path"
+	wrongAPIMethodMessage = "this API path does not take that method"
+)
+
+var routedAPIMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+
+// unmatchedAPI answers a request under the API prefix that no route took. It
+// used to fall through to the page shell, so a client asking for an operation
+// this build does not have was answered 200 with HTML and read that as success.
+func unmatchedAPI(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routed := methodsRoutedFor(mux, r)
+		if len(routed) == 0 {
+			errJSON(w, http.StatusNotFound, unknownAPIPathMessage)
+			return
+		}
+		w.Header().Set("Allow", strings.Join(routed, ", "))
+		errJSON(w, http.StatusMethodNotAllowed, wrongAPIMethodMessage)
+	})
+}
+
+func methodsRoutedFor(mux *http.ServeMux, r *http.Request) []string {
+	var routed []string
+	for _, method := range routedAPIMethods {
+		probe := r.Clone(r.Context())
+		probe.Method = method
+		if _, pattern := mux.Handler(probe); strings.HasPrefix(pattern, method+" ") {
+			routed = append(routed, method)
+		}
+	}
+	return routed
+}
+
 // spaHandler serves embedded static files, falling back to index.html so the
 // React single-page app handles client-side routing.
 //

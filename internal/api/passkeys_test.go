@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,7 +22,9 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
 
+	"dockback/internal/config"
 	"dockback/internal/crypto"
+	"dockback/internal/store"
 )
 
 const (
@@ -50,8 +54,11 @@ type softwarePasskey struct {
 	userHandle   string
 	origin       string // where it believes it is
 	userVerified bool   // whether it checked the person
-	synced       bool
-	aaguid       []byte
+	// backupEligible is fixed when the passkey is made; backedUp is what it
+	// reports each time it is used, and can change.
+	backupEligible bool
+	backedUp       bool
+	aaguid         []byte
 }
 
 func newSoftwarePasskey(t *testing.T) *softwarePasskey {
@@ -63,7 +70,7 @@ func newSoftwarePasskey(t *testing.T) *softwarePasskey {
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
 	aaguid, _ := hex.DecodeString(strings.ReplaceAll(onePasswordAAGUID, "-", ""))
-	return &softwarePasskey{key: key, id: id, origin: passkeyTestURL, userVerified: true, synced: true, aaguid: aaguid}
+	return &softwarePasskey{key: key, id: id, origin: passkeyTestURL, userVerified: true, backupEligible: true, backedUp: true, aaguid: aaguid}
 }
 
 func (p *softwarePasskey) header(t *testing.T, rpID string, extra byte) []byte {
@@ -72,8 +79,11 @@ func (p *softwarePasskey) header(t *testing.T, rpID string, extra byte) []byte {
 	if p.userVerified {
 		flags |= flagUserVerified
 	}
-	if p.synced {
-		flags |= flagBackupEligible | flagBackedUp
+	if p.backupEligible {
+		flags |= flagBackupEligible
+	}
+	if p.backedUp {
+		flags |= flagBackedUp
 	}
 	rpHash := sha256.Sum256([]byte(rpID))
 	counter := make([]byte, 4)
@@ -158,7 +168,11 @@ func (p *softwarePasskey) credential(t *testing.T, response map[string]any) json
 // bound to passkeyTestURL.
 func passkeyServer(t *testing.T) *Server {
 	t.Helper()
-	s := newTestServer(t)
+	return passkeyServerOn(t, newTestServer(t))
+}
+
+func passkeyServerOn(t *testing.T, s *Server) *Server {
+	t.Helper()
 	hash, err := crypto.HashPassword(passkeyTestPassword)
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +256,12 @@ func TestPasskeysNeedANameOverHTTPS(t *testing.T) {
 		"ftp://dockback.example.org":        {unavailable: passkeyReasonInvalid},
 		"http://localhost:28734":            {rpID: "localhost", origin: "http://localhost:28734"},
 		"https://dockback.example.org/app/": {rpID: "dockback.example.org", origin: "https://dockback.example.org"},
+		"https://dockback.example.org:443":  {rpID: "dockback.example.org", origin: "https://dockback.example.org"},
+		"https://dockback.example.org:8443": {rpID: "dockback.example.org", origin: "https://dockback.example.org:8443"},
+		"https://dockback.example.org:80":   {rpID: "dockback.example.org", origin: "https://dockback.example.org:80"},
+		"http://localhost":                  {rpID: "localhost", origin: "http://localhost"},
+		"http://localhost:80":               {rpID: "localhost", origin: "http://localhost"},
+		"http://localhost:443":              {rpID: "localhost", origin: "http://localhost:443"},
 	}
 	for url, want := range cases {
 		rpID, origin, unavailable := passkeyRelyingParty(url)
@@ -289,6 +309,163 @@ func TestAddingAPasskeyAndSigningInWithIt(t *testing.T) {
 	}
 	if !audited {
 		t.Error("a passkey sign-in must be audited as one")
+	}
+}
+
+// A public URL that spells out the default port is the same address to a
+// browser, which reports its origin without it. The passkey buttons compare the
+// two exactly, and the browser signs the short form.
+func TestAPublicURLWithItsDefaultPortStillOffersPasskeys(t *testing.T) {
+	s := passkeyServer(t)
+	s.passkeys = newPasskeyService(passkeyTestURL + ":443")
+	p := newSoftwarePasskey(t)
+
+	if rec, out := addPasskey(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("add: %d %v", rec.Code, out)
+	}
+	_, status := call(t, passkeyCall{handler: s.handlePasskeyStatus, method: "GET"})
+	if status["offered"] != true || status["origin"] != passkeyTestURL {
+		t.Fatalf("the sign-in page must be told the address the browser reports: %v", status)
+	}
+	_, listed := call(t, passkeyCall{handler: s.handleListPasskeys, method: "GET", signedIn: true})
+	if listed["origin"] != passkeyTestURL {
+		t.Fatalf("the passkey card must be told the address the browser reports: %v", listed)
+	}
+	if rec, out := signInWith(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("sign-in: %d %v", rec.Code, out)
+	}
+}
+
+// Only a credential DockBack already holds is "already added". A write that
+// failed is said to have failed: the owner's device made a passkey DockBack
+// does not have, and "already added" would tell them it works.
+func TestAPasskeyThatCouldNotBeSavedIsNotCalledADuplicate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "passkeys.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	s := passkeyServerOn(t, &Server{store: st, cfg: &config.Config{}, guard: newLoginGuard(st)})
+	p := newSoftwarePasskey(t)
+
+	if rec, out := addPasskey(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("first add: %d %v", rec.Code, out)
+	}
+	rec, out := addPasskey(t, s, p)
+	if rec.Code != http.StatusConflict || out["error"] != passkeyAlreadyAdded {
+		t.Fatalf("the same passkey again must be a conflict: %d %v", rec.Code, out)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER refuse BEFORE INSERT ON passkeys BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, out = addPasskey(t, s, newSoftwarePasskey(t))
+	if rec.Code != http.StatusInternalServerError || out["error"] != passkeyNotSaved {
+		t.Fatalf("a failed save must say it failed, without the database's words: %d %v", rec.Code, out)
+	}
+	rows, _ := s.store.ListPasskeys(1)
+	if len(rows) != 1 {
+		t.Fatalf("only the first passkey is stored, got %d", len(rows))
+	}
+	added := 0
+	audit, _ := s.store.ListAudit(50)
+	for _, a := range audit {
+		if a.Action == "account.passkey.add" {
+			added++
+		}
+	}
+	if added != 1 {
+		t.Fatalf("only the stored passkey is audited as added, got %d", added)
+	}
+}
+
+func listedPasskey(t *testing.T, s *Server) map[string]any {
+	t.Helper()
+	rec, listed := call(t, passkeyCall{handler: s.handleListPasskeys, method: "GET", signedIn: true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list: %d %v", rec.Code, listed)
+	}
+	passkeys := listed["passkeys"].([]any)
+	if len(passkeys) != 1 {
+		t.Fatalf("one passkey expected, got %d", len(passkeys))
+	}
+	return passkeys[0].(map[string]any)
+}
+
+// A passkey that can be backed up says each time it is used whether it is. The
+// badge shows what it said last, not what it said the day it was added.
+func TestThePasskeyBadgeFollowsTheLastReportedBackupState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "passkeys.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := passkeyServerOn(t, &Server{store: st, cfg: &config.Config{}, guard: newLoginGuard(st)})
+	t.Cleanup(func() { s.store.Close() })
+	p := newSoftwarePasskey(t)
+	p.backedUp = false
+
+	if rec, added := addPasskey(t, s, p); rec.Code != http.StatusOK || added["synced"] != false {
+		t.Fatalf("a passkey not backed up yet must be added without the badge: %d %v", rec.Code, added)
+	}
+
+	p.backedUp = true
+	if rec, out := signInWith(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("sign-in once backed up: %d %v", rec.Code, out)
+	}
+	if listedPasskey(t, s)["synced"] != true {
+		t.Fatal("a passkey that reported it is backed up must show the badge")
+	}
+
+	st.Close()
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.store, s.guard = reopened, newLoginGuard(reopened)
+	if listedPasskey(t, s)["synced"] != true {
+		t.Fatal("the reported state must survive a restart")
+	}
+
+	p.backedUp = false
+	if rec, out := signInWith(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("sign-in once no longer backed up: %d %v", rec.Code, out)
+	}
+	if listedPasskey(t, s)["synced"] != false {
+		t.Fatal("a passkey that reported it is no longer backed up must lose the badge")
+	}
+}
+
+// A passkey bound to one device never gets the badge, and a stored record that
+// cannot be read is listed without it instead of failing the list.
+func TestAPasskeyWithoutAReadableBackupStateShowsNoBadge(t *testing.T) {
+	s := passkeyServer(t)
+	p := newSoftwarePasskey(t)
+	p.backupEligible, p.backedUp = false, false
+
+	if rec, added := addPasskey(t, s, p); rec.Code != http.StatusOK || added["synced"] != false {
+		t.Fatalf("add: %d %v", rec.Code, added)
+	}
+	if rec, out := signInWith(t, s, p); rec.Code != http.StatusOK {
+		t.Fatalf("sign-in: %d %v", rec.Code, out)
+	}
+	listed := listedPasskey(t, s)
+	if listed["synced"] != false {
+		t.Fatal("a device-bound passkey must not show the badge")
+	}
+
+	if err := s.store.RecordPasskeyUse(listed["id"].(string), "not a credential record", 1); err != nil {
+		t.Fatal(err)
+	}
+	if listedPasskey(t, s)["synced"] != false {
+		t.Fatal("an unreadable record must be listed without the badge")
 	}
 }
 

@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/docker/docker/client"
 
 	"dockback/internal/dockercli"
+	"dockback/internal/store"
 )
 
 // Export-directory cleanup after an app-native capture (F151).
@@ -31,9 +33,12 @@ import (
 //     directory makes the next run a full re-export. On a small archive that is
 //     nothing; on a very large one it is real time, and only the operator knows
 //     which they have.
-//   - It runs ONLY after the export has been captured successfully. On every
-//     failure path the directory is left exactly as it was, because a half-made
-//     backup is not a reason to delete the thing it was made from.
+//   - It runs ONLY once the archive holding the export is stored, has passed
+//     verification, and that verdict is in the catalog (FIX-090). It used to run
+//     as soon as the export was in the spool, long before the upload: a
+//     destination that then refused the write left neither the spool, which a
+//     failed run removes, nor the export. On every failure path, and on a
+//     canceled run, the directory is left exactly as it was.
 //   - DockBack builds the command itself from the profile's own directory, with
 //     the path validated first. It is deliberately NOT a free-text command in a
 //     preset: "run this rm as root inside the container" is not a setting that
@@ -109,6 +114,62 @@ func cleanableExportDir(dir string) (string, error) {
 		return "", fmt.Errorf("refusing to empty %q — it is a top-level directory, not an export directory", clean)
 	}
 	return clean, nil
+}
+
+// capturedExport is an export directory a run has captured and been asked to
+// empty once its backup is safe.
+type capturedExport struct {
+	cli         *client.Client
+	containerID string
+	dir         string
+	user        string
+}
+
+// concludeExportCleanup empties a captured export directory at the end of a
+// run, if the run was asked to and the backup has earned it: b is verified only
+// when the archive was stored, read back, and the verdict saved. Anything less,
+// and the export may be the only other copy of what the run captured.
+func (e *Engine) concludeExportCleanup(ctx context.Context, b *store.Backup, captured *capturedExport) {
+	if captured == nil {
+		return
+	}
+	if b.Verified != verifiedOK {
+		e.logf(b.ID, "WARN", "The export directory %s was NOT emptied: this backup is not on record as stored and verified, so the export is kept", captured.dir)
+		return
+	}
+	if ctx.Err() != nil {
+		e.logf(b.ID, "WARN", "The export directory %s was NOT emptied: the run was stopped before it could be (%v)", captured.dir, ctx.Err())
+		return
+	}
+	if !e.cleanupExportDir(ctx, captured.cli, captured.containerID, captured.dir, captured.user, b.ID) {
+		return
+	}
+	e.recordExportCleaned(b)
+}
+
+// recordExportCleaned states on the manifest of record that the export directory
+// was emptied. The archive's own manifest was sealed before that could be known,
+// so it does not say so; archives from before FIX-090 do, in the same field.
+func (e *Engine) recordExportCleaned(b *store.Backup) {
+	err := e.Store.ReviseBackupManifest(b.ID, func(stored string) (string, error) {
+		man := &Manifest{}
+		if err := unmarshal(stored, man); err != nil {
+			return "", err
+		}
+		if man.AppExport == nil {
+			return stored, nil
+		}
+		man.AppExport.Cleaned = true
+		revised, err := json.MarshalIndent(man, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		b.ManifestJSON = string(revised)
+		return b.ManifestJSON, nil
+	})
+	if err != nil {
+		e.logf(b.ID, "WARN", "The export directory was emptied, but that could not be added to the stored manifest: %v", err)
+	}
 }
 
 // cleanupExportDir empties the contents of a captured export directory, leaving
