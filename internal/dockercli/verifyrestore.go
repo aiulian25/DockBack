@@ -131,39 +131,66 @@ func drillBootWait() time.Duration {
 // can show the value a drill will actually use (F30).
 func DrillBootWaitSeconds() int { return int(drillBootWait() / time.Second) }
 
-// VerifyRestoreVolumes test-restores a volume/app backup into a THROWAWAY, fully
-// isolated container — proving the app actually reconstitutes from its captured
-// volume data, not just that the archive decompresses (F5). It extracts the
-// volume payload into FRESH anonymous volumes at the recorded mount destinations
-// (never the real named volumes or host binds), boots the recorded image with the
-// backup's own Config (env/cmd/entrypoint/healthcheck, so it starts realistically)
-// but a LOCKED-DOWN HostConfig — network "none", no host mounts, no inherited
-// privileges/capabilities/devices, no restart loop, no published ports — waits
-// briefly for it to come up healthy/running, then force-removes the container AND
-// its anonymous volumes. Returns a short human summary. dests are the mount
-// destinations to (re)create as throwaway volumes: the directories the volume
-// payload fills. volTar is nil when the backup holds none. files are the mounts
-// whose root is a single file, written into the throwaway's own filesystem.
-func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, inspectJSON []byte, dests []string, volTar io.Reader, files []DrillFile) (string, []string, error) {
-	if image == "" {
-		return "", nil, fmt.Errorf("no image recorded for this backup — cannot boot a test-restore")
+// DrillApp is what a drill boots one throwaway container from. Directories are
+// the mount destinations to (re)create as throwaway volumes: the directories
+// the volume payload fills. Payload is nil when the backup holds none. Files
+// are the mounts whose root is a single file, written into the throwaway's own
+// filesystem. Seat is nil for a container that boots alone, with no network.
+// EmptyBeforeStart are folders emptied once the payload is in place: the data
+// directory of a database whose dump is imported after the start, which the
+// engine must find empty to initialise.
+type DrillApp struct {
+	Image            string
+	InspectJSON      []byte
+	Directories      []string
+	Payload          io.Reader
+	Files            []DrillFile
+	Seat             *DrillSeat
+	EmptyBeforeStart []string
+}
+
+// DrillContainer is a throwaway container a drill has started. Env is the
+// environment it ACTUALLY booted with, read back from the daemon rather than
+// assumed from what was asked for (#38): when the recorded inspect does not
+// parse, the drill boots with no environment at all and looks exactly as
+// healthy.
+type DrillContainer struct {
+	ID     string
+	Env    []string
+	remove func()
+}
+
+// Remove force-removes the container and its anonymous volumes, and then the
+// image a drill pulled for it when nothing else uses that image.
+func (started *DrillContainer) Remove() { started.remove() }
+
+// StartDrillApp test-restores a volume/app backup into a THROWAWAY container,
+// to prove the app actually reconstitutes from its captured volume data, not
+// just that the archive decompresses (F5). It extracts the volume payload into
+// FRESH anonymous volumes at the recorded mount destinations (never the real
+// named volumes or host binds) and boots the recorded image with the backup's
+// own Config (env/cmd/entrypoint/healthcheck, so it starts realistically) but a
+// LOCKED-DOWN HostConfig: no network, or only the drill's own closed one, no
+// host mounts, no inherited privileges/capabilities/devices, no restart loop,
+// no published ports. The caller judges the boot (WaitDrillBoot) and removes
+// the container, which takes its anonymous volumes with it.
+func StartDrillApp(ctx context.Context, c *client.Client, app DrillApp) (*DrillContainer, error) {
+	if app.Image == "" {
+		return nil, fmt.Errorf("no image recorded for this backup — cannot boot a test-restore")
 	}
-	drillImage, err := EnsureDrillImage(ctx, c, image)
+	drillImage, err := EnsureDrillImage(ctx, c, app.Image)
 	if err != nil {
-		return "", nil, fmt.Errorf("pull %s: %w", image, err)
+		return nil, fmt.Errorf("pull %s: %w", app.Image, err)
 	}
-	// #36: before the container's removal defer, so it runs last.
-	var drillContainerID string
-	defer func() { ReleaseDrillImage(ctx, c, drillImage, drillContainerID) }()
 
 	// Start from just the image + our sidecar marker, then layer on ONLY the safe
 	// parts of the recorded config so the app boots the way it really does. The
 	// HostConfig is built fresh and locked down — we never reuse the original's
 	// binds, privileges, capabilities, devices, or restart policy.
-	cfg := &container.Config{Image: image, Labels: sidecarLabels()}
-	if len(inspectJSON) > 0 {
+	cfg := &container.Config{Image: app.Image, Labels: sidecarLabels()}
+	if len(app.InspectJSON) > 0 {
 		var insp types.ContainerJSON
-		if json.Unmarshal(inspectJSON, &insp) == nil && insp.Config != nil {
+		if json.Unmarshal(app.InspectJSON, &insp) == nil && insp.Config != nil {
 			cfg.Env = insp.Config.Env
 			cfg.Cmd = insp.Config.Cmd
 			cfg.Entrypoint = insp.Config.Entrypoint
@@ -176,9 +203,9 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 	// Fresh ANONYMOUS volumes at each recorded destination — Docker materializes
 	// them on create; the tar payload is extracted into them below. This is what
 	// keeps the drill off the real named volumes and host bind paths.
-	if len(dests) > 0 {
-		cfg.Volumes = make(map[string]struct{}, len(dests))
-		for _, d := range dests {
+	if len(app.Directories) > 0 {
+		cfg.Volumes = make(map[string]struct{}, len(app.Directories))
+		for _, d := range app.Directories {
 			if d != "" {
 				cfg.Volumes[d] = struct{}{}
 			}
@@ -186,48 +213,55 @@ func VerifyRestoreVolumes(ctx context.Context, c *client.Client, image string, i
 	}
 
 	name, drillOver := nameDrillUnderWay()
-	defer drillOver()
 	hostCfg := &container.HostConfig{
-		NetworkMode:   "none", // fully isolated — no access to the real stack or the internet
+		NetworkMode:   app.Seat.networkMode(), // no network, or only the drill's own
 		AutoRemove:    false,
 		RestartPolicy: container.RestartPolicy{Name: "no"}, // no crash-loop; a clean exit signal
 		// Binds / Mounts deliberately empty — no host data, ever.
 		Resources: drillResources(),
 	}
-	created, err := c.ContainerCreate(ctx, cfg, hostCfg, nil, nil, name)
+	created, err := c.ContainerCreate(ctx, cfg, hostCfg, app.Seat.endpoints(), nil, name)
 	if err != nil {
-		return "", nil, fmt.Errorf("create throwaway app: %w", err)
+		drillOver()
+		ReleaseDrillImage(ctx, c, drillImage, "")
+		return nil, fmt.Errorf("create throwaway app: %w", err)
 	}
 	id := created.ID
-	drillContainerID = id
-	defer endDrillContainer(c, id, name, drillOver)
+	// #36: the image goes after the container: an image is never removable
+	// while the container built on it still exists.
+	started := &DrillContainer{ID: id, Env: cfg.Env, remove: func() {
+		endDrillContainer(c, id, name, drillOver)
+		drillOver()
+		ReleaseDrillImage(ctx, c, drillImage, id)
+	}}
 
 	// Extract the captured volume payload into the throwaway's fresh volumes via the
 	// same --volumes-from tar path a real restore uses. A corrupt/short payload
 	// fails here.
-	if volTar != nil {
-		if err := UntarToVolumes(ctx, c, id, volTar); err != nil {
-			return "", nil, fmt.Errorf("volume data failed to extract into a fresh volume: %w", err)
+	if app.Payload != nil {
+		if err := UntarToVolumes(ctx, c, id, app.Payload); err != nil {
+			started.Remove()
+			return nil, fmt.Errorf("volume data failed to extract into a fresh volume: %w", err)
 		}
 	}
-	if err := stageDrillFiles(ctx, c, id, files); err != nil {
-		return "", nil, err
+	if err := stageDrillFiles(ctx, c, id, app.Files); err != nil {
+		started.Remove()
+		return nil, err
 	}
-
+	for _, folder := range app.EmptyBeforeStart {
+		if err := WipeDir(ctx, c, id, folder); err != nil {
+			started.Remove()
+			return nil, err
+		}
+	}
 	if err := c.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
-		return "", nil, fmt.Errorf("throwaway app did not start: %w", err)
+		started.Remove()
+		return nil, fmt.Errorf("throwaway app did not start: %w", err)
 	}
-	// #38: the environment the throwaway ACTUALLY booted with, read back from the
-	// daemon rather than assumed from what was asked for. cfg.Env above is set
-	// only when the recorded inspect parses; if it did not, the drill boots with
-	// no environment at all and looks exactly as healthy — which is R5 §4.2's
-	// shape, a service running with none of its variables.
-	bootEnv := cfg.Env
 	if insp, ierr := c.ContainerInspect(ctx, id); ierr == nil && insp.Config != nil {
-		bootEnv = insp.Config.Env
+		started.Env = insp.Config.Env
 	}
-	summary, err := waitBootProof(ctx, c, id)
-	return summary, bootEnv, err
+	return started, nil
 }
 
 // DrillFile is one mount of the backup whose root is a single file. A drill
@@ -368,10 +402,17 @@ func TakeDrillsLeftBehindAmong(listed []*Container) bool {
 	return found
 }
 
-// waitBootProof polls a throwaway app until a terminal verdict (see bootVerdict)
+// WaitDrillBoot polls a throwaway app until a terminal verdict (see bootVerdict)
 // or the boot deadline.
-func waitBootProof(ctx context.Context, c *client.Client, id string) (string, error) {
-	deadline := time.Now().Add(drillBootWait())
+func WaitDrillBoot(ctx context.Context, c *client.Client, id string) (string, error) {
+	return waitBootProof(ctx, c, id, func(string, time.Duration) bool { return false })
+}
+
+// waitBootProof ends the wait early, with the verdict of a deadline, once
+// longEnough says so for the health status and the time waited so far.
+func waitBootProof(ctx context.Context, c *client.Client, id string, longEnough func(healthStatus string, waited time.Duration) bool) (string, error) {
+	began := time.Now()
+	deadline := began.Add(drillBootWait())
 	for {
 		atDeadline := time.Now().After(deadline)
 		insp, err := c.ContainerInspect(ctx, id)
@@ -381,7 +422,8 @@ func waitBootProof(ctx context.Context, c *client.Client, id string) (string, er
 			if st.Health != nil {
 				hs = st.Health.Status
 			}
-			if summary, done, verr := bootVerdict(hs, st.Running, st.Restarting, st.ExitCode, atDeadline); done {
+			judgedNow := atDeadline || longEnough(hs, time.Since(began))
+			if summary, done, verr := bootVerdict(hs, st.Running, st.Restarting, st.ExitCode, judgedNow); done {
 				// F91: a failed drill used to report only "container exited on boot
 				// (code 1)", which says nothing about WHY. The app's own last words
 				// usually do — and a drill result is recorded and alerted, so the

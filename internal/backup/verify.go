@@ -528,137 +528,11 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 	if reason := e.drillSkipReason(man); reason != "" {
 		return false, reason
 	}
-	// The drill reads this backup and, for a delta, every generation under it, so
-	// all of them are held until it returns (DBC-005).
-	release, lerr := e.leaseChain(readerDrill, b)
-	if lerr != nil {
-		return false, "archive unreadable: " + lerr.Error()
+	material, failure := e.readDrillMaterial(ctx, b, man)
+	if failure != "" {
+		return false, failure
 	}
-	defer release()
-	// Any copy that passes its integrity check, local first: a backup adopted from a
-	// destination, or one whose local copy is gone, is as drillable as any other.
-	rc, err := e.openVerified(ctx, b, "")
-	if err != nil {
-		return false, "archive unreadable: " + err.Error()
-	}
-	ak, err := e.archiveKey(man)
-	if err != nil {
-		rc.Close()
-		return false, "archive key: " + err.Error()
-	}
-	stream, err := openArchiveStream(ctx, rc, ak, man.Format.Algorithm)
-	if err != nil {
-		return false, "decompress: " + err.Error()
-	}
-	defer stream.Close()
-	// A delta's payload is only what changed, so its volumes are put together from
-	// the chain below, after this walk has checked the delta's own bytes.
-	payloadMember := volPayloadMember(man)
-	plan := planDrill(man)
-	spoolPayload := plan.needsPayload() && !man.Incremental
-	fileMembers := map[string][]byte{}
-
-	// One tar walk: authenticate every entry, hash the volume payload, and spool
-	// DB dumps to disk (they're small — MB) for test-restore after the walk.
-	tr := tar.NewReader(stream)
-	volSHA := ""
-	var volTmp string       // spooled volumes.tar (for the F5 volume boot) — cleaned up below
-	var inspectBytes []byte // config/inspect.json (to boot the throwaway app the way it really runs)
-	type dbFile struct{ svc, tmp, engine string }
-	var dumps []dbFile
-	defer func() {
-		for _, d := range dumps {
-			os.Remove(d.tmp)
-		}
-		if volTmp != "" {
-			os.Remove(volTmp)
-		}
-	}()
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return false, "archive incomplete (corruption/tamper): " + err.Error()
-		}
-		switch {
-		case hdr.Name == payloadMember:
-			// Hash the payload (checksum proof) and, when the backup actually has
-			// volumes, ALSO spool it to disk in this single decrypt pass so we can
-			// boot it in an isolated throwaway container after the walk (F5).
-			vh := sha256.New()
-			var dst io.Writer = vh
-			if spoolPayload {
-				f, ferr := os.CreateTemp(e.WorkDir, "drillvol-*")
-				if ferr != nil {
-					return false, "temp file: " + ferr.Error()
-				}
-				volTmp = f.Name()
-				if _, cerr := io.Copy(io.MultiWriter(f, vh), tr); cerr != nil {
-					f.Close()
-					return false, "reading volume payload: " + cerr.Error()
-				}
-				f.Close()
-			} else {
-				if _, err := io.Copy(dst, tr); err != nil {
-					return false, "reading volume payload: " + err.Error()
-				}
-			}
-			if man.VolumesSHA256 != "" {
-				volSHA = fmt.Sprintf("%x", vh.Sum(nil))
-			}
-		case hdr.Name == "config/inspect.json":
-			data, rerr := io.ReadAll(tr)
-			if rerr != nil {
-				return false, "reading container config: " + rerr.Error()
-			}
-			inspectBytes = data
-		case plan.holdsFileAt(hdr.Name):
-			content, rerr := readFileMember(tr)
-			if rerr != nil {
-				return false, "reading " + hdr.Name + ": " + rerr.Error()
-			}
-			fileMembers[hdr.Name] = content
-		case strings.HasPrefix(hdr.Name, "db/"):
-			f, ferr := os.CreateTemp(e.WorkDir, "drill-*")
-			if ferr != nil {
-				return false, "temp file: " + ferr.Error()
-			}
-			_, cerr := io.Copy(f, tr)
-			f.Close()
-			if cerr != nil {
-				return false, "reading database dump: " + cerr.Error()
-			}
-			svc := strings.TrimPrefix(hdr.Name, "db/")
-			if i := strings.LastIndexByte(svc, '.'); i > 0 {
-				svc = svc[:i] // strip the dump extension (.sql/.archive/.rdb) for a clean label
-			}
-			dumps = append(dumps, dbFile{svc: svc, tmp: f.Name(), engine: dbEngineForEntry(man, hdr.Name)})
-		default:
-			if _, err := io.Copy(io.Discard, tr); err != nil {
-				return false, "archive incomplete (corruption/tamper): " + err.Error()
-			}
-		}
-	}
-
-	if man.VolumesSHA256 != "" && volSHA != man.VolumesSHA256 {
-		return false, "volume payload checksum mismatch (corruption/tamper)"
-	}
-	if plan.needsPayload() && man.Incremental {
-		merged, merr := e.materializeChainVolumes(ctx, b, man)
-		if merr != nil {
-			return false, "the backup chain could not be put together: " + merr.Error()
-		}
-		volTmp = merged
-	}
-	if plan.needsPayload() && volTmp == "" {
-		return false, "the manifest lists volumes but the archive holds no " + payloadMember
-	}
-	stagedFiles, missingFile := plan.stagedFiles(fileMembers)
-	if missingFile != "" {
-		return false, missingFile
-	}
+	defer material.discard()
 	hasVol := len(man.Volumes) > 0
 	image := drillImageRef(man)
 
@@ -672,32 +546,27 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 	// throwaway volume and boot an isolated copy of the container to prove the app
 	// actually comes back, not just that the archive is intact.
 	if hasVol {
-		payload, closePayload, oerr := openDrillPayload(volTmp)
-		if oerr != nil {
-			return false, "reopening volume payload: " + oerr.Error()
-		}
-		summary, bootEnv, verr := dockercli.VerifyRestoreVolumes(ctx, cli, image, inspectBytes, plan.directories, payload, stagedFiles)
-		closePayload()
+		summary, bootEnv, verr := e.bootDrilledApp(ctx, cli, b, man, material)
 		if verr != nil {
 			return false, "volume restore did not boot: " + verr.Error()
 		}
 		parts = append(parts, "volumes: "+summary)
-		if len(stagedFiles) > 0 {
-			parts = append(parts, fmt.Sprintf("%d single-file mount(s) put in place", len(stagedFiles)))
+		if len(material.files) > 0 {
+			parts = append(parts, fmt.Sprintf("%d single-file mount(s) put in place", len(material.files)))
 		}
 		// #38: the drill boots the throwaway from the recorded configuration, so
 		// its environment is the same claim a real restore makes. Checking it here
 		// costs nothing and catches the case where the recorded inspect did not
 		// parse and the app booted with no environment at all — which looks
 		// exactly as healthy.
-		if envNote, ok := drillEnvVerdict(man, dockercli.ContainerEnv(inspectBytes), bootEnv); !ok {
+		if envNote, ok := drillEnvVerdict(man, dockercli.ContainerEnv(material.inspect), bootEnv); !ok {
 			return false, envNote
 		} else if envNote != "" {
 			parts = append(parts, envNote)
 		}
 	}
 
-	for _, d := range dumps {
+	for _, d := range material.dumps {
 		f, oerr := os.Open(d.tmp)
 		if oerr != nil {
 			return false, "reopening dump: " + oerr.Error()
@@ -716,6 +585,167 @@ func (e *Engine) DrillBackup(ctx context.Context, b *store.Backup) (bool, string
 		parts = append(parts, "booted by tag "+image+", which may have changed since this backup")
 	}
 	return true, strings.Join(parts, "; ")
+}
+
+// drillDump is one database dump of a backup, spooled for a drill.
+type drillDump struct{ svc, tmp, engine, member string }
+
+// drillMaterial is everything a drill takes out of one backup's archive in its
+// single pass: what to put where, the recorded container configuration, the
+// spooled volume payload ("" when the backup holds none) and the dumps.
+type drillMaterial struct {
+	plan    drillPlan
+	inspect []byte
+	volumes string
+	files   []dockercli.DrillFile
+	dumps   []drillDump
+	release func()
+}
+
+// discard removes the spooled files and gives the archive back.
+func (material *drillMaterial) discard() {
+	for _, dump := range material.dumps {
+		os.Remove(dump.tmp)
+	}
+	if material.volumes != "" {
+		os.Remove(material.volumes)
+	}
+	material.release()
+}
+
+// readDrillMaterial reads a backup for a drill, authenticating every entry and
+// checking the volume payload against its recorded checksum. failure says what
+// is wrong with the archive; the caller discards what is returned without one.
+func (e *Engine) readDrillMaterial(ctx context.Context, b *store.Backup, man *Manifest) (*drillMaterial, string) {
+	// The drill reads this backup and, for a delta, every generation under it, so
+	// all of them are held until it returns (DBC-005).
+	release, lerr := e.leaseChain(readerDrill, b)
+	if lerr != nil {
+		return nil, "archive unreadable: " + lerr.Error()
+	}
+	material := &drillMaterial{release: release}
+	complete := false
+	defer func() {
+		if !complete {
+			material.discard()
+		}
+	}()
+	// Any copy that passes its integrity check, local first: a backup adopted from a
+	// destination, or one whose local copy is gone, is as drillable as any other.
+	rc, err := e.openVerified(ctx, b, "")
+	if err != nil {
+		return nil, "archive unreadable: " + err.Error()
+	}
+	ak, err := e.archiveKey(man)
+	if err != nil {
+		rc.Close()
+		return nil, "archive key: " + err.Error()
+	}
+	stream, err := openArchiveStream(ctx, rc, ak, man.Format.Algorithm)
+	if err != nil {
+		return nil, "decompress: " + err.Error()
+	}
+	defer stream.Close()
+	// A delta's payload is only what changed, so its volumes are put together from
+	// the chain below, after this walk has checked the delta's own bytes.
+	payloadMember := volPayloadMember(man)
+	plan := planDrill(man)
+	material.plan = plan
+	spoolPayload := plan.needsPayload() && !man.Incremental
+	fileMembers := map[string][]byte{}
+
+	// One tar walk: authenticate every entry, hash the volume payload, and spool
+	// DB dumps to disk (they're small — MB) for test-restore after the walk.
+	tr := tar.NewReader(stream)
+	volSHA := ""
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, "archive incomplete (corruption/tamper): " + err.Error()
+		}
+		switch {
+		case hdr.Name == payloadMember:
+			// Hash the payload (checksum proof) and, when the backup actually has
+			// volumes, ALSO spool it to disk in this single decrypt pass so we can
+			// boot it in an isolated throwaway container after the walk (F5).
+			vh := sha256.New()
+			var dst io.Writer = vh
+			if spoolPayload {
+				f, ferr := os.CreateTemp(e.WorkDir, "drillvol-*")
+				if ferr != nil {
+					return nil, "temp file: " + ferr.Error()
+				}
+				material.volumes = f.Name()
+				if _, cerr := io.Copy(io.MultiWriter(f, vh), tr); cerr != nil {
+					f.Close()
+					return nil, "reading volume payload: " + cerr.Error()
+				}
+				f.Close()
+			} else {
+				if _, err := io.Copy(dst, tr); err != nil {
+					return nil, "reading volume payload: " + err.Error()
+				}
+			}
+			if man.VolumesSHA256 != "" {
+				volSHA = fmt.Sprintf("%x", vh.Sum(nil))
+			}
+		case hdr.Name == "config/inspect.json":
+			data, rerr := io.ReadAll(tr)
+			if rerr != nil {
+				return nil, "reading container config: " + rerr.Error()
+			}
+			material.inspect = data
+		case plan.holdsFileAt(hdr.Name):
+			content, rerr := readFileMember(tr)
+			if rerr != nil {
+				return nil, "reading " + hdr.Name + ": " + rerr.Error()
+			}
+			fileMembers[hdr.Name] = content
+		case strings.HasPrefix(hdr.Name, "db/"):
+			f, ferr := os.CreateTemp(e.WorkDir, "drill-*")
+			if ferr != nil {
+				return nil, "temp file: " + ferr.Error()
+			}
+			_, cerr := io.Copy(f, tr)
+			f.Close()
+			if cerr != nil {
+				return nil, "reading database dump: " + cerr.Error()
+			}
+			svc := strings.TrimPrefix(hdr.Name, "db/")
+			if i := strings.LastIndexByte(svc, '.'); i > 0 {
+				svc = svc[:i] // strip the dump extension (.sql/.archive/.rdb) for a clean label
+			}
+			material.dumps = append(material.dumps, drillDump{svc: svc, tmp: f.Name(), engine: dbEngineForEntry(man, hdr.Name), member: hdr.Name})
+		default:
+			if _, err := io.Copy(io.Discard, tr); err != nil {
+				return nil, "archive incomplete (corruption/tamper): " + err.Error()
+			}
+		}
+	}
+
+	if man.VolumesSHA256 != "" && volSHA != man.VolumesSHA256 {
+		return nil, "volume payload checksum mismatch (corruption/tamper)"
+	}
+	if plan.needsPayload() && man.Incremental {
+		merged, merr := e.materializeChainVolumes(ctx, b, man)
+		if merr != nil {
+			return nil, "the backup chain could not be put together: " + merr.Error()
+		}
+		material.volumes = merged
+	}
+	if plan.needsPayload() && material.volumes == "" {
+		return nil, "the manifest lists volumes but the archive holds no " + payloadMember
+	}
+	stagedFiles, missingFile := plan.stagedFiles(fileMembers)
+	if missingFile != "" {
+		return nil, missingFile
+	}
+	material.files = stagedFiles
+	complete = true
+	return material, ""
 }
 
 // LegacyUntestedDrillDetail is what a drill recorded, before drills were told apart

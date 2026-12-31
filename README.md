@@ -100,7 +100,8 @@ Shipped as a single, hardened, distroless image — **just pull and run**.
   read. Neither is a test restore. Two deeper checks are opt-in and off by
   default: **deep verification** imports each database dump into a throwaway
   container, and **restore drills** bring a whole container up from its backup in
-  a sandbox on a schedule. See [what `Verified` proves](#what-verified-proves).
+  a sandbox on a schedule, beside the services it depends on, each from its own
+  backup. See [what `Verified` proves](#what-verified-proves).
 - **Restore** — re-import volumes + databases into a target container, recreate a
   container from its manifest, one-click whole-stack restore, or download a
   decrypted archive for manual/granular recovery. Backups **and** restores can be

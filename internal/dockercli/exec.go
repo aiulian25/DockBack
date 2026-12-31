@@ -146,9 +146,14 @@ func RemoveOrphanSidecars(ctx context.Context, c *client.Client) (int, error) {
 // is at rest between its create and its start, and RemoveOrphanSidecars would
 // take it. Returns the number removed.
 func RemoveDrillLeftovers(ctx context.Context, c *client.Client) (int, error) {
-	return removeHelpersThat(ctx, c, func(ct types.Container) bool {
+	removed, err := removeHelpersThat(ctx, c, func(ct types.Container) bool {
 		return isDrillLeftover(nameOfListed(ct.Names))
 	})
+	if err != nil {
+		return removed, err
+	}
+	removeDrillNetworkLeftovers(ctx, c)
+	return removed, nil
 }
 
 func removeHelpersThat(ctx context.Context, c *client.Client, isLeftover func(types.Container) bool) (int, error) {

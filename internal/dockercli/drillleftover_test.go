@@ -27,6 +27,8 @@ const (
 	engineOfTheDatabase     = "postgres"
 	imageOfTheDatabase      = "postgres:16"
 	pathThatListsContainers = "/containers/json"
+	pathThatListsNetworks   = "/networks"
+	noNetworks              = "[]"
 	pathThatCreatesOne      = "/containers/create"
 	pathThatStartsOne       = "/start"
 	pathOfEveryContainer    = "/containers/"
@@ -91,6 +93,8 @@ func (node *nodeDaemon) answer(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"Id":"sha256:image-of-the-drill"}`))
 	case strings.HasSuffix(path, pathThatListsContainers):
 		node.list(w, r)
+	case strings.HasSuffix(path, pathThatListsNetworks):
+		_, _ = w.Write([]byte(noNetworks))
 	case r.Method == http.MethodDelete && strings.Contains(path, pathOfEveryContainer):
 		node.remove(w, r)
 	case strings.HasSuffix(path, pathThatCreatesOne) && !node.holdsTheDrillsContainer():
