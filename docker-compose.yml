@@ -64,7 +64,7 @@ services:
     # release workflow signed, and each release moves this line forward, so
     # `git pull` is how you upgrade. To run another release, or `latest`, set
     # DOCKBACK_IMAGE in .env (README, "Verify a release, pin it, and roll back").
-    image: ${DOCKBACK_IMAGE:-ghcr.io/aiulian25/dockback:v2.40.0@sha256:c068fc540ee4ce110cf55ae9875236b3a772045ba5367caea735137f57b59d52}
+    image: ${DOCKBACK_IMAGE:-ghcr.io/aiulian25/dockback:v2.41.0@sha256:78f9da83cfada32b58b47f9d0659662d2ea6ae08c23d53bfa6202636099530a4}
     container_name: DockBack
     restart: always
     # DockBack lets go of every container it paused or stopped for a backup
